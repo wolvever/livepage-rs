@@ -54,3 +54,31 @@ test('targeted edits reject ambiguity, stale revisions and partial batches', () 
   assert.throws(() => replace(0,'Updated','stale'));
   assert.match(cli('inspect',{path:'App.tsx'}).source,/Updated/);
 });
+
+test('preview distinguishes no viewer, mounted revisions and compile errors', async t => {
+  const initial = cli('preview');
+  assert(!initial.ready);
+  assert(!initial.url.includes(token));
+  const {chromium} = await import('playwright-core');
+  const browser = await chromium.launch({channel:'chrome'});
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.goto(initial.url);
+  const check = () => cli('preview',{waitMs:2000});
+  const first = check();
+  assert(first.ready);
+  assert.equal(first.heading,'Updated');
+  cli('edit',{base:first.revision,changes:{'App.tsx':{find:'Updated',replace:'Mounted'}}});
+  const next = check();
+  assert(next.ready);
+  assert.equal(next.heading,'Mounted');
+  assert.equal(next.displayed,next.revision);
+  const original = cli('inspect',{path:'App.tsx'}).source;
+  cli('edit',{base:next.revision,changes:{'App.tsx':'export default () => <'}});
+  const bad = check();
+  assert(!bad.ready);
+  assert.match(bad.error,/App.tsx/);
+  assert.equal(await page.locator('h1').textContent(),'Mounted');
+  cli('edit',{base:bad.revision,changes:{'App.tsx':original}});
+  assert(check().ready);
+});

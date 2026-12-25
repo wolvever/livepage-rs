@@ -1,4 +1,5 @@
 // Exercise the released executable through the same stdio protocol as an agent.
+import {chromium} from 'playwright-core';
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
 import {createInterface} from 'node:readline';
@@ -7,7 +8,7 @@ import {resolve} from 'node:path';
 
 const bin = resolve(process.env.CARGO_TARGET_DIR ?? 'target', 'release/livepage');
 const server = spawn(bin,['serve','examples/react','App.tsx'], {stdio:['ignore','pipe','inherit']});
-let agent;
+let agent, browser;
 try {
   const {url, token} = JSON.parse((await once(server.stdout,'data'))[0]);
   agent = spawn(bin,['mcp'],{env:{LIVEPAGE_URL:url,LIVEPAGE_TOKEN:token},stdio:['pipe','pipe','inherit']});
@@ -46,7 +47,17 @@ try {
     find = replace;
   }
   await measure('edit',i => edit('Heading ' + i));
+  browser = await chromium.launch({channel:'chrome'});
+  const page = await browser.newPage();
+  await page.goto((await call('preview')).url);
+  assert((await call('preview',{waitMs:5000})).ready);
+  await measure('editToHeading', async i => {
+    await edit('Browser ' + i);
+    const receipt = await call('preview',{waitMs:2000});
+    assert(receipt.ready && receipt.heading === find);
+  });
 } finally {
+  await browser?.close();
   agent?.kill();
   server.kill();
 }

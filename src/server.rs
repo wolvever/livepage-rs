@@ -22,7 +22,7 @@ use std::{
     thread,
     time::Duration,
 };
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tower_layer::Layer;
 
 #[derive(Default, Serialize)]
@@ -31,6 +31,8 @@ struct Status {
     displayed: Option<u64>,
     error: Option<String>,
     clients: usize,
+    #[serde(skip)]
+    heading: Option<String>,
 }
 
 struct App {
@@ -42,6 +44,7 @@ struct App {
     host: String,
     template: Option<Bytes>,
     closed: watch::Sender<bool>,
+    changed: Notify,
 }
 
 type Shared = Arc<App>;
@@ -66,6 +69,7 @@ impl App {
             host,
             template,
             closed: watch::channel(false).0,
+            changed: Notify::new(),
         })
     }
 
@@ -93,7 +97,31 @@ impl App {
             }
             Err(err) => status.error = Some(err.to_string()),
         }
+        self.changed.notify_waiters();
         json!(*status)
+    }
+
+    async fn preview(&self, wait: Duration) -> Value {
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            let changed = self.changed.notified();
+            {
+                let status = self.status();
+                let ready = status.clients > 0
+                    && status.error.is_none()
+                    && status.displayed == Some(status.revision)
+                    && status.heading.is_some();
+                if ready || status.error.is_some() || tokio::time::Instant::now() >= deadline {
+                    return json!({"url":format!("http://{}/?preview",self.host),
+                        "ready":ready,"revision":status.revision,"displayed":status.displayed,
+                        "clients":status.clients,"heading":status.heading,"error":status.error});
+                }
+            }
+            tokio::select! {
+                () = changed => {},
+                () = tokio::time::sleep_until(deadline) => {},
+            }
+        }
     }
 
     fn apply(&self, edit: Edit) -> Result<Value> {
@@ -186,6 +214,7 @@ fn watch_files(app: Shared) -> Result<notify::RecommendedWatcher> {
 #[derive(Deserialize)]
 struct Receipt {
     revision: u64,
+    heading: Option<String>,
     error: Option<String>,
 }
 
@@ -234,6 +263,14 @@ async fn stream(app: &App, mut socket: WebSocket) -> Result<()> {
         }
         let mut status = app.status();
         if receipt.error.is_none() {
+            if status.displayed.is_none_or(|last| last < frame.revision) {
+                status.heading = None;
+            }
+            if status.displayed.is_none_or(|last| last <= frame.revision)
+                && let Some(heading) = receipt.heading
+            {
+                status.heading = Some(heading.chars().take(240).collect());
+            }
             status.displayed = Some(
                 status
                     .displayed
@@ -243,6 +280,7 @@ async fn stream(app: &App, mut socket: WebSocket) -> Result<()> {
         if receipt.revision == status.revision {
             status.error = receipt.error;
         }
+        app.changed.notify_waiters();
         previous = Some(frame);
     }
     Ok(())
@@ -268,8 +306,19 @@ async fn events(
                 },
                 () = app.shutdown() => {}
             }
-            app.status().clients -= 1;
+            let mut status = app.status();
+            status.clients -= 1;
+            if status.clients == 0 {
+                status.heading = None;
+            }
+            app.changed.notify_waiters();
         })
+}
+
+#[derive(Deserialize)]
+struct Preview {
+    #[serde(default, rename = "waitMs")]
+    wait_ms: u64,
 }
 
 #[derive(Deserialize)]
@@ -302,6 +351,16 @@ async fn agent(
     }
     if uri.path() == "/state" {
         return Json(json!(*app.status())).into_response();
+    }
+    if uri.path() == "/preview" {
+        let Ok(request) = serde_json::from_slice::<Preview>(&body) else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        return Json(
+            app.preview(Duration::from_millis(request.wait_ms.min(5000)))
+                .await,
+        )
+        .into_response();
     }
     let work = if uri.path() == "/inspect" {
         let Ok(query) = serde_json::from_slice::<Inspect>(&body) else {
@@ -389,6 +448,7 @@ fn preview() -> Router {
             }),
         )
         .route("/events", get(events))
+        .route("/preview", post(agent))
         .route("/inspect", post(agent))
         .route("/edit", post(agent))
         .route("/build", post(agent))
