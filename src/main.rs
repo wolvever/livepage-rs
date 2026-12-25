@@ -1,3 +1,4 @@
+mod agent;
 mod cache;
 mod project;
 mod server;
@@ -8,6 +9,10 @@ use std::{env, path::Path};
 fn main() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     match args.as_slice() {
+        [cmd] if cmd == "mcp" => agent::Client::new()?.stdio(),
+        [cmd, name, rest @ ..] if cmd == "agent" && rest.len() <= 1 => {
+            agent::Client::new()?.cli(name, rest.first())
+        }
         [command, root, entry] if command == "warm" => {
             let mut project =
                 project::Project::open(Path::new(root).canonicalize()?, entry.to_owned())?;
@@ -35,7 +40,7 @@ fn main() -> Result<()> {
             )
         }
         _ => bail!(
-            "livepage (serve|pool|warm) ROOT ENTRY | livepage (build|browser) ROOT ENTRY OUTPUT"
+            "livepage (serve|pool|warm) ROOT ENTRY | livepage (build|browser) ROOT ENTRY OUTPUT | livepage agent TOOL [JSON|-] | livepage mcp"
         ),
     }
 }

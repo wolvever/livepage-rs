@@ -273,6 +273,13 @@ async fn events(
 }
 
 #[derive(Deserialize)]
+struct Inspect {
+    path: Option<String>,
+    #[serde(default)]
+    offset: usize,
+}
+
+#[derive(Deserialize)]
 struct Build {
     base: u64,
 }
@@ -296,7 +303,17 @@ async fn agent(
     if uri.path() == "/state" {
         return Json(json!(*app.status())).into_response();
     }
-    let work = if uri.path() == "/build" {
+    let work = if uri.path() == "/inspect" {
+        let Ok(query) = serde_json::from_slice::<Inspect>(&body) else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        tokio::task::spawn_blocking(move || {
+            app.project
+                .lock()
+                .map_err(|_| anyhow!("project unavailable"))?
+                .inspect(query.path.as_deref(), query.offset)
+        })
+    } else if uri.path() == "/build" {
         let Ok(build) = serde_json::from_slice::<Build>(&body) else {
             return StatusCode::BAD_REQUEST.into_response();
         };
@@ -372,6 +389,7 @@ fn preview() -> Router {
             }),
         )
         .route("/events", get(events))
+        .route("/inspect", post(agent))
         .route("/edit", post(agent))
         .route("/build", post(agent))
         .route("/state", get(agent))

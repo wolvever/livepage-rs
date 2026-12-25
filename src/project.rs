@@ -247,6 +247,29 @@ impl Project {
         Ok(())
     }
 
+    pub fn inspect(&self, path: Option<&str>, offset: usize) -> Result<serde_json::Value> {
+        let draft = &self.graph.draft;
+        let view = self.frame.as_ref().map(|f| &f.view);
+        if let Some(path) = path {
+            let text = draft
+                .text(path)
+                .ok_or_else(|| anyhow::anyhow!("unknown source file"))?;
+            let mut chars = text.chars().skip(offset);
+            let source: String = chars.by_ref().take(16000).collect();
+            return Ok(
+                json!({"revision":draft.revision,"path":path,"source":source,
+                "next":chars.next().map(|_| offset+16000),
+                "imports":view.and_then(|v|v.links.get(path)),
+                "compiledRevision":self.frame.as_ref().map(|f|f.revision)}),
+            );
+        }
+        Ok(
+            json!({"revision":draft.revision,"entry":self.graph.entry,"incomplete":draft.is_open(),
+            "files":draft.names().collect::<Vec<_>>(),"compiledRevision":self.frame.as_ref().map(|f|f.revision),
+            "packages":view.map(|v|v.packages.keys().collect::<Vec<_>>())}),
+        )
+    }
+
     pub fn artifact(&self, base: u64) -> Result<serde_json::Value> {
         ensure!(base == self.graph.draft.revision, "revision conflict");
         ensure!(!self.graph.draft.is_open(), "incomplete draft");

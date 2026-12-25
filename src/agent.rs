@@ -1,0 +1,138 @@
+// The CLI and the stdio server call the same workspace API. No filesystem access.
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Value, json};
+use std::{
+    env,
+    io::{self, BufRead, Write},
+    net::SocketAddrV4,
+    time::Duration,
+};
+
+pub struct Client {
+    base: String,
+    auth: String,
+    http: ureq::Agent,
+}
+
+fn tools() -> Value {
+    let revision = json!({"type":"integer","minimum":0});
+    json!([
+        {"name":"state","description":"Read the draft revision, compiler error and viewer status.",
+         "inputSchema":{"type":"object","properties":{}}},
+        {"name":"inspect","description":"List workspace files and npm imports. Give a path to read its current source and resolved imports. Use offset to continue a long file.",
+         "inputSchema":{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","minimum":0}}}},
+        {"name":"edit","description":"Apply an atomic file batch at base revision. Each changes value is full source, null to delete, or {append,tail} to stream. Check error before building.",
+         "inputSchema":{"type":"object","properties":{"base":revision,"changes":{"type":"object","additionalProperties":{"anyOf":[{"type":"string"},{"type":"null"},{"type":"object","properties":{"append":{"type":"string"},"tail":{"type":"string"}},"required":["append"]}]}}},"required":["base","changes"]}}
+    ])
+}
+
+impl Client {
+    pub fn new() -> Result<Self> {
+        let url = env::var("LIVEPAGE_URL").context("set LIVEPAGE_URL to the workspace URL")?;
+        let addr: SocketAddrV4 = url
+            .trim_end_matches('/')
+            .strip_prefix("http://")
+            .context("expected a local HTTP URL")?
+            .parse()?;
+        ensure!(addr.ip().is_loopback(), "expected a loopback workspace");
+        let token =
+            env::var("LIVEPAGE_TOKEN").context("set LIVEPAGE_TOKEN to the workspace token")?;
+        ensure!(!token.is_empty(), "empty token");
+        let config = ureq::Agent::config_builder()
+            .proxy(None)
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .timeout_global(Some(Duration::from_secs(60)))
+            .build();
+        Ok(Self {
+            base: format!("http://{addr}/"),
+            auth: format!("Bearer {token}"),
+            http: config.into(),
+        })
+    }
+
+    fn call(&self, name: &str, input: &Value) -> Result<Value> {
+        ensure!(input.is_object(), "expected a JSON object");
+        let url = format!("{}{name}", self.base);
+        let mut response = match name {
+            "state" => self
+                .http
+                .get(url)
+                .header("Authorization", &self.auth)
+                .call()?,
+            "inspect" | "edit" => self
+                .http
+                .post(url)
+                .header("Authorization", &self.auth)
+                .header("Content-Type", "application/json")
+                .send(serde_json::to_vec(input)?)?,
+            _ => bail!("unknown workspace tool: {name}"),
+        };
+        let status = response.status();
+        let body = response.body_mut().read_to_string()?;
+        ensure!(status.is_success(), "{status}: {body}");
+        Ok(serde_json::from_str(&body)?)
+    }
+
+    pub fn cli(&self, name: &str, args: Option<&String>) -> Result<()> {
+        let input = match args.map(String::as_str) {
+            Some("-") => serde_json::from_reader(io::stdin().lock())?,
+            Some(value) => serde_json::from_str(value)?,
+            None => json!({}),
+        };
+        println!("{}", self.call(name, &input)?);
+        Ok(())
+    }
+
+    fn rpc(&self, request: Value) -> Option<Value> {
+        let id = request.get("id")?;
+        let error = |code: i32, message: &str| json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}});
+        let params = &request["params"];
+        let result = match request["method"].as_str() {
+            Some("initialize") => {
+                let version = match params["protocolVersion"].as_str() {
+                    Some(v @ ("2024-11-05" | "2025-03-26" | "2025-06-18")) => v,
+                    _ => "2025-11-25",
+                };
+                json!({"protocolVersion":version,"capabilities":{"tools":{}},
+                   "serverInfo":{"name":"livepage","version":env!("CARGO_PKG_VERSION")}})
+            }
+            Some("ping") => json!({}),
+            Some("tools/list") => json!({"tools":tools()}),
+            Some("tools/call") => {
+                let Some(name) = params["name"].as_str() else {
+                    return Some(error(-32602, "missing tool name"));
+                };
+                let empty = json!({});
+                let (failed, text) =
+                    match self.call(name, params.get("arguments").unwrap_or(&empty)) {
+                        Ok(value) => (
+                            value.get("error").is_some_and(|e| !e.is_null()),
+                            value.to_string(),
+                        ),
+                        Err(err) => (true, err.to_string()),
+                    };
+                json!({"content":[{"type":"text","text":text}],"isError":failed})
+            }
+            _ => return Some(error(-32601, "method not found")),
+        };
+        Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
+    }
+
+    pub fn stdio(&self) -> Result<()> {
+        let mut out = io::stdout().lock();
+        for line in io::stdin().lock().lines() {
+            let response = match serde_json::from_str(&line?) {
+                Ok(request) => self.rpc(request),
+                Err(_) => Some(
+                    json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse error"}}),
+                ),
+            };
+            if let Some(value) = response {
+                writeln!(out, "{value}")?;
+                out.flush()?;
+            }
+        }
+        Ok(())
+    }
+}
