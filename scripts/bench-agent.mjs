@@ -56,6 +56,13 @@ try {
     const receipt = await call('preview',{waitMs:2000});
     assert(receipt.ready && receipt.heading === find);
   });
+  const built = await call('build',{base});
+  assert.equal(Object.keys(built.files).length,4);
+  await measure('downloadZip', async () => {
+    const response = await fetch(built.downloadUrl);
+    assert.equal(response.status,200);
+    assert((await response.arrayBuffer()).byteLength > built.files['vendor.js'].bytes);
+  });
 } finally {
   await browser?.close();
   agent?.kill();

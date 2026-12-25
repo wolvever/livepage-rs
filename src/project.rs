@@ -1,4 +1,5 @@
 use crate::cache::{Cache, Stats, Usage, uses_tailwind};
+use crate::release::Release;
 use crate::tools::{ROOT, Tools};
 use anyhow::{Result, ensure};
 use livepage_rs::{Change, Edit, Graph, MAX_BYTES, MAX_FILES, Snapshot, valid_name};
@@ -19,6 +20,7 @@ pub const HTML: &str = r#"<!DOCTYPE html><html><head><meta charset="utf-8"><meta
 
 pub struct Frame {
     pub revision: u64,
+    pub incomplete: bool,
     pub view: Snapshot,
     pub vendor: Arc<String>,
     pub css: Arc<String>,
@@ -200,6 +202,7 @@ impl Project {
             };
         let frame = Arc::new(Frame {
             revision: self.graph.draft.revision,
+            incomplete: self.graph.draft.is_open(),
             view,
             css,
             vendor,
@@ -270,16 +273,20 @@ impl Project {
         )
     }
 
-    pub fn artifact(&self, base: u64) -> Result<serde_json::Value> {
+    pub fn release(&self, base: u64) -> Result<Release> {
         ensure!(base == self.graph.draft.revision, "revision conflict");
         ensure!(!self.graph.draft.is_open(), "incomplete draft");
         let Some(frame) = self.frame.as_ref().filter(|f| f.revision == base) else {
             anyhow::bail!("draft has errors")
         };
-        Ok(
-            json!({"index.html":static_html(),"app.js":self.script(frame,Output::Static)?,
-            "vendor.js":frame.vendor.as_str(),"style.css":frame.css.as_str()}),
-        )
+        Ok(Release {
+            files: BTreeMap::from([
+                ("index.html", Arc::new(static_html())),
+                ("app.js", Arc::new(self.script(frame, Output::Static)?)),
+                ("vendor.js", Arc::clone(&frame.vendor)),
+                ("style.css", Arc::clone(&frame.css)),
+            ]),
+        })
     }
 
     fn script(&self, frame: &Frame, mode: Output) -> Result<String> {

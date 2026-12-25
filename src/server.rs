@@ -41,6 +41,7 @@ struct App {
     status: Mutex<Status>,
     entry: String,
     bearer: String,
+    viewer: String,
     host: String,
     template: Option<Bytes>,
     closed: watch::Sender<bool>,
@@ -53,11 +54,11 @@ impl App {
     fn new(
         project: Project,
         host: String,
-        token: &str,
+        secret: &str,
         template: Option<Bytes>,
         error: Option<String>,
-    ) -> Shared {
-        Arc::new(Self {
+    ) -> Result<Shared> {
+        Ok(Arc::new(Self {
             entry: project.graph.entry.to_owned(),
             latest: watch::channel(project.frame.clone()).0,
             project: Mutex::new(project),
@@ -65,12 +66,13 @@ impl App {
                 error,
                 ..Status::default()
             }),
-            bearer: format!("Bearer {token}"),
+            bearer: format!("Bearer {secret}"),
+            viewer: token()?,
             host,
             template,
             closed: watch::channel(false).0,
             changed: Notify::new(),
-        })
+        }))
     }
 
     async fn shutdown(&self) {
@@ -101,6 +103,10 @@ impl App {
         json!(*status)
     }
 
+    fn preview_url(&self) -> String {
+        format!("http://{}/?preview={}", self.host, self.viewer)
+    }
+
     async fn preview(&self, wait: Duration) -> Value {
         let deadline = tokio::time::Instant::now() + wait;
         loop {
@@ -112,7 +118,7 @@ impl App {
                     && status.displayed == Some(status.revision)
                     && status.heading.is_some();
                 if ready || status.error.is_some() || tokio::time::Instant::now() >= deadline {
-                    return json!({"url":format!("http://{}/?preview",self.host),
+                    return json!({"url":self.preview_url(),
                         "ready":ready,"revision":status.revision,"displayed":status.displayed,
                         "clients":status.clients,"heading":status.heading,"error":status.error});
                 }
@@ -222,7 +228,7 @@ fn update(entry: &str, frame: &Frame, prev: Option<&Frame>) -> String {
     let css = prev
         .is_none_or(|last| !Arc::ptr_eq(&frame.css, &last.css))
         .then_some(frame.css.as_str());
-    json!({"revision":frame.revision,"entry":entry,"env":prev.is_none().then(environment),
+    json!({"revision":frame.revision,"incomplete":frame.incomplete,"entry":entry,"env":prev.is_none().then(environment),
         "changes":frame.view.delta(prev.map(|f|&f.view)), "css":css})
     .to_string()
 }
@@ -372,15 +378,23 @@ async fn agent(
                 .map_err(|_| anyhow!("project unavailable"))?
                 .inspect(query.path.as_deref(), query.offset)
         })
-    } else if uri.path() == "/build" {
+    } else if matches!(uri.path(), "/build" | "/release") {
         let Ok(build) = serde_json::from_slice::<Build>(&body) else {
             return StatusCode::BAD_REQUEST.into_response();
         };
         tokio::task::spawn_blocking(move || {
-            app.project
+            let release = app
+                .project
                 .lock()
                 .map_err(|_| anyhow!("project unavailable"))?
-                .artifact(build.base)
+                .release(build.base)?;
+            if uri.path() == "/build" {
+                return Ok(json!(release.files));
+            }
+            Ok(
+                json!({"revision":build.base,"files":release.manifest(),"previewUrl":app.preview_url(),
+                "downloadUrl":format!("http://{}/download/{}/{}",app.host,app.viewer,build.base)}),
+            )
         })
     } else {
         let Ok(edit) = serde_json::from_slice::<Edit>(&body) else {
@@ -397,6 +411,40 @@ async fn agent(
     }
 }
 
+async fn download(
+    Extension(app): Extension<Shared>,
+    Path((key, base)): Path<(String, u64)>,
+) -> Response {
+    if key != app.viewer {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let result = tokio::task::spawn_blocking(move || {
+        let release = app
+            .project
+            .lock()
+            .map_err(|_| anyhow!("project unavailable"))?
+            .release(base)?;
+        release.archive()
+    })
+    .await;
+    match result {
+        Ok(Ok(bytes)) => (
+            [
+                (header::CONTENT_TYPE, "application/zip".to_owned()),
+                (header::CACHE_CONTROL, "no-store".to_owned()),
+                (
+                    header::CONTENT_DISPOSITION,
+                    format!("attachment; filename=livepage-r{base}.zip"),
+                ),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Ok(Err(err)) => (StatusCode::CONFLICT, err.to_string()).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
 fn token() -> Result<String> {
     let mut random = [0u8; 24];
     getrandom::fill(&mut random).map_err(|e| anyhow!("{e}"))?;
@@ -409,7 +457,10 @@ fn preview() -> Router {
         (header::CACHE_CONTROL, "no-store"),
     ];
     Router::new()
-        .route("/", get(|| async { Html(HTML) }))
+        .route(
+            "/",
+            get(|| async { ([(header::REFERRER_POLICY, "no-referrer")], Html(HTML)) }),
+        )
         .route(
             "/app.js",
             get(move || async move {
@@ -451,6 +502,8 @@ fn preview() -> Router {
         .route("/preview", post(agent))
         .route("/inspect", post(agent))
         .route("/edit", post(agent))
+        .route("/release", post(agent))
+        .route("/download/{key}/{base}", get(download))
         .route("/build", post(agent))
         .route("/state", get(agent))
         .layer(DefaultBodyLimit::max(MAX_BYTES * 2))
@@ -473,7 +526,7 @@ fn listen(start: impl FnOnce(String, String) -> Result<(Router, Option<Shared>)>
     println!(
         "{}",
         json!({"url":format!("http://{host}/"),"token":token,
-        "error":app.as_ref().and_then(|a|a.status().error.clone())})
+        "previewUrl":app.as_ref().map(|a|a.preview_url()),"error":app.as_ref().and_then(|a|a.status().error.clone())})
     );
     runtime.block_on(async move {
         axum::serve(tokio::net::TcpListener::from_std(listener)?, router).await
@@ -484,7 +537,7 @@ fn listen(start: impl FnOnce(String, String) -> Result<(Router, Option<Shared>)>
 pub fn serve(mut project: Project) -> Result<()> {
     let error = project.render().err().map(|err| err.to_string());
     listen(|host, token| {
-        let app = App::new(project, host, &token, None, error);
+        let app = App::new(project, host, &token, None, error)?;
         Ok((preview().layer(Extension(Arc::clone(&app))), Some(app)))
     })
 }
@@ -517,7 +570,9 @@ async fn create(
         &secret,
         Some(pool.payload.clone()),
         None,
-    );
+    )
+    .map_err(|_| unavailable)?;
+    let preview_url = app.preview_url();
     pool.sessions
         .lock()
         .map_err(|_| unavailable)?
@@ -536,7 +591,7 @@ async fn create(
         }
     });
     Ok(Json(
-        json!({"id":id,"url":format!("http://{host}/"),"token":secret}),
+        json!({"id":id,"url":format!("http://{host}/"),"token":secret,"previewUrl":preview_url}),
     ))
 }
 

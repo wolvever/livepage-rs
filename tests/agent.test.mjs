@@ -82,3 +82,37 @@ test('preview distinguishes no viewer, mounted revisions and compile errors', as
   cli('edit',{base:bad.revision,changes:{'App.tsx':original}});
   assert(check().ready);
 });
+
+test('browser download contains the requested static revision and expires on edits', async t => {
+  const {mkdtemp,rm,readFile} = await import('node:fs/promises');
+  const {tmpdir} = await import('node:os');
+  const dir = await mkdtemp(resolve(tmpdir(),'livepage-zip-'));
+  t.after(() => rm(dir,{recursive:true,force:true}));
+  const {revision:base} = cli('state');
+  const result = cli('build',{base});
+  assert(!result.downloadUrl.includes(token));
+  assert.equal((await fetch(url+'download/wrong/'+base)).status,404);
+  const {chromium} = await import('playwright-core');
+  const browser = await chromium.launch({channel:'chrome'});
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.goto(result.previewUrl);
+  const link = page.getByRole('link',{name:'Download ZIP'});
+  await link.waitFor();
+  assert.equal(await link.evaluate(a=>a.href),result.downloadUrl);
+  const downloaded = page.waitForEvent('download');
+  await link.click();
+  const zip = await downloaded;
+  assert.equal(zip.suggestedFilename(),'livepage-r'+base+'.zip');
+  execFileSync('unzip',['-q',await zip.path(),'-d',dir]);
+  const files = await (await fetch(url+'build',{method:'POST',headers:{authorization:'Bearer '+token},body:JSON.stringify({base})})).json();
+  for (const [name,content] of Object.entries(files)) {
+    assert.equal(await readFile(resolve(dir,name),'utf8'),content);
+  }
+  await page.goto('file://'+resolve(dir,'index.html'));
+  assert.equal(await page.locator('h1').textContent(),'Mounted');
+  await page.getByRole('button').click();
+  assert.equal(await page.locator('button').textContent(),'Count 1');
+  cli('edit',{base,changes:{'App.tsx':{find:'Mounted',replace:'Later'}}});
+  assert.equal((await fetch(result.downloadUrl)).status,409);
+});

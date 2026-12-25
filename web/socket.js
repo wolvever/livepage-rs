@@ -1,6 +1,6 @@
 const socket = new WebSocket('ws://' + location.host + '/events');
-const viewer = new URLSearchParams(location.search).has('preview');
-let bar;
+const viewer = new URLSearchParams(location.search).get('preview');
+let bar, download;
 if (viewer) {
   const host = document.createElement('div');
   document.body.append(host);
@@ -9,9 +9,12 @@ if (viewer) {
     aside{position:fixed;right:16px;bottom:16px;z-index:2147483647;display:flex;align-items:center;
       gap:14px;background:#16222c;color:white;border-radius:10px;box-shadow:0 4px 18px #0003;padding:10px 14px;font:500 13px/20px system-ui}
     span:before{content:"";display:inline-block;width:7px;height:7px;border-radius:50%;background:#5be4ac;margin:0 8px 1px 0}
-  </style><aside><span role="status">Connecting</span></aside>`;
+    a{padding:5px 10px;border-radius:6px;text-decoration:none;background:#c9f5e6;color:#10392f;font-weight:650}
+    a:hover{background:white}
+  </style><aside><span role="status">Connecting</span><a download hidden>Download ZIP</a></aside>`;
   bar = shadow.querySelector('span');
-  socket.onclose = () => { bar.textContent = 'Disconnected'; };
+  download = shadow.querySelector('a');
+  socket.onclose = () => { bar.textContent = 'Disconnected'; download.hidden = true; };
 }
 let preview;
 socket.onmessage = async ({data}) => {
@@ -27,6 +30,10 @@ socket.onmessage = async ({data}) => {
     console.error(err);
   }
   const heading = document.querySelector('#root h1')?.textContent.trim().slice(0,240) ?? '';
-  if (bar) bar.textContent = error ? 'Render failed' : 'Live · revision ' + frame.revision;
+  if (bar) {
+    bar.textContent = error ? 'Render failed' : (frame.incomplete ? 'Draft' : 'Live') + ' · revision ' + frame.revision;
+    download.hidden = Boolean(error || frame.incomplete);
+    download.href = '/download/' + encodeURIComponent(viewer) + '/' + frame.revision;
+  }
   socket.send(JSON.stringify({revision:frame.revision, error, heading}));
 };

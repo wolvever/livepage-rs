@@ -23,6 +23,8 @@ fn tools() -> Value {
          "inputSchema":{"type":"object","properties":{"waitMs":{"type":"integer","minimum":0,"maximum":5000}}}},
         {"name":"inspect","description":"List workspace files and npm imports. Give a path to read its current source and resolved imports. Use offset to continue a long file.",
          "inputSchema":{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","minimum":0}}}},
+        {"name":"build","description":"Build the exact current revision and return the user preview URL, downloadable static ZIP URL and file manifest. Links are local and the ZIP expires on edits.",
+         "inputSchema":{"type":"object","properties":{"base":revision},"required":["base"]}},
         {"name":"edit","description":"Apply an atomic file batch at base revision. For small edits use {find,replace} with one exact match. You can also send full source, null to delete, or {append,tail} to stream. Check error before building.",
          "inputSchema":{"type":"object","properties":{"base":revision,"changes":{"type":"object","additionalProperties":{"anyOf":[{"type":"string"},{"type":"null"},{"type":"object","properties":{"find":{"type":"string"},"replace":{"type":"string"}},"required":["find","replace"]},{"type":"object","properties":{"append":{"type":"string"},"tail":{"type":"string"}},"required":["append"]}]}}},"required":["base","changes"]}}
     ])
@@ -55,14 +57,15 @@ impl Client {
 
     fn call(&self, name: &str, input: &Value) -> Result<Value> {
         ensure!(input.is_object(), "expected a JSON object");
-        let url = format!("{}{name}", self.base);
+        let path = if name == "build" { "release" } else { name };
+        let url = format!("{}{path}", self.base);
         let mut response = match name {
             "state" => self
                 .http
                 .get(url)
                 .header("Authorization", &self.auth)
                 .call()?,
-            "inspect" | "edit" | "preview" => self
+            "inspect" | "edit" | "preview" | "build" => self
                 .http
                 .post(url)
                 .header("Authorization", &self.auth)

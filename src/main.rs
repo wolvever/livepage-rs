@@ -1,6 +1,7 @@
 mod agent;
 mod cache;
 mod project;
+mod release;
 mod server;
 mod tools;
 use anyhow::{Result, bail};
