@@ -1,0 +1,7 @@
+/target/
+.ohmyrust/cache/
+node_modules/
+web/pkg/
+dist/
+.env*
+*.log

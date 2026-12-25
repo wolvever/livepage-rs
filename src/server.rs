@@ -1,0 +1,332 @@
+use crate::project::{CLIENT, Frame, HTML, Project, RUNTIME, environment, source_root};
+use anyhow::{Context, Result, anyhow};
+use axum::{
+    Json, Router,
+    body::Bytes,
+    extract::{
+        DefaultBodyLimit, State,
+        ws::{Message, WebSocket, WebSocketUpgrade},
+    },
+    http::{HeaderMap, StatusCode, Uri, header},
+    response::{Html, IntoResponse, Response},
+    routing::{get, post},
+};
+use livepage_rs::{Change, Edit, MAX_BYTES, valid_name};
+use notify::{RecursiveMode, Watcher};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    sync::{Arc, Mutex, mpsc},
+    thread,
+    time::Duration,
+};
+use tokio::sync::watch;
+
+#[derive(Default, Serialize)]
+struct Status {
+    revision: u64,
+    displayed: Option<u64>,
+    error: Option<String>,
+    clients: usize,
+}
+
+struct App {
+    project: Mutex<Project>,
+    latest: watch::Sender<Option<Arc<Frame>>>,
+    status: Mutex<Status>,
+    entry: String,
+    bearer: String,
+    host: String,
+}
+
+type Shared = Arc<App>;
+
+impl App {
+    fn status(&self) -> std::sync::MutexGuard<'_, Status> {
+        self.status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn publish(&self, project: &mut Project) -> Value {
+        let result = project.render();
+        let mut status = self.status();
+        status.revision = project.graph.draft.revision;
+        status.error = None;
+        match result {
+            Ok(frame) => {
+                self.latest.send_replace(Some(frame));
+            }
+            Err(err) => status.error = Some(err.to_string()),
+        }
+        json!(*status)
+    }
+
+    fn apply(&self, edit: Edit) -> Result<Value> {
+        let mut project = self
+            .project
+            .lock()
+            .map_err(|_| anyhow!("project unavailable"))?;
+        project.graph.apply(&edit)?;
+        Ok(self.publish(&mut project))
+    }
+
+    fn refresh(&self, paths: BTreeSet<std::path::PathBuf>) -> Result<()> {
+        let mut project = self
+            .project
+            .lock()
+            .map_err(|_| anyhow!("project unavailable"))?;
+        let draft = &project.graph.draft;
+        let mut changes = BTreeMap::new();
+        for path in paths {
+            let Some(name) = path
+                .strip_prefix(&project.root)
+                .ok()
+                .and_then(|p| p.to_str())
+            else {
+                continue;
+            };
+            if !valid_name(name)
+                || name.ends_with(".d.ts")
+                || name
+                    .split('/')
+                    .any(|s| matches!(s, "node_modules" | "dist" | "target" | "public"))
+            {
+                continue;
+            }
+            if path.is_file() && path.canonicalize()? == path {
+                if path.metadata()?.len() > u64::try_from(MAX_BYTES)? {
+                    continue;
+                }
+                let text = fs::read_to_string(&path)?;
+                if draft.text(name).as_deref() != Some(&text) {
+                    changes.insert(name.to_owned(), Some(Change::Set(text)));
+                }
+            } else if draft.contains(name) {
+                changes.insert(name.to_owned(), None);
+            }
+        }
+        if !changes.is_empty() {
+            let edit = Edit {
+                base: draft.revision,
+                changes,
+            };
+            project.graph.apply(&edit)?;
+            self.publish(&mut project);
+        }
+        Ok(())
+    }
+}
+
+fn watch_files(app: Shared) -> Result<notify::RecommendedWatcher> {
+    let (tx, rx) = mpsc::channel();
+    let mut watcher =
+        notify::recommended_watcher(move |result: notify::Result<notify::Event>| match result {
+            Ok(event) if !event.kind.is_access() => {
+                if let Err(e) = tx.send(event.paths) {
+                    eprintln!("{e}");
+                }
+            }
+            Err(e) => eprintln!("watch: {e}"),
+            _ => {}
+        })?;
+    let root = app
+        .project
+        .lock()
+        .map_err(|_| anyhow!("project unavailable"))?
+        .root
+        .to_owned();
+    watcher.watch(&source_root(&root, &app.entry), RecursiveMode::Recursive)?;
+    thread::spawn(move || {
+        while let Ok(first) = rx.recv() {
+            thread::sleep(Duration::from_millis(2));
+            let paths = first.into_iter().chain(rx.try_iter().flatten()).collect();
+            if let Err(e) = app.refresh(paths) {
+                eprintln!("watch: {e}");
+            }
+        }
+    });
+    Ok(watcher)
+}
+
+#[derive(Deserialize)]
+struct Receipt {
+    revision: u64,
+    error: Option<String>,
+}
+
+async fn stream(app: &App, mut socket: WebSocket) -> Result<()> {
+    let mut rx = app.latest.subscribe();
+    let mut previous: Option<Arc<Frame>> = None;
+    rx.mark_changed();
+    loop {
+        tokio::select! {
+            result = rx.changed() => if result.is_err() {break;},
+            _message = socket.recv() => break,
+        }
+        let Some(frame) = rx.borrow_and_update().as_ref().map(Arc::clone) else {
+            continue;
+        };
+        let prev = previous.as_deref();
+        if prev.is_some_and(|last| !Arc::ptr_eq(&frame.vendor, &last.vendor)) {
+            socket
+                .send(Message::Text(r#"{"reload":true}"#.into()))
+                .await?;
+            break;
+        }
+        let css = prev
+            .is_none_or(|last| !Arc::ptr_eq(&frame.css, &last.css))
+            .then_some(frame.css.as_str());
+        let msg = json!({"revision":frame.revision,"entry":app.entry,"env":prev.is_none().then(environment),
+            "changes":frame.view.delta(prev.map(|f|&f.view)), "css":css});
+        socket.send(Message::Text(msg.to_string().into())).await?;
+        let Some(Ok(Message::Text(reply))) = socket.recv().await else {
+            break;
+        };
+        let receipt: Receipt = serde_json::from_str(&reply)?;
+        if receipt.revision != frame.revision {
+            break;
+        }
+        let mut status = app.status();
+        if receipt.error.is_none() {
+            status.displayed = Some(
+                status
+                    .displayed
+                    .map_or(frame.revision, |r| r.max(frame.revision)),
+            );
+        }
+        if receipt.revision == status.revision {
+            status.error = receipt.error;
+        }
+        previous = Some(frame);
+    }
+    Ok(())
+}
+
+async fn events(State(app): State<Shared>, headers: HeaderMap, ws: WebSocketUpgrade) -> Response {
+    if headers.get(header::ORIGIN).and_then(|v| v.to_str().ok())
+        != Some(&format!("http://{}", app.host))
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    ws.on_upgrade(move |socket| async move {
+        app.status().clients += 1;
+        if let Err(err) = stream(&app, socket).await {
+            eprintln!("viewer: {err}");
+        }
+        app.status().clients -= 1;
+    })
+}
+
+#[derive(Deserialize)]
+struct Build {
+    base: u64,
+}
+
+async fn agent(State(app): State<Shared>, uri: Uri, headers: HeaderMap, body: Bytes) -> Response {
+    if headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        != Some(&app.bearer)
+    {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if uri.path() == "/state" {
+        return Json(json!(*app.status())).into_response();
+    }
+    let work = if uri.path() == "/build" {
+        let Ok(build) = serde_json::from_slice::<Build>(&body) else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        tokio::task::spawn_blocking(move || {
+            app.project
+                .lock()
+                .map_err(|_| anyhow!("project unavailable"))?
+                .artifact(build.base)
+        })
+    } else {
+        let Ok(edit) = serde_json::from_slice::<Edit>(&body) else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        tokio::task::spawn_blocking(move || app.apply(edit))
+    };
+    match work.await {
+        Ok(Ok(result)) => Json(result).into_response(),
+        Ok(Err(err)) => {
+            (StatusCode::CONFLICT, Json(json!({"error":err.to_string()}))).into_response()
+        }
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+pub fn serve(mut project: Project) -> Result<()> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let host = listener.local_addr()?.to_string();
+    let mut random = [0u8; 24];
+    getrandom::fill(&mut random).map_err(|e| anyhow!("{e}"))?;
+    let token = random
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    let initial = project.render();
+    let error = initial.as_ref().err().map(ToString::to_string);
+    let app = Arc::new(App {
+        entry: project.graph.entry.to_owned(),
+        project: Mutex::new(project),
+        latest: watch::channel(initial.ok()).0,
+        status: Mutex::new(Status {
+            error,
+            ..Status::default()
+        }),
+        bearer: format!("Bearer {token}"),
+        host: host.to_owned(),
+    });
+    let _watcher = watch_files(Arc::clone(&app))?;
+    const JS: [(header::HeaderName, &str); 2] = [
+        (header::CONTENT_TYPE, "text/javascript"),
+        (header::CACHE_CONTROL, "no-store"),
+    ];
+    let router = Router::new()
+        .route("/", get(|| async { Html(HTML) }))
+        .route(
+            "/app.js",
+            get(move || async move {
+                (
+                    JS,
+                    format!("{RUNTIME}\n{CLIENT}\n{}", include_str!("../web/socket.js")),
+                )
+            }),
+        )
+        .route(
+            "/vendor.js",
+            get(move |State(app): State<Shared>| async move {
+                let vendor = app
+                    .latest
+                    .borrow()
+                    .as_ref()
+                    .map_or_else(String::new, |f| f.vendor.as_ref().to_owned());
+                (JS, vendor)
+            }),
+        )
+        .route("/events", get(events))
+        .route("/edit", post(agent))
+        .route("/build", post(agent))
+        .route("/state", get(agent))
+        .layer(DefaultBodyLimit::max(MAX_BYTES * 2))
+        .with_state(Arc::clone(&app));
+    println!(
+        "{}",
+        json!({"url":format!("http://{host}/"),"token":token,"error":app.status().error})
+    );
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async move {
+            axum::serve(tokio::net::TcpListener::from_std(listener)?, router)
+                .await
+                .context("serve preview")
+        })
+}

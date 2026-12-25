@@ -1,0 +1,28 @@
+mod project;
+mod server;
+mod tools;
+use anyhow::{Result, bail};
+use std::{env, path::Path};
+
+fn main() -> Result<()> {
+    let args: Vec<_> = env::args().skip(1).collect();
+    match args.as_slice() {
+        [command, root, entry] if command == "serve" => server::serve(project::Project::open(
+            Path::new(root).canonicalize()?,
+            entry.to_owned(),
+        )?),
+        [command, root, entry, out] if matches!(command.as_str(), "build" | "browser") => {
+            let mut project =
+                project::Project::open(Path::new(root).canonicalize()?, entry.to_owned())?;
+            project.export(
+                Path::new(out),
+                if command == "browser" {
+                    project::Output::Browser
+                } else {
+                    project::Output::Static
+                },
+            )
+        }
+        _ => bail!("livepage serve ROOT ENTRY | livepage (build|browser) ROOT ENTRY OUTPUT"),
+    }
+}

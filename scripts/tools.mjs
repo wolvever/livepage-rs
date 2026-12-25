@@ -1,0 +1,74 @@
+// Run only when the dependency set, SFC, or utility candidates change.
+import {createInterface} from "node:readline";
+import {existsSync} from 'node:fs';
+import {createRequire} from 'node:module';
+import {resolve} from 'node:path';
+
+console.log = console.error;
+const project = createRequire(resolve('package.json'));
+
+async function bundle(packages) {
+  const {build} = await import('esbuild');
+  const imports = [];
+  const entries = [];
+  for (const [id, names] of Object.entries(packages)) {
+    if (!/^(@[\w.-]+\/)?[\w-][\w.-]*(\/[\w.-]+)*$/.test(id) || id.split('/').includes('..'))
+      throw Error('Unsupported package ' + id);
+    const spec = JSON.stringify(id);
+    const name = 'p' + entries.length;
+    if (!names.length) imports.push('import ' + spec);
+    if (names.includes('*')) {
+      imports.push('import * as ' + name + ' from ' + spec);
+      entries.push(spec + ':{...' + name + ',__esModule:true}');
+    } else {
+      const fields = names.map((key, i) => {
+        const symbol = name + '_' + i;
+        if (!/^[\w$]+$/.test(key)) throw Error('Unsupported export ' + key);
+        imports.push('import {' + key + ' as ' + symbol + '} from ' + spec);
+        return JSON.stringify(key) + ':' + symbol;
+      });
+      entries.push(spec + ':{__esModule:true,' + fields.join(',') + '}');
+    }
+  }
+  const contents = imports.join(';\n') + ';\nglobalThis.__packages={' + entries.join(',') + '};';
+  const result = await build({
+    stdin: {contents, resolveDir: process.cwd()},
+    bundle: true, write: false, minify: true, format: 'iife', platform: 'browser',
+    define: {'process.env.NODE_ENV': '"production"', __VUE_OPTIONS_API__: 'true',
+      __VUE_PROD_DEVTOOLS__: 'false', __VUE_PROD_HYDRATION_MISMATCH_DETAILS__: 'false'},
+  });
+  if (result.outputFiles.length !== 1) throw Error('Import CSS from the source tree');
+  return result.outputFiles[0].text;
+}
+
+let processor, current;
+function style({css, content}) {
+  if (!processor) {
+    const tailwind = project('tailwindcss');
+    const postcss = createRequire(project.resolve('tailwindcss'))('postcss');
+    const config = ['js','cjs','ts','mjs'].map(ext => resolve('tailwind.config.' + ext)).find(existsSync);
+    const options = config ? project('tailwindcss/loadConfig')(config) : {};
+    // Keep the Tailwind configuration stable while scanning the latest in-memory draft.
+    options.content = {files:[{raw:'source',extension:'tsx'}],transform:{tsx:()=>current}};
+    processor = postcss([tailwind(options)]);
+  }
+  current = content;
+  return processor.process(css, {from:undefined}).then(result => result.css);
+}
+
+async function run(request) {
+  if (request.vue) {
+    const {compileVue} = await import('../web/sfc.mjs');
+    return JSON.stringify(compileVue(request.vue, request.source));
+  }
+  if (request.packages) return bundle(request.packages);
+  return style(request);
+}
+
+for await (const line of createInterface({input:process.stdin})) {
+  try {
+    process.stdout.write(JSON.stringify({output:await run(JSON.parse(line))}) + '\n');
+  } catch (e) {
+    process.stdout.write(JSON.stringify({error:String(e)}) + '\n');
+  }
+}
