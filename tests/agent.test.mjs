@@ -44,3 +44,13 @@ test('inspection is scoped to one workspace and matches CLI and stdio MCP', asyn
   assert.deepEqual(JSON.parse(result.content[0].text),file);
   assert((await rpc(4,'tools/call',{name:'inspect',arguments:{path:'missing.ts'}})).isError);
 });
+
+test('targeted edits reject ambiguity, stale revisions and partial batches', () => {
+  const replace = (base, find, replace) => cli('edit',{base,changes:{'App.tsx':{find,replace}}});
+  assert.throws(() => replace(0,'count','x'));
+  assert.throws(() => cli('edit',{base:0, changes:{'App.tsx':{find:'React preview',replace:'wrong'}, 'style.css':{find:'missing',replace:'bad'}}}));
+  assert.equal(cli('state').revision,0);
+  assert.equal(replace(0,'React preview','Updated').revision,1);
+  assert.throws(() => replace(0,'Updated','stale'));
+  assert.match(cli('inspect',{path:'App.tsx'}).source,/Updated/);
+});

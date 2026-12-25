@@ -38,6 +38,14 @@ try {
   }
   const {entry} = await call('inspect');
   await measure('inspect', async () => assert((await call('inspect',{path:entry})).source.includes('React preview')));
+  let base = 0, find = 'React preview';
+  async function edit(replace) {
+    const state = await call('edit',{base, changes:{[entry]:{find,replace}}});
+    assert.equal(state.revision,base + 1);
+    base = state.revision;
+    find = replace;
+  }
+  await measure('edit',i => edit('Heading ' + i));
 } finally {
   agent?.kill();
   server.kill();

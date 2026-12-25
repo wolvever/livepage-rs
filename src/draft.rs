@@ -12,9 +12,13 @@ pub struct Edit {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields)]
 pub enum Change {
     Set(String),
+    Replace {
+        find: String,
+        replace: String,
+    },
     Append {
         append: String,
         #[serde(default)]
@@ -79,6 +83,7 @@ impl Draft {
         ensure!(edit.base == self.revision, "revision conflict");
         ensure!(!edit.changes.is_empty(), "empty edit");
         let (mut bytes, mut count) = (self.bytes, self.count);
+        let mut replacements = BTreeMap::new();
         for (name, change) in &edit.changes {
             ensure!(valid_name(name), "invalid source path: {name}");
             let old = self.file(name);
@@ -89,6 +94,22 @@ impl Draft {
             count += usize::from(change.is_some());
             bytes += match change {
                 Some(Change::Set(text)) => text.len(),
+                Some(Change::Replace { find, replace }) => {
+                    let Some(file) = old else {
+                        anyhow::bail!("unknown file: {name}")
+                    };
+                    ensure!(file.tail.is_empty(), "finish the open tail in {name} first");
+                    ensure!(!find.is_empty(), "empty search text");
+                    let Some(at) = file.text.find(find) else {
+                        anyhow::bail!("no match in {name}")
+                    };
+                    ensure!(
+                        file.text.rfind(find) == Some(at),
+                        "ambiguous match in {name}"
+                    );
+                    replacements.insert(name, at);
+                    file.text.len() - find.len() + replace.len()
+                }
                 Some(Change::Append { append, tail }) => {
                     old.map_or(0, |f| f.text.len()) + append.len() + tail.len()
                 }
@@ -117,12 +138,14 @@ impl Draft {
                         }),
                     );
                 }
+                Some(Change::Replace { find, replace }) => {
+                    let at = replacements[path];
+                    self.local(path)
+                        .text
+                        .replace_range(at..at + find.len(), replace);
+                }
                 Some(Change::Append { append, tail }) => {
-                    let file = self
-                        .files
-                        .entry(path.to_owned())
-                        .or_insert_with(|| self.base.get(path).cloned().flatten())
-                        .get_or_insert_default();
+                    let file = self.local(path);
                     file.text.push_str(append);
                     file.tail.clone_from(tail);
                 }
@@ -132,6 +155,13 @@ impl Draft {
         self.count = count;
         self.revision += 1;
         Ok(())
+    }
+
+    fn local(&mut self, path: &str) -> &mut File {
+        self.files
+            .entry(path.to_owned())
+            .or_insert_with(|| self.base.get(path).cloned().flatten())
+            .get_or_insert_default()
     }
 
     pub fn is_open(&self) -> bool {

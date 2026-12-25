@@ -21,8 +21,8 @@ fn tools() -> Value {
          "inputSchema":{"type":"object","properties":{}}},
         {"name":"inspect","description":"List workspace files and npm imports. Give a path to read its current source and resolved imports. Use offset to continue a long file.",
          "inputSchema":{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","minimum":0}}}},
-        {"name":"edit","description":"Apply an atomic file batch at base revision. Each changes value is full source, null to delete, or {append,tail} to stream. Check error before building.",
-         "inputSchema":{"type":"object","properties":{"base":revision,"changes":{"type":"object","additionalProperties":{"anyOf":[{"type":"string"},{"type":"null"},{"type":"object","properties":{"append":{"type":"string"},"tail":{"type":"string"}},"required":["append"]}]}}},"required":["base","changes"]}}
+        {"name":"edit","description":"Apply an atomic file batch at base revision. For small edits use {find,replace} with one exact match. You can also send full source, null to delete, or {append,tail} to stream. Check error before building.",
+         "inputSchema":{"type":"object","properties":{"base":revision,"changes":{"type":"object","additionalProperties":{"anyOf":[{"type":"string"},{"type":"null"},{"type":"object","properties":{"find":{"type":"string"},"replace":{"type":"string"}},"required":["find","replace"]},{"type":"object","properties":{"append":{"type":"string"},"tail":{"type":"string"}},"required":["append"]}]}}},"required":["base","changes"]}}
     ])
 }
 
