@@ -1,4 +1,4 @@
-import {test, before, after} from 'node:test';
+import {test, beforeEach, afterEach} from 'node:test';
 import {execFileSync, spawn} from 'node:child_process';
 import {once} from 'node:events';
 import {createInterface} from 'node:readline';
@@ -8,12 +8,12 @@ import assert from 'node:assert/strict';
 const bin = resolve(process.env.CARGO_TARGET_DIR ?? 'target', 'release/livepage');
 let child, env, url, token;
 
-before(async () => {
+beforeEach(async () => {
   child = spawn(bin, ['serve','examples/react','App.tsx'], {stdio:['ignore','pipe','inherit']});
   ({url, token} = JSON.parse((await once(child.stdout,'data'))[0]));
   env = {...process.env, LIVEPAGE_URL:url, LIVEPAGE_TOKEN:token};
 });
-after(() => child.kill());
+afterEach(() => child.kill());
 
 function cli(name, input = {}) {
   return JSON.parse(execFileSync(bin, ['agent', name, JSON.stringify(input)], {env, stdio:'pipe'}));
@@ -67,8 +67,8 @@ test('preview distinguishes no viewer, mounted revisions and compile errors', as
   const check = () => cli('preview',{waitMs:2000});
   const first = check();
   assert(first.ready);
-  assert.equal(first.heading,'Updated');
-  cli('edit',{base:first.revision,changes:{'App.tsx':{find:'Updated',replace:'Mounted'}}});
+  assert.equal(first.heading,'React preview');
+  cli('edit',{base:first.revision,changes:{'App.tsx':{find:'React preview',replace:'Mounted'}}});
   const next = check();
   assert(next.ready);
   assert.equal(next.heading,'Mounted');
@@ -110,9 +110,34 @@ test('browser download contains the requested static revision and expires on edi
     assert.equal(await readFile(resolve(dir,name),'utf8'),content);
   }
   await page.goto('file://'+resolve(dir,'index.html'));
-  assert.equal(await page.locator('h1').textContent(),'Mounted');
+  assert.equal(await page.locator('h1').textContent(),'React preview');
   await page.getByRole('button').click();
   assert.equal(await page.locator('button').textContent(),'Count 1');
-  cli('edit',{base,changes:{'App.tsx':{find:'Mounted',replace:'Later'}}});
+  cli('edit',{base,changes:{'App.tsx':{find:'React preview',replace:'Later'}}});
   assert.equal((await fetch(result.downloadUrl)).status,409);
+});
+
+test('build sends only changed assets, preserves hash identity and pins revision', async () => {
+  const {revision:base} = cli('state');
+  const previous = cli('build',{base});
+  const known = Object.fromEntries(Object.entries(previous.files).map(([name,asset])=>[name,asset.hash]));
+  const delta = async revision => {
+    const response = await fetch(url+'build',{method:'POST',headers:{authorization:'Bearer '+token},body:JSON.stringify({base:revision,known})});
+    assert(response.ok);
+    return response.json();
+  };
+  assert.deepEqual(await delta(base),{});
+  const {source} = cli('inspect',{path:'App.tsx'});
+  const find = source.match(/<h1[^>]*>([^<]*)</)[1];
+  const {revision} = cli('edit',{base,changes:{'App.tsx':{find,replace:'Changed title'}}});
+  const current = cli('build',{base:revision,known});
+  assert.deepEqual(current.changed,['app.js']);
+  assert.equal(current.files['vendor.js'].hash, known['vendor.js']);
+  const patch = await delta(revision);
+  assert.deepEqual(Object.keys(patch),['app.js']);
+  assert.match(patch['app.js'],/Changed title/);
+  assert.throws(()=>cli('build',{base}));
+  const broken = cli('edit',{base:revision,changes:{'App.tsx':'export default () => ('}});
+  assert(broken.error);
+  assert.throws(()=>cli('build',{base:broken.revision}));
 });

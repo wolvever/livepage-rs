@@ -63,6 +63,21 @@ try {
     assert.equal(response.status,200);
     assert((await response.arrayBuffer()).byteLength > built.files['vendor.js'].bytes);
   });
+  const hashes = files => Object.fromEntries(Object.entries(files).map(([name,a]) => [name,a.hash]));
+  let known = hashes(built.files);
+  await measure('unchangedBuild',async () => {
+    assert.deepEqual((await call('build',{base,known})).changed, []);
+  });
+  await measure('editAndBuild',async i => {
+    await edit('Build ' + i);
+    const result = await call('build',{base,known});
+    assert.deepEqual(result.changed, ['app.js']);
+    known = hashes(result.files);
+    if (i === 49) {
+      const sizes = Object.values(result.files).map(f=>f.bytes);
+      console.log(JSON.stringify({staticBytes:sizes.reduce((a,b)=>a+b,0),changedBytes:result.files['app.js'].bytes}));
+    }
+  });
 } finally {
   await browser?.close();
   agent?.kill();

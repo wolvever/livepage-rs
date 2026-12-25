@@ -23,8 +23,8 @@ fn tools() -> Value {
          "inputSchema":{"type":"object","properties":{"waitMs":{"type":"integer","minimum":0,"maximum":5000}}}},
         {"name":"inspect","description":"List workspace files and npm imports. Give a path to read its current source and resolved imports. Use offset to continue a long file.",
          "inputSchema":{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","minimum":0}}}},
-        {"name":"build","description":"Build the exact current revision and return the user preview URL, downloadable static ZIP URL and file manifest. Links are local and the ZIP expires on edits.",
-         "inputSchema":{"type":"object","properties":{"base":revision},"required":["base"]}},
+        {"name":"build","description":"Build the exact current revision and return the user preview URL, downloadable static ZIP URL and file manifest. Links are local and the ZIP expires on edits. Pass known filename-to-hash pairs to see changed files.",
+         "inputSchema":{"type":"object","properties":{"base":revision,"known":{"type":"object","additionalProperties":{"type":"string"}}},"required":["base"]}},
         {"name":"edit","description":"Apply an atomic file batch at base revision. For small edits use {find,replace} with one exact match. You can also send full source, null to delete, or {append,tail} to stream. Check error before building.",
          "inputSchema":{"type":"object","properties":{"base":revision,"changes":{"type":"object","additionalProperties":{"anyOf":[{"type":"string"},{"type":"null"},{"type":"object","properties":{"find":{"type":"string"},"replace":{"type":"string"}},"required":["find","replace"]},{"type":"object","properties":{"append":{"type":"string"},"tail":{"type":"string"}},"required":["append"]}]}}},"required":["base","changes"]}}
     ])
@@ -95,10 +95,11 @@ impl Client {
         let params = &request["params"];
         let result = match request["method"].as_str() {
             Some("initialize") => {
-                let version = match params["protocolVersion"].as_str() {
-                    Some(v @ ("2024-11-05" | "2025-03-26" | "2025-06-18")) => v,
-                    _ => "2025-11-25",
-                };
+                let supported = ["2024-11-05", "2025-03-26", "2025-06-18"];
+                let version = params["protocolVersion"]
+                    .as_str()
+                    .filter(|v| supported.contains(v))
+                    .unwrap_or("2025-11-25");
                 json!({"protocolVersion":version,"capabilities":{"tools":{}},
                    "serverInfo":{"name":"livepage","version":env!("CARGO_PKG_VERSION")}})
             }

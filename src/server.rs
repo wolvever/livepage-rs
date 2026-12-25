@@ -337,6 +337,8 @@ struct Inspect {
 #[derive(Deserialize)]
 struct Build {
     base: u64,
+    #[serde(default)]
+    known: BTreeMap<String, String>,
 }
 
 fn authorized(headers: &HeaderMap, bearer: &str) -> bool {
@@ -388,11 +390,12 @@ async fn agent(
                 .lock()
                 .map_err(|_| anyhow!("project unavailable"))?
                 .release(build.base)?;
+            let changed = release.delta(&build.known);
             if uri.path() == "/build" {
-                return Ok(json!(release.files));
+                return Ok(json!(changed));
             }
             Ok(
-                json!({"revision":build.base,"files":release.manifest(),"previewUrl":app.preview_url(),
+                json!({"revision":build.base,"files":release.manifest(),"changed":changed.keys().collect::<Vec<_>>(),"previewUrl":app.preview_url(),
                 "downloadUrl":format!("http://{}/download/{}/{}",app.host,app.viewer,build.base)}),
             )
         })

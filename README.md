@@ -23,7 +23,7 @@ bin="${CARGO_TARGET_DIR:-target}/release/livepage"
 "$bin" serve examples/react App.tsx
 ```
 
-Open the loopback URL printed on stdout. Keep the bearer token private. Edit the file or send an edit to the API. For Vue use `examples/vue App.vue`. For a plain DOM example use `examples/dom main.ts`.
+Open the loopback `previewUrl` printed on stdout. Keep the bearer token private. Edit the file or send an edit to the API. For Vue use `examples/vue App.vue`. For a plain DOM example use `examples/dom main.ts`.
 
 For an existing project install its dependencies in that project, then run the binary with the project directory and its relative entry file. Set public `VITE_*` variables in the launching environment. The tool does not load dotenv files. Both preview and export expose these values to the page.
 
@@ -86,6 +86,55 @@ curl -fsS -X DELETE -H "Authorization: Bearer $ADMIN_TOKEN" "${ADMIN_URL}workspa
 - An explicit `warm` also prepares custom Tailwind CSS for the pool. The pool checks the config file, lockfile, source and stylesheet inputs. If the config reads other files or environment values, keep them fixed and run `warm` again when they change. Normal `serve` and export commands still execute custom configuration.
 - Each workspace uses a loopback port so browser routes can start at `/`. Allow enough file descriptors for one listener per workspace plus live connections. The preview URL and assets are readable by local clients. Tokens protect administration and agent operations. Use one trust boundary per pool.
 
+## Preview and download
+
+Open `previewUrl` from `serve` or the workspace creation response. The same page shows the mounted revision and a **Download ZIP** link. The plain `url` omits these controls. Share only the preview URL with viewers on the same machine. It grants read access to builds in this workspace. Keep the edit token and administrator credentials private.
+
+The ZIP contains `index.html`, `app.js`, `vendor.js` and `style.css`. Extract it and open `index.html`, or serve the directory at the site root. Apps with client routes or network services may require an HTTP host. The download link targets one revision. An edit invalidates the previous link. An invalid or incomplete draft cannot produce a release. A compile error keeps the last working page on screen.
+
+## CLI and MCP
+
+Start a workspace as above. Export its `url` as `LIVEPAGE_URL` and its `token` as `LIVEPAGE_TOKEN` in the client environment. The client accepts IPv4 loopback URLs and ignores proxy settings. For the included React example, begin at revision zero and open the preview URL.
+
+```sh
+"$bin" agent inspect
+"$bin" agent inspect '{"path":"App.tsx"}'
+"$bin" agent edit '{"base":0,"changes":{"App.tsx":{"find":"React preview","replace":"Hello"}}}'
+"$bin" agent preview '{"waitMs":2000}'
+"$bin" agent build '{"base":1}'
+```
+
+Use `-` in place of JSON to read standard input. Check the returned revision and error before the next step. For MCP, use the same environment and launch `livepage mcp` as a local stdio server. With Claude Code, a temporary session can use the absolute path to the binary.
+
+```sh
+claude --strict-mcp-config --mcp-config '{"mcpServers":{"livepage":{"command":"/absolute/path/to/livepage","args":["mcp"]}}}'
+```
+
+Each MCP server operates on one workspace. Its tools have the same names and JSON arguments as `livepage agent`. The server needs no direct filesystem access to the project.
+
+| Tool | HTTP endpoint | Result |
+| --- | --- | --- |
+| `state` | `GET /state` | Current revision, last receipt, error and viewer count |
+| `inspect` | `POST /inspect` | Entry, sources and npm packages. With `path`, returns the draft text and resolved local imports. Pass `next` back as `offset` for another 16,000 characters. Imports describe `compiledRevision`. |
+| `edit` | `POST /edit` | Updated revision or a conflict. A `find` and `replace` pair requires exactly one match in a file without a temporary tail. |
+| `preview` | `POST /preview` | Local URL, mounted heading, error and readiness. Optional `waitMs` waits up to 5 seconds for a browser receipt. A client must open the URL. |
+| `build` | `POST /release` | Revision, preview and download URLs, file sizes, BLAKE3 hashes and changed names. A browser is optional. |
+
+### Incremental output
+
+Builds use the current compiled graph and reuse the release for repeated requests at the same revision. Workspaces share the initial release. Later releases reuse unchanged vendor and style hashes. ZIPs are generated on demand. If any JavaScript module changes, the download unit for that code is the complete `app.js`.
+
+Keep the hashes of the files you actually have. Pass them as `known` to the build tool to see changed names. To fetch just the changed contents use `POST /build`. For example, after saving the first build and making another edit, set `BASE` to the new revision. This example uses jq.
+
+```sh
+known=$(jq -c '.files | map_values(.hash)' previous-release.json)
+body=$(jq -nc --argjson base "$BASE" --argjson known "$known" '{base:$base,known:$known}')
+curl -fsS -H "Authorization: Bearer $LIVEPAGE_TOKEN" -H 'Content-Type: application/json' \
+  -d "$body" "${LIVEPAGE_URL}build"
+```
+
+The response maps changed filenames to their full contents. Identical files produce no entries. Omit `known` to fetch all four files. The user-facing ZIP always contains all files.
+
 ## Agent API
 
 Use the workspace URL and token returned by the pool, or the pair printed by `serve`. Each request uses an Authorization header of the form `Bearer TOKEN`. The URL ends in a slash.
@@ -104,7 +153,7 @@ curl -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
 
 - `GET /state` returns the draft revision, last successful viewer receipt (`displayed`), active client count and latest error. A receipt means a synchronous mount completed. It does not measure display hardware or later network activity.
 - `POST /edit` accepts a batch of replacements, deletions (`null`) or appends. The temporary `tail` completes unfinished syntax for a preview. The next append discards the old tail. A conflict returns HTTP 409 without changing the draft. A syntax error advances the draft and leaves the prior page visible. Inspect `error` and use the returned revision for the next edit.
-- `POST /build` returns a JSON map of four static files for the requested revision. It rejects stale revisions, syntax errors and unfinished tails. It does not wait for a viewer or check runtime behavior. Check the viewer receipt first if you need visual confirmation.
+- `POST /build` returns a JSON map of static files for the requested revision. It rejects stale revisions, syntax errors and unfinished tails. It does not wait for a viewer or check runtime behavior. Check the viewer receipt first if you need visual confirmation.
 - API edits stay in memory. In `serve`, watched disk writes supersede edits to the same path. The CLI build reads disk. The limit is 4,096 files and 4 MiB of source. Send one batch per revision and await the response.
 
 ## Browser-only editing
@@ -140,6 +189,8 @@ Supported entries include a default React component, a React 18 entry that calls
 This is an early implementation for client-side pages. It assumes static imports and a single root. It does not implement arbitrary Vite transforms, HTML entry customization, asset pipelines, dynamic imports, SSR, routing on the preview server, package installation, cloud release jobs or TypeScript type checking. Keep cleanup functions for side effects. Module scope effects and asynchronous failures cannot be rolled back. Restart after changing dependencies or build configuration.
 
 ## Checks
+
+See [agent benchmarks and reproduction steps](docs/agents.md) for the CLI, MCP and Chrome measurements.
 
 ```sh
 cargo test

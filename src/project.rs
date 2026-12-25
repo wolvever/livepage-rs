@@ -11,7 +11,7 @@ use std::{
     fs,
     hash::{Hash, Hasher},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 pub const RUNTIME: &str = include_str!("../web/runtime.js");
@@ -25,6 +25,7 @@ pub struct Frame {
     pub vendor: Arc<String>,
     pub css: Arc<String>,
     style_key: u64,
+    release: Mutex<Option<Arc<Release>>>,
 }
 
 pub enum Output {
@@ -38,6 +39,7 @@ pub struct Project {
     tools: Tools,
     pub graph: Graph,
     pub frame: Option<Arc<Frame>>,
+    last_release: Option<Arc<Release>>,
 }
 
 pub fn environment() -> BTreeMap<String, String> {
@@ -107,6 +109,7 @@ impl Project {
             root,
             graph,
             frame: None,
+            last_release: None,
         })
     }
 
@@ -207,6 +210,7 @@ impl Project {
             css,
             vendor,
             style_key,
+            release: Mutex::default(),
         });
         self.frame = Some(Arc::clone(&frame));
         Ok(frame)
@@ -273,20 +277,33 @@ impl Project {
         )
     }
 
-    pub fn release(&self, base: u64) -> Result<Release> {
+    pub fn release(&mut self, base: u64) -> Result<Arc<Release>> {
         ensure!(base == self.graph.draft.revision, "revision conflict");
         ensure!(!self.graph.draft.is_open(), "incomplete draft");
         let Some(frame) = self.frame.as_ref().filter(|f| f.revision == base) else {
             anyhow::bail!("draft has errors")
         };
-        Ok(Release {
-            files: BTreeMap::from([
+        // The initial frame is shared by the pool. Only materialize output
+        // when requested, once per successful revision, even across workspaces.
+        let mut slot = frame
+            .release
+            .lock()
+            .map_err(|_| anyhow::anyhow!("release unavailable"))?;
+        let release = if let Some(cached) = slot.as_ref() {
+            Arc::clone(cached)
+        } else {
+            let files = BTreeMap::from([
                 ("index.html", Arc::new(static_html())),
                 ("app.js", Arc::new(self.script(frame, Output::Static)?)),
                 ("vendor.js", Arc::clone(&frame.vendor)),
                 ("style.css", Arc::clone(&frame.css)),
-            ]),
-        })
+            ]);
+            let current = Arc::new(Release::new(files, self.last_release.as_deref()));
+            *slot = Some(Arc::clone(&current));
+            current
+        };
+        self.last_release = Some(Arc::clone(&release));
+        Ok(release)
     }
 
     fn script(&self, frame: &Frame, mode: Output) -> Result<String> {
