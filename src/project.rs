@@ -1,6 +1,7 @@
+use crate::cache::{Cache, Stats, uses_tailwind};
 use crate::tools::{ROOT, Tools};
 use anyhow::{Result, ensure};
-use livepage_rs::{Change, Edit, Graph, MAX_BYTES, Snapshot, valid_name};
+use livepage_rs::{Change, Edit, Graph, MAX_BYTES, MAX_FILES, Snapshot, valid_name};
 use serde_json::json;
 use std::{
     collections::{BTreeMap, hash_map::DefaultHasher},
@@ -72,7 +73,10 @@ fn load(root: &Path, dir: &Path, edit: &mut Edit, size: &mut usize) -> Result<()
             load(root, &path, edit, size)?;
         } else if kind.is_file() && valid_name(name) && !name.ends_with(".d.ts") {
             *size += usize::try_from(file.metadata()?.len())?;
-            ensure!(*size <= MAX_BYTES, "source limit exceeded");
+            ensure!(
+                *size <= MAX_BYTES && edit.changes.len() < MAX_FILES,
+                "source limit exceeded"
+            );
             edit.changes
                 .insert(name.into(), Some(Change::Set(fs::read_to_string(path)?)));
         }
@@ -103,23 +107,53 @@ impl Project {
         })
     }
 
+    pub fn warm(&mut self) -> Result<Stats> {
+        let mut cache = Cache::open(&self.root, &mut self.graph)?;
+        let frame = self.render_inner(Some(&mut cache))?;
+        cache.save(&frame)
+    }
+
     pub fn render(&mut self) -> Result<Arc<Frame>> {
+        if self.graph.draft.revision != 0 || self.frame.is_some() {
+            return self.render_inner(None);
+        }
+        // An unavailable cache must never prevent previews or exports.
+        let mut cache = match Cache::open(&self.root, &mut self.graph) {
+            Ok(cache) => cache,
+            Err(e) => {
+                eprintln!("cache: {e}");
+                return self.render_inner(None);
+            }
+        };
+        let frame = self.render_inner(Some(&mut cache))?;
+        if let Err(err) = cache.save(&frame) {
+            eprintln!("cache: {err}");
+        }
+        Ok(frame)
+    }
+
+    fn render_inner(&mut self, mut cache: Option<&mut Cache>) -> Result<Arc<Frame>> {
         let tools = &self.tools;
         let view = self.graph.render(|path, text| {
             Ok(serde_json::from_str(
                 &tools.run(json!({"vue":path,"source":text}))?,
             )?)
         })?;
+        if let Some(disk) = cache.as_mut() {
+            disk.prepare(&self.root, &self.graph, &view)?;
+        }
         let previous = self.frame.as_ref();
         let vendor = if let Some(prev) = previous.filter(|f| f.view.packages == view.packages) {
             Arc::clone(&prev.vendor)
+        } else if let Some(js) = cache.as_ref().and_then(|c| c.vendor()) {
+            js
         } else if view.packages.is_empty() {
             Arc::new("globalThis.__packages={};".into())
         } else {
             Arc::new(tools.run(json!({"packages":view.packages}))?)
         };
 
-        let utilities = view.css.contains("@tailwind") || view.css.contains("@apply");
+        let utilities = uses_tailwind(&view);
         let mut hash = DefaultHasher::new();
         view.css.hash(&mut hash);
         if utilities {
@@ -130,6 +164,8 @@ impl Project {
         let style_key = hash.finish();
         let css = if let Some(prev) = previous.filter(|f| f.style_key == style_key) {
             Arc::clone(&prev.css)
+        } else if let Some(css) = cache.and_then(|c| c.tailwind()) {
+            css
         } else if utilities {
             let mut content = String::new();
             for path in view.modules.keys() {

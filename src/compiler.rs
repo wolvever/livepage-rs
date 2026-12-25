@@ -1,5 +1,5 @@
 use anyhow::{Result, anyhow, ensure};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
@@ -35,14 +35,11 @@ use swc_core::{
 
 pub type Imports = BTreeMap<String, BTreeSet<String>>;
 
-#[derive(Default, Debug, Serialize)]
+#[derive(Default, Debug, Serialize, Deserialize)]
 pub struct Unit {
     pub code: String,
-    #[serde(skip)]
     pub imports: Imports,
-    #[serde(skip)]
     pub css: String,
-    #[serde(skip)]
     pub candidates: u64,
     pub shape: String,
 }

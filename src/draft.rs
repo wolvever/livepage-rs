@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::{borrow::Cow, collections::BTreeMap};
 
 pub const MAX_BYTES: usize = 4 << 20;
-const MAX_FILES: usize = 512;
+pub const MAX_FILES: usize = 4096;
 
 #[derive(Debug, Deserialize)]
 pub struct Edit {

@@ -1,0 +1,264 @@
+// A single bounded snapshot per entry. Only the initial disk revision can read or write it.
+use crate::{project::Frame, tools::ROOT};
+use anyhow::{Context, Result, ensure};
+use livepage_rs::{Graph, Snapshot, Unit};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use tempfile::NamedTempFile;
+
+const LIMIT: usize = 32 << 20;
+const DIR: &str = ".livepage-cache";
+
+#[derive(Default, Serialize, Deserialize)]
+struct Image {
+    modules: BTreeMap<String, (String, Arc<Unit>)>,
+    vendor: Option<Asset>,
+    tailwind: Option<Asset>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Asset {
+    key: String,
+    output: Option<Arc<String>>,
+}
+
+#[derive(Default, Serialize)]
+pub struct Stats {
+    compiled: usize,
+    reused: usize,
+    vendor: &'static str,
+    tailwind: &'static str,
+}
+
+pub struct Cache {
+    file: PathBuf,
+    stamp: blake3::Hasher,
+    image: Image,
+    dirty: bool,
+    stats: Stats,
+}
+
+fn digest(data: &[u8]) -> String {
+    blake3::hash(data).to_hex().to_string()
+}
+
+// Include the actual transforms and their pinned toolchains in the format version.
+fn stamp() -> Result<blake3::Hasher> {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"livepage-1");
+    hash.update(include_bytes!("compiler.rs"));
+    hash.update(include_bytes!("graph.rs"));
+    hash.update(include_bytes!("../Cargo.lock"));
+    for name in ["package-lock.json", "web/sfc.mjs", "scripts/tools.mjs"] {
+        hash.update(&fs::read(Path::new(ROOT).join(name))?);
+    }
+    Ok(hash)
+}
+
+fn read(file: &Path, stamp: &blake3::Hasher) -> Option<Image> {
+    let meta = fs::symlink_metadata(file).ok()?;
+    if !meta.is_file() || meta.len() > u64::try_from(LIMIT).ok()? {
+        return None;
+    }
+    let bytes = fs::read(file).ok()?;
+    let (checksum, payload) = bytes.split_at_checked(32)?;
+    if checksum != stamp.clone().update(payload).finalize().as_bytes() {
+        return None;
+    }
+    serde_json::from_slice(payload).ok()
+}
+
+// Package output assumes a frozen install. Without a lock, keep only source transforms.
+fn dependencies(root: &Path) -> Option<blake3::Hasher> {
+    let mut hash = blake3::Hasher::new();
+    for dir in root.ancestors() {
+        let mut locked = false;
+        for name in [
+            "package.json",
+            "package-lock.json",
+            "npm-shrinkwrap.json",
+            "pnpm-lock.yaml",
+            "yarn.lock",
+            "bun.lock",
+            "bun.lockb",
+        ] {
+            let path = dir.join(name);
+            if !path.try_exists().ok()? {
+                continue;
+            }
+            hash.update(name.as_bytes())
+                .update(blake3::hash(&fs::read(path).ok()?).as_bytes());
+            locked |= name != "package.json";
+        }
+        if locked {
+            return Some(hash);
+        }
+    }
+    None
+}
+
+impl Cache {
+    pub fn open(root: &Path, graph: &mut Graph) -> Result<Self> {
+        let dir = root.join(DIR);
+        ensure!(!dir.is_symlink(), "cache directory is a symbolic link");
+        let file = dir.join(digest(graph.entry.as_bytes()));
+        let stamp = stamp()?;
+        let mut image = read(&file, &stamp).unwrap_or_default();
+        let count = image.modules.len();
+        image.modules.retain(|path, (hash, unit)| {
+            if graph
+                .draft
+                .text(path)
+                .is_some_and(|s| digest(s.as_bytes()) == *hash)
+            {
+                graph.restore(path.to_owned(), Arc::clone(unit));
+                true
+            } else {
+                false
+            }
+        });
+        Ok(Self {
+            file,
+            stamp,
+            dirty: count != image.modules.len(),
+            image,
+            stats: Stats::default(),
+        })
+    }
+
+    // Resolve imports again before this step. A missing file, a new extension or a
+    // changed index file can redirect an unchanged import to a different module.
+    pub fn prepare(&mut self, root: &Path, graph: &Graph, view: &Snapshot) -> Result<()> {
+        let mut source = blake3::Hasher::new();
+        let modules = &mut self.image.modules;
+        self.dirty |= modules.len() != view.modules.len();
+        modules.retain(|path, _| view.modules.contains_key(path));
+        self.stats.reused = modules.len();
+        self.stats.compiled = view.modules.len() - modules.len();
+        self.dirty |= self.stats.compiled != 0;
+        for (path, unit) in &view.modules {
+            let (hash, _) = modules.entry(path.to_owned()).or_insert_with(|| {
+                let text = graph.draft.text(path).unwrap_or_default();
+                (digest(text.as_bytes()), Arc::clone(unit))
+            });
+            // SWC's shape covers every byte except JSX text. A heading edit
+            // keeps all utility declarations. Vue and other inputs use the full source.
+            let style_input = if unit.shape.is_empty() {
+                hash.as_str()
+            } else {
+                unit.shape.as_str()
+            };
+            source
+                .update(path.as_bytes())
+                .update(&[0])
+                .update(style_input.as_bytes())
+                .update(&[0]);
+        }
+        let utilities = uses_tailwind(view);
+        let deps = if utilities || !view.packages.is_empty() {
+            dependencies(root)
+        } else {
+            None
+        };
+        let vendor = if !view.packages.is_empty() {
+            let imports = serde_json::to_vec(&view.packages)?;
+            deps.clone()
+                .map(|mut h| h.update(&imports).finalize().to_hex().to_string())
+        } else {
+            None
+        };
+        // User configuration is executable code. It can read arbitrary files and environment.
+        let configured = utilities
+            && ["js", "cjs", "ts", "mjs"]
+                .iter()
+                .any(|ext| root.join(format!("tailwind.config.{ext}")).exists());
+        let style = if utilities && !configured {
+            deps.map(|mut h| {
+                h.update(source.finalize().as_bytes())
+                    .update(view.css.as_bytes())
+                    .finalize()
+                    .to_hex()
+                    .to_string()
+            })
+        } else {
+            None
+        };
+        for (asset, key) in [
+            (&mut self.image.vendor, vendor),
+            (&mut self.image.tailwind, style),
+        ] {
+            if asset.as_ref().map(|a| &a.key) != key.as_ref() {
+                self.dirty = true;
+                *asset = key.map(|key| Asset { key, output: None });
+            }
+        }
+        self.stats.vendor = if view.packages.is_empty() {
+            "none"
+        } else if self.vendor().is_some() {
+            "hit"
+        } else {
+            "built"
+        };
+        self.stats.tailwind = if !utilities {
+            "none"
+        } else if self.tailwind().is_some() {
+            "hit"
+        } else {
+            "built"
+        };
+        Ok(())
+    }
+
+    pub fn vendor(&self) -> Option<Arc<String>> {
+        self.image
+            .vendor
+            .as_ref()
+            .and_then(|a| a.output.as_ref().map(Arc::clone))
+    }
+    pub fn tailwind(&self) -> Option<Arc<String>> {
+        self.image
+            .tailwind
+            .as_ref()
+            .and_then(|a| a.output.as_ref().map(Arc::clone))
+    }
+
+    pub fn save(mut self, frame: &Frame) -> Result<Stats> {
+        if self.dirty {
+            if let Some(asset) = &mut self.image.vendor {
+                asset.output = Some(Arc::clone(&frame.vendor));
+            }
+            if let Some(asset) = &mut self.image.tailwind {
+                asset.output = Some(Arc::clone(&frame.css));
+            }
+            let payload = serde_json::to_vec(&self.image)?;
+            ensure!(
+                payload.len() + 32 <= LIMIT,
+                "template snapshot exceeds 32 MiB"
+            );
+            let dir = self.file.parent().context("invalid cache path")?;
+            if !dir.exists() {
+                fs::create_dir_all(dir)?;
+                match fs::File::create_new(dir.join(".gitignore")) {
+                    Ok(mut file) => file.write_all(b"*\n")?,
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            let mut temp = NamedTempFile::new_in(dir)?;
+            temp.write_all(self.stamp.update(&payload).finalize().as_bytes())?;
+            temp.write_all(&payload)?;
+            temp.persist(&self.file)?;
+        }
+        Ok(self.stats)
+    }
+}
+
+pub fn uses_tailwind(view: &Snapshot) -> bool {
+    view.css.contains("@tailwind") || view.css.contains("@apply")
+}

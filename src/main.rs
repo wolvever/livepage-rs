@@ -1,3 +1,4 @@
+mod cache;
 mod project;
 mod server;
 mod tools;
@@ -7,6 +8,12 @@ use std::{env, path::Path};
 fn main() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     match args.as_slice() {
+        [command, root, entry] if command == "warm" => {
+            let mut project =
+                project::Project::open(Path::new(root).canonicalize()?, entry.to_owned())?;
+            println!("{}", serde_json::to_string(&project.warm()?)?);
+            Ok(())
+        }
         [command, root, entry] if command == "serve" => server::serve(project::Project::open(
             Path::new(root).canonicalize()?,
             entry.to_owned(),
@@ -23,6 +30,6 @@ fn main() -> Result<()> {
                 },
             )
         }
-        _ => bail!("livepage serve ROOT ENTRY | livepage (build|browser) ROOT ENTRY OUTPUT"),
+        _ => bail!("livepage (serve|warm) ROOT ENTRY | livepage (build|browser) ROOT ENTRY OUTPUT"),
     }
 }

@@ -4,6 +4,7 @@ Edit a React, Vue or DOM page as a stream of source changes. Use the same Rust m
 
 | Mode | Where edits compile | Output |
 | --- | --- | --- |
+| `warm` | Local Rust process | Prepare a reusable snapshot for one template entry |
 | `serve` | Local Rust process | File watcher, agent HTTP API and one WebSocket per viewer |
 | `browser` | Rust compiled to WebAssembly | Static folder with an in-page editor API. The compiler loads on the first edit |
 | `build` | Local Rust process | Static site without the editor, WebAssembly or a live connection |
@@ -32,6 +33,28 @@ For an existing project install its dependencies in that project, then run the b
 
 Choose an empty output directory. Serve static files at the site root. Configure your host to return index.html for client routes.
 
+## Start from an existing React or Vue template
+
+Install the template dependencies from its lockfile. Warm the same entry you will serve or build. For example, run these commands on a React app.
+
+```sh
+"$bin" warm /path/to/starter src/main.tsx
+"$bin" serve /path/to/starter src/main.tsx
+```
+
+Use the Vue component path, such as `src/App.vue`, for a Vue starter. The first successful `serve`, `build` or `browser` also warms the cache. Run `warm` again to see the reuse counts. A React template with 200 components, an entry and a stylesheet can report
+
+```json
+{"compiled":0,"reused":202,"vendor":"hit","tailwind":"hit"}
+```
+
+When creating new workspaces, **include the hidden `.livepage-cache/` directory in the trusted template archive**. A normal Git clone omits it. Keep the same relative source paths, tool versions, dependency manifests and lockfile. The cache contains executable project and dependency code. Keep it private to the project. Do not accept snapshots from untrusted sources.
+
+- Each entry has one snapshot of its reachable modules. Startup still reads source files, checks their contents and resolves imports again. Changed files compile individually. New imports load on demand. Counts include stylesheets.
+- Reuse of the npm bundle requires the same imported symbols and a frozen install. Without a lockfile, only source transforms persist. After editing installed packages or linked dependencies outside the lockfile, delete `.livepage-cache/` and restart.
+- Default Tailwind output can be reused across JSX text edits. Changes to class declarations or CSS trigger a new pass. Custom Tailwind configurations run on each startup because they can depend on other files or environment values.
+- The cache stores the initial disk revision. The editor keeps subsequent changes in memory. A restart checks saved files. A failed compile leaves the previous snapshot intact. On a missing or damaged snapshot the next successful build replaces it atomically. Normal previews and builds can run without a writable cache. Explicit `warm` reports write errors. Snapshots are limited to 32 MiB per entry.
+
 ## Agent API
 
 Use the URL and token from stdout. Each request uses an Authorization header of the form `Bearer TOKEN`. The URL ends in a slash.
@@ -51,7 +74,7 @@ curl -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
 - `GET /state` returns the draft revision, last successful viewer receipt (`displayed`), active client count and latest error. A receipt means a synchronous mount completed. It does not measure display hardware or later network activity.
 - `POST /edit` accepts a batch of replacements, deletions (`null`) or appends. The temporary `tail` completes unfinished syntax for a preview. The next append discards the old tail. A conflict returns HTTP 409 without changing the draft. A syntax error advances the draft and leaves the prior page visible. Inspect `error` and use the returned revision for the next edit.
 - `POST /build` returns a JSON map of four static files for the requested revision. It rejects stale revisions, syntax errors and unfinished tails. It does not wait for a viewer or check runtime behavior. Check the viewer receipt first if you need visual confirmation.
-- API edits stay in memory. Watched disk writes supersede edits to the same path. The CLI build reads disk. The limit is 512 files and 4 MiB of source. Send one batch per revision and await the response.
+- API edits stay in memory. Watched disk writes supersede edits to the same path. The CLI build reads disk. The limit is 4,096 files and 4 MiB of source. Send one batch per revision and await the response.
 
 ## Browser-only editing
 

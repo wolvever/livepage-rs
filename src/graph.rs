@@ -72,6 +72,13 @@ impl Graph {
             cache: BTreeMap::new(),
         }
     }
+
+    /// Seed a validated transform. Import links are always resolved against the current draft.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn restore(&mut self, path: String, unit: Arc<Unit>) {
+        self.cache.insert(path, unit);
+    }
+
     #[cfg(target_arch = "wasm32")]
     pub(crate) fn seed(&mut self, path: String, imports: Imports, css: String) {
         self.cache.insert(
