@@ -1,6 +1,6 @@
 // Use a disposable app copy. Arguments: mode URL server-pid root module heading [count]
 import {chromium} from 'playwright-core';
-import {execFileSync} from 'node:child_process';
+import {memory} from './memory.mjs';
 import {writeFile, readFile} from 'node:fs/promises';
 import {setTimeout as delay} from 'node:timers/promises';
 import assert from 'node:assert/strict';
@@ -11,28 +11,6 @@ assert(['watch','agent','browser'].includes(mode));
 const file = resolve(root,path);
 const original = await readFile(file,'utf8');
 assert.equal(original.split(heading).length,2);
-
-function memory(...roots) {
-  const table = execFileSync('ps',['-axo','pid=,ppid=,rss=,time='],{encoding:'utf8'})
-    .trim().split('\n').map(row => row.trim().split(/\s+/));
-  return roots.map(parent => {
-    const ids = new Set([String(parent)]);
-    let n;
-    do {
-      n=ids.size;
-      for(const [id,ppid] of table) if(ids.has(ppid)) ids.add(id);
-    } while(n !== ids.size);
-    let rss=0,cpu=0;
-    for(const [id,,kb,time] of table) if(ids.has(id)){
-      rss+=Number(kb);
-      cpu+=time.split(':').reduce((sum,v)=>sum*60+Number(v),0);
-    }
-    assert(rss>0);
-    const physicalMiB = process.platform === 'darwin'
-      ? Number(execFileSync('python3',[new URL('footprint.py',import.meta.url).pathname,...ids])) : undefined;
-    return {n,physicalMiB,rssMiB:Math.round(rss/1024),cpuMs:Math.round(cpu*1000)};
-  });
-}
 
 let base=0;
 const browser=await chromium.launch({channel:'chrome'});

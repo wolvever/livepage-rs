@@ -1,6 +1,6 @@
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::{borrow::Cow, collections::BTreeMap};
+use std::{borrow::Cow, collections::BTreeMap, sync::Arc};
 
 pub const MAX_BYTES: usize = 4 << 20;
 pub const MAX_FILES: usize = 4096;
@@ -22,16 +22,19 @@ pub enum Change {
     },
 }
 
-#[derive(Default, Debug, Serialize, Deserialize)]
+#[derive(Clone, Default, Debug, Serialize, Deserialize)]
 struct File {
     text: String,
     tail: String,
 }
 
-#[derive(Default, Debug, Serialize, Deserialize)]
+#[derive(Clone, Default, Debug, Serialize, Deserialize)]
 pub struct Draft {
     pub revision: u64,
-    files: BTreeMap<String, File>,
+    // A missing key inherits the template. A tombstone hides a template file.
+    base: Arc<BTreeMap<String, Option<File>>>,
+    files: BTreeMap<String, Option<File>>,
+    count: usize,
     bytes: usize,
 }
 
@@ -51,14 +54,34 @@ pub fn valid_name(path: &str) -> bool {
 }
 
 impl Draft {
+    pub(crate) fn freeze(&mut self) -> Result<()> {
+        ensure!(
+            self.base.is_empty() && !self.is_open(),
+            "expected a complete, standalone draft"
+        );
+        self.base = Arc::new(std::mem::take(&mut self.files));
+        Ok(())
+    }
+
+    pub(crate) fn inherits(&self, path: &str) -> bool {
+        !self.files.contains_key(path)
+    }
+
+    fn file(&self, path: &str) -> Option<&File> {
+        self.files
+            .get(path)
+            .or_else(|| self.base.get(path))?
+            .as_ref()
+    }
+
     // Validate the complete batch before changing any source. Tails never enter the append buffer.
     pub fn apply(&mut self, edit: &Edit) -> Result<()> {
         ensure!(edit.base == self.revision, "revision conflict");
         ensure!(!edit.changes.is_empty(), "empty edit");
-        let (mut bytes, mut count) = (self.bytes, self.files.len());
+        let (mut bytes, mut count) = (self.bytes, self.count);
         for (name, change) in &edit.changes {
             ensure!(valid_name(name), "invalid source path: {name}");
-            let old = self.files.get(name);
+            let old = self.file(name);
             if let Some(f) = old {
                 bytes -= f.text.len() + f.tail.len();
                 count -= 1;
@@ -79,35 +102,44 @@ impl Draft {
         for (path, change) in &edit.changes {
             match change {
                 None => {
-                    self.files.remove(path);
+                    if self.base.contains_key(path) {
+                        self.files.insert(path.to_owned(), None);
+                    } else {
+                        self.files.remove(path);
+                    }
                 }
                 Some(Change::Set(text)) => {
                     self.files.insert(
                         path.to_owned(),
-                        File {
+                        Some(File {
                             text: text.to_owned(),
                             tail: String::new(),
-                        },
+                        }),
                     );
                 }
                 Some(Change::Append { append, tail }) => {
-                    let file = self.files.entry(path.to_owned()).or_default();
+                    let file = self
+                        .files
+                        .entry(path.to_owned())
+                        .or_insert_with(|| self.base.get(path).cloned().flatten())
+                        .get_or_insert_default();
                     file.text.push_str(append);
                     file.tail.clone_from(tail);
                 }
             }
         }
         self.bytes = bytes;
+        self.count = count;
         self.revision += 1;
         Ok(())
     }
 
     pub fn is_open(&self) -> bool {
-        self.files.values().any(|f| !f.tail.is_empty())
+        self.files.values().flatten().any(|f| !f.tail.is_empty())
     }
 
     pub fn text(&self, path: &str) -> Option<Cow<'_, str>> {
-        let f = self.files.get(path)?;
+        let f = self.file(path)?;
         Some(if f.tail.is_empty() {
             Cow::Borrowed(&f.text)
         } else {
@@ -116,9 +148,13 @@ impl Draft {
     }
 
     pub fn contains(&self, path: &str) -> bool {
-        self.files.contains_key(path)
+        self.file(path).is_some()
     }
     pub fn names(&self) -> impl Iterator<Item = &str> {
-        self.files.keys().map(String::as_str)
+        self.base
+            .keys()
+            .filter(|k| self.inherits(k))
+            .chain(self.files.iter().filter_map(|(k, v)| v.as_ref().map(|_| k)))
+            .map(String::as_str)
     }
 }

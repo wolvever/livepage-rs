@@ -18,6 +18,7 @@ struct Job {
     reply: SyncSender<Result<String>>,
 }
 
+#[derive(Clone)]
 pub struct Tools(SyncSender<Job>);
 
 #[derive(Deserialize)]

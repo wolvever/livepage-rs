@@ -36,7 +36,15 @@ pub struct Stats {
     tailwind: &'static str,
 }
 
+#[derive(PartialEq, Eq)]
+pub enum Usage {
+    Project,
+    Warm,
+    Pool,
+}
+
 pub struct Cache {
+    usage: Usage,
     file: PathBuf,
     stamp: blake3::Hasher,
     image: Image,
@@ -104,7 +112,7 @@ fn dependencies(root: &Path) -> Option<blake3::Hasher> {
 }
 
 impl Cache {
-    pub fn open(root: &Path, graph: &mut Graph) -> Result<Self> {
+    pub fn open(root: &Path, graph: &mut Graph, usage: Usage) -> Result<Self> {
         let dir = root.join(DIR);
         ensure!(!dir.is_symlink(), "cache directory is a symbolic link");
         let file = dir.join(digest(graph.entry.as_bytes()));
@@ -124,6 +132,7 @@ impl Cache {
             }
         });
         Ok(Self {
+            usage,
             file,
             stamp,
             dirty: count != image.modules.len(),
@@ -173,19 +182,29 @@ impl Cache {
         } else {
             None
         };
-        // User configuration is executable code. It can read arbitrary files and environment.
-        let configured = utilities
-            && ["js", "cjs", "ts", "mjs"]
-                .iter()
-                .any(|ext| root.join(format!("tailwind.config.{ext}")).exists());
-        let style = if utilities && !configured {
-            deps.map(|mut h| {
-                h.update(source.finalize().as_bytes())
-                    .update(view.css.as_bytes())
-                    .finalize()
-                    .to_hex()
-                    .to_string()
-            })
+        // Only explicit warm can prepare executable configuration for an
+        // immutable pool. Normal previews always run user configuration.
+        let config = ["js", "cjs", "ts", "mjs"]
+            .iter()
+            .map(|ext| root.join(format!("tailwind.config.{ext}")))
+            .find(|path| utilities && path.exists());
+        let style = if utilities && let Some(mut hash) = deps {
+            hash.update(source.finalize().as_bytes())
+                .update(view.css.as_bytes());
+            if let Some(path) = config {
+                if self.usage == Usage::Warm {
+                    // Re-run even when the config reads untracked inputs.
+                    self.image.tailwind = None;
+                }
+                if self.usage == Usage::Project {
+                    None
+                } else {
+                    hash.update(b"frozen-config").update(&fs::read(path)?);
+                    Some(hash.finalize().to_hex().to_string())
+                }
+            } else {
+                Some(hash.finalize().to_hex().to_string())
+            }
         } else {
             None
         };

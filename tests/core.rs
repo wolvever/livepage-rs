@@ -69,3 +69,55 @@ fn only_jsx_text_edits_keep_the_component_shape() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn frozen_graph_shares_sources_and_units_but_not_edits() -> anyhow::Result<()> {
+    use std::sync::Arc;
+    let mut graph = livepage_rs::Graph::new("main.ts".into());
+    graph.apply(&serde_json::from_str(
+        r#"{"base":0,"changes":{"main.ts":"import './item';","item.ts":"export const x=1;"}}"#,
+    )?)?;
+    let initial = graph.render(|_, _| unreachable!())?;
+    graph.freeze()?;
+    let mut other = graph.clone();
+    let view = other.render(|_, _| unreachable!())?;
+    assert!(Arc::ptr_eq(
+        &initial.modules["item.ts"],
+        &view.modules["item.ts"]
+    ));
+    assert_eq!(
+        graph.draft.text("item.ts").unwrap().as_ptr(),
+        other.draft.text("item.ts").unwrap().as_ptr()
+    );
+    other.apply(&serde_json::from_str(
+        r#"{"base":1,"changes":{"item.ts":{"append":"export const y=","tail":"2;"}}}"#,
+    )?)?;
+    assert!(other.draft.is_open());
+    let edited = other.render(|_, _| unreachable!())?;
+    assert_eq!(edited.delta(Some(&initial)).len(), 1);
+    assert!(edited.modules["item.ts"].code.contains("y"));
+    other.apply(&serde_json::from_str(
+        r#"{"base":2,"changes":{"item.ts":null}}"#,
+    )?)?;
+    assert!(other.render(|_, _| unreachable!()).is_err());
+    assert_eq!(other.draft.names().collect::<Vec<_>>(), ["main.ts"]);
+    other.apply(&serde_json::from_str(
+        r#"{"base":3,"changes":{"item.ts":{"append":"export const z=3;"}}}"#,
+    )?)?;
+    assert_eq!(
+        other.draft.text("item.ts").as_deref(),
+        Some("export const z=3;")
+    );
+    assert_eq!(
+        graph.draft.text("item.ts").as_deref(),
+        Some("export const x=1;")
+    );
+    assert!(!graph.draft.is_open());
+    assert!(
+        graph
+            .render(|_, _| unreachable!())?
+            .delta(Some(&initial))
+            .is_empty()
+    );
+    Ok(())
+}

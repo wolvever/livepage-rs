@@ -1,15 +1,15 @@
 use crate::project::{CLIENT, Frame, HTML, Project, RUNTIME, environment, source_root};
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     body::Bytes,
     extract::{
-        DefaultBodyLimit, State,
+        DefaultBodyLimit, Path, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
     http::{HeaderMap, StatusCode, Uri, header},
     response::{Html, IntoResponse, Response},
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use livepage_rs::{Change, Edit, MAX_BYTES, valid_name};
 use notify::{RecursiveMode, Watcher};
@@ -23,6 +23,7 @@ use std::{
     time::Duration,
 };
 use tokio::sync::watch;
+use tower_layer::Layer;
 
 #[derive(Default, Serialize)]
 struct Status {
@@ -39,11 +40,42 @@ struct App {
     entry: String,
     bearer: String,
     host: String,
+    template: Option<Bytes>,
+    closed: watch::Sender<bool>,
 }
 
 type Shared = Arc<App>;
 
 impl App {
+    fn new(
+        project: Project,
+        host: String,
+        token: &str,
+        template: Option<Bytes>,
+        error: Option<String>,
+    ) -> Shared {
+        Arc::new(Self {
+            entry: project.graph.entry.to_owned(),
+            latest: watch::channel(project.frame.clone()).0,
+            project: Mutex::new(project),
+            status: Mutex::new(Status {
+                error,
+                ..Status::default()
+            }),
+            bearer: format!("Bearer {token}"),
+            host,
+            template,
+            closed: watch::channel(false).0,
+        })
+    }
+
+    async fn shutdown(&self) {
+        let mut rx = self.closed.subscribe();
+        if let Err(err) = rx.wait_for(|closed| *closed).await {
+            eprintln!("shutdown: {err}");
+        }
+    }
+
     fn status(&self) -> std::sync::MutexGuard<'_, Status> {
         self.status
             .lock()
@@ -157,6 +189,15 @@ struct Receipt {
     error: Option<String>,
 }
 
+fn update(entry: &str, frame: &Frame, prev: Option<&Frame>) -> String {
+    let css = prev
+        .is_none_or(|last| !Arc::ptr_eq(&frame.css, &last.css))
+        .then_some(frame.css.as_str());
+    json!({"revision":frame.revision,"entry":entry,"env":prev.is_none().then(environment),
+        "changes":frame.view.delta(prev.map(|f|&f.view)), "css":css})
+    .to_string()
+}
+
 async fn stream(app: &App, mut socket: WebSocket) -> Result<()> {
     let mut rx = app.latest.subscribe();
     let mut previous: Option<Arc<Frame>> = None;
@@ -176,12 +217,14 @@ async fn stream(app: &App, mut socket: WebSocket) -> Result<()> {
                 .await?;
             break;
         }
-        let css = prev
-            .is_none_or(|last| !Arc::ptr_eq(&frame.css, &last.css))
-            .then_some(frame.css.as_str());
-        let msg = json!({"revision":frame.revision,"entry":app.entry,"env":prev.is_none().then(environment),
-            "changes":frame.view.delta(prev.map(|f|&f.view)), "css":css});
-        socket.send(Message::Text(msg.to_string().into())).await?;
+        // The socket retains its largest output buffer. Serve the common
+        // initial payload as shared HTTP bytes and keep only deltas here.
+        let msg = if app.template.is_some() && frame.revision == 0 {
+            Message::Text(r#"{"template":true}"#.into())
+        } else {
+            Message::Text(update(&app.entry, &frame, prev).into())
+        };
+        socket.send(msg).await?;
         let Some(Ok(Message::Text(reply))) = socket.recv().await else {
             break;
         };
@@ -205,19 +248,28 @@ async fn stream(app: &App, mut socket: WebSocket) -> Result<()> {
     Ok(())
 }
 
-async fn events(State(app): State<Shared>, headers: HeaderMap, ws: WebSocketUpgrade) -> Response {
+async fn events(
+    Extension(app): Extension<Shared>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
     if headers.get(header::ORIGIN).and_then(|v| v.to_str().ok())
         != Some(&format!("http://{}", app.host))
     {
         return StatusCode::FORBIDDEN.into_response();
     }
-    ws.on_upgrade(move |socket| async move {
-        app.status().clients += 1;
-        if let Err(err) = stream(&app, socket).await {
-            eprintln!("viewer: {err}");
-        }
-        app.status().clients -= 1;
-    })
+    ws.read_buffer_size(1024)
+        .write_buffer_size(0)
+        .on_upgrade(move |socket| async move {
+            app.status().clients += 1;
+            tokio::select! {
+                result = stream(&app, socket) => if let Err(err) = result {
+                    eprintln!("viewer: {err}");
+                },
+                () = app.shutdown() => {}
+            }
+            app.status().clients -= 1;
+        })
 }
 
 #[derive(Deserialize)]
@@ -225,12 +277,20 @@ struct Build {
     base: u64,
 }
 
-async fn agent(State(app): State<Shared>, uri: Uri, headers: HeaderMap, body: Bytes) -> Response {
-    if headers
+fn authorized(headers: &HeaderMap, bearer: &str) -> bool {
+    headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        != Some(&app.bearer)
-    {
+        == Some(bearer)
+}
+
+async fn agent(
+    Extension(app): Extension<Shared>,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !authorized(&headers, &app.bearer) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     if uri.path() == "/state" {
@@ -261,35 +321,18 @@ async fn agent(State(app): State<Shared>, uri: Uri, headers: HeaderMap, body: By
     }
 }
 
-pub fn serve(mut project: Project) -> Result<()> {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-    listener.set_nonblocking(true)?;
-    let host = listener.local_addr()?.to_string();
+fn token() -> Result<String> {
     let mut random = [0u8; 24];
     getrandom::fill(&mut random).map_err(|e| anyhow!("{e}"))?;
-    let token = random
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect::<String>();
-    let initial = project.render();
-    let error = initial.as_ref().err().map(ToString::to_string);
-    let app = Arc::new(App {
-        entry: project.graph.entry.to_owned(),
-        project: Mutex::new(project),
-        latest: watch::channel(initial.ok()).0,
-        status: Mutex::new(Status {
-            error,
-            ..Status::default()
-        }),
-        bearer: format!("Bearer {token}"),
-        host: host.to_owned(),
-    });
-    let _watcher = watch_files(Arc::clone(&app))?;
+    Ok(random.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn preview() -> Router {
     const JS: [(header::HeaderName, &str); 2] = [
         (header::CONTENT_TYPE, "text/javascript"),
         (header::CACHE_CONTROL, "no-store"),
     ];
-    let router = Router::new()
+    Router::new()
         .route("/", get(|| async { Html(HTML) }))
         .route(
             "/app.js",
@@ -302,7 +345,7 @@ pub fn serve(mut project: Project) -> Result<()> {
         )
         .route(
             "/vendor.js",
-            get(move |State(app): State<Shared>| async move {
+            get(move |Extension(app): Extension<Shared>| async move {
                 let vendor = app
                     .latest
                     .borrow()
@@ -311,22 +354,150 @@ pub fn serve(mut project: Project) -> Result<()> {
                 (JS, vendor)
             }),
         )
+        .route(
+            "/template.json",
+            get(|Extension(app): Extension<Shared>| async move {
+                app.template
+                    .clone()
+                    .map(|bytes| {
+                        (
+                            [
+                                (header::CONTENT_TYPE, "application/json"),
+                                (header::CACHE_CONTROL, "no-store"),
+                            ],
+                            bytes,
+                        )
+                    })
+                    .ok_or(StatusCode::NOT_FOUND)
+            }),
+        )
         .route("/events", get(events))
         .route("/edit", post(agent))
         .route("/build", post(agent))
         .route("/state", get(agent))
         .layer(DefaultBodyLimit::max(MAX_BYTES * 2))
-        .with_state(Arc::clone(&app));
+}
+
+fn listen(start: impl FnOnce(String, String) -> Result<(Router, Option<Shared>)>) -> Result<()> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let host = listener.local_addr()?.to_string();
+    let token = token()?;
+    let (router, app) = start(host.to_owned(), token.to_owned())?;
+    let _watcher = app
+        .as_ref()
+        .map(|a| watch_files(Arc::clone(a)))
+        .transpose()?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(8)
+        .enable_all()
+        .build()?;
     println!(
         "{}",
-        json!({"url":format!("http://{host}/"),"token":token,"error":app.status().error})
+        json!({"url":format!("http://{host}/"),"token":token,
+        "error":app.as_ref().and_then(|a|a.status().error.clone())})
     );
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?
-        .block_on(async move {
-            axum::serve(tokio::net::TcpListener::from_std(listener)?, router)
-                .await
-                .context("serve preview")
-        })
+    runtime.block_on(async move {
+        axum::serve(tokio::net::TcpListener::from_std(listener)?, router).await
+    })?;
+    Ok(())
+}
+
+pub fn serve(mut project: Project) -> Result<()> {
+    let error = project.render().err().map(|err| err.to_string());
+    listen(|host, token| {
+        let app = App::new(project, host, &token, None, error);
+        Ok((preview().layer(Extension(Arc::clone(&app))), Some(app)))
+    })
+}
+
+struct Pool {
+    bearer: String,
+    template: Project,
+    payload: Bytes,
+    router: Router,
+    sessions: Mutex<BTreeMap<String, Shared>>,
+}
+
+async fn create(
+    State(pool): State<Arc<Pool>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
+    if !authorized(&headers, &pool.bearer) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|_| unavailable)?;
+    let host = listener.local_addr().map_err(|_| unavailable)?.to_string();
+    let secret = token().map_err(|_| unavailable)?;
+    let id = token().map_err(|_| unavailable)?;
+    let app = App::new(
+        pool.template.clone(),
+        host.to_owned(),
+        &secret,
+        Some(pool.payload.clone()),
+        None,
+    );
+    pool.sessions
+        .lock()
+        .map_err(|_| unavailable)?
+        .insert(id.to_owned(), Arc::clone(&app));
+    // Layer the workspace handle around the single shared route table.
+    let service = Extension(Arc::clone(&app)).layer(pool.router.clone());
+    let router = axum::ServiceExt::<axum::extract::Request>::into_make_service(service);
+    tokio::spawn(async move {
+        if let Err(err) = axum::serve(listener, router)
+            .with_graceful_shutdown(async move {
+                app.shutdown().await;
+            })
+            .await
+        {
+            eprintln!("workspace: {err}");
+        }
+    });
+    Ok(Json(
+        json!({"id":id,"url":format!("http://{host}/"),"token":secret}),
+    ))
+}
+
+async fn remove(
+    State(pool): State<Arc<Pool>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> StatusCode {
+    if !authorized(&headers, &pool.bearer) {
+        return StatusCode::UNAUTHORIZED;
+    }
+    let Ok(mut sessions) = pool.sessions.lock() else {
+        return StatusCode::INTERNAL_SERVER_ERROR;
+    };
+    let Some(app) = sessions.remove(&id) else {
+        return StatusCode::NOT_FOUND;
+    };
+    app.closed.send_replace(true);
+    StatusCode::NO_CONTENT
+}
+
+pub fn pool(template: Project) -> Result<()> {
+    let frame = template
+        .frame
+        .as_ref()
+        .ok_or_else(|| anyhow!("missing template"))?;
+    let payload = Bytes::from(update(&template.graph.entry, frame, None));
+    listen(|_, token| {
+        let pool = Arc::new(Pool {
+            bearer: format!("Bearer {token}"),
+            template,
+            payload,
+            router: preview(),
+            sessions: Mutex::default(),
+        });
+        let router = Router::new()
+            .route("/workspaces", post(create))
+            .route("/workspaces/{id}", delete(remove))
+            .with_state(pool);
+        Ok((router, None))
+    })
 }

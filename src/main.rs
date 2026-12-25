@@ -14,6 +14,10 @@ fn main() -> Result<()> {
             println!("{}", serde_json::to_string(&project.warm()?)?);
             Ok(())
         }
+        [command, root, entry] if command == "pool" => server::pool(
+            project::Project::open(Path::new(root).canonicalize()?, entry.to_owned())?
+                .template()?,
+        ),
         [command, root, entry] if command == "serve" => server::serve(project::Project::open(
             Path::new(root).canonicalize()?,
             entry.to_owned(),
@@ -30,6 +34,8 @@ fn main() -> Result<()> {
                 },
             )
         }
-        _ => bail!("livepage (serve|warm) ROOT ENTRY | livepage (build|browser) ROOT ENTRY OUTPUT"),
+        _ => bail!(
+            "livepage (serve|pool|warm) ROOT ENTRY | livepage (build|browser) ROOT ENTRY OUTPUT"
+        ),
     }
 }

@@ -146,3 +146,89 @@ test('a cached preview keeps agent drafts and public environment values out of t
   assert.doesNotMatch(js, /first-app|draft-only/);
   assert.equal(warm(root, entry, noNode).reused, 1);
 });
+
+async function pool(t, root, entry, env = process.env) {
+  const child = spawn(bin, ['pool', root, entry], {env, stdio: ['ignore', 'pipe', 'inherit']});
+  t.after(() => child.kill());
+  const [line] = await Promise.race([
+    once(child.stdout, 'data'),
+    once(child, 'exit').then(([code]) => assert.fail('pool exited with code ' + code)),
+  ]);
+  return JSON.parse(line.toString());
+}
+
+async function request({url, token}, path, body, method = body ? 'POST' : 'GET') {
+  return fetch(url + path, {
+    method, headers: {authorization: 'Bearer ' + token, 'content-type': 'application/json'},
+    body: JSON.stringify(body),
+  });
+}
+
+test('one read-only Vue snapshot serves independent workspaces without Node', async (t) => {
+  const {root} = await project(t);
+  const entry = 'src/App.vue';
+  await writeFile(join(root, entry), '<script setup>import {x} from "./x"</script><template>{{x}}</template>');
+  await writeFile(join(root, 'src/x.ts'), 'export const x="starter";');
+  warm(root, entry);
+  const cache = join(root, '.livepage-cache');
+  const file = join(cache, (await readdir(cache)).find(name => !name.startsWith('.')));
+  const before = await readFile(file);
+  // Force a partial miss. A writable cache would normally replace the snapshot.
+  await writeFile(join(root, 'src/x.ts'), 'export const x="updated";');
+  const admin = await pool(t, root, entry, noNode);
+  const create = async () => (await request(admin, 'workspaces', {})).json();
+  assert.equal((await fetch(admin.url + 'workspaces', {method:'POST'})).status, 401);
+  const a = await create(), b = await create();
+  assert.notEqual(a.url, b.url);
+  assert.equal((await request({...a, token:b.token}, 'state')).status, 401);
+  assert.equal((await request(a, 'edit', {base:0, changes:{'src/x.ts':'export const x="only-a";'}})).status, 200);
+  const build = async (w, base) => (await (await request(w, 'build', {base})).json())['app.js'];
+  assert.match(await build(a, 1), /only-a/);
+  assert.match(await build(b, 0), /updated/);
+  assert.equal((await request(a, 'edit', {base:1, changes:{'src/x.ts':null}})).status, 200);
+  assert.match((await (await request(a, 'state')).json()).error, /cannot resolve/);
+  assert.match(await build(await create(), 0), /updated/);
+  const path = 'workspaces/' + a.id;
+  assert.equal((await request({...admin, token:a.token}, path, undefined, 'DELETE')).status, 401);
+  assert.equal((await request(admin, path, undefined, 'DELETE')).status, 204);
+  assert.equal((await request(admin, path, undefined, 'DELETE')).status, 404);
+  assert.match(await build(b, 0), /updated/);
+  assert.deepEqual(await readFile(file), before);
+});
+
+test('pooled React edits keep Tailwind candidates private and leave no cache on a miss', async (t) => {
+  const {root} = await project(t);
+  const entry = 'src/App.tsx';
+  await writeFile(join(root, 'src/index.css'), '@tailwind utilities;');
+  const code = size => 'import "./index.css";export default () => <h1 className="text-[' + size + 'px]">Title</h1>';
+  await writeFile(join(root, entry), code(30));
+  const admin = await pool(t, root, entry);
+  for (const size of [37, 41]) {
+    const workspace = await (await request(admin, 'workspaces', {})).json();
+    const edit = await (await request(workspace, 'edit', {base:0,changes:{[entry]:code(size)}})).json();
+    assert.equal(edit.error, null);
+    const css = (await (await request(workspace, 'build', {base:1})).json())['style.css'];
+    assert.match(css, new RegExp(size + 'px'));
+    if (size === 41) assert.doesNotMatch(css, /37px/);
+  }
+  assert(!(await readdir(root)).includes('.livepage-cache'));
+});
+
+test('an explicit warm freezes custom Tailwind CSS for the pool and checks config changes', async (t) => {
+  const {root} = await project(t);
+  const entry = 'src/App.tsx';
+  await writeFile(join(root, entry), 'import "./index.css";export default () => <p className="p-demo">Test</p>');
+  await writeFile(join(root, 'src/index.css'), '@tailwind utilities;');
+  const config = size => writeFile(join(root, 'tailwind.config.cjs'),
+    'module.exports={theme:{extend:{spacing:{demo:"' + size + 'px"}}}}');
+  await config(39);
+  assert.equal(warm(root, entry).tailwind, 'built');
+  const css = async env => {
+    const admin = await pool(t, root, entry, env);
+    const workspace = await (await request(admin, 'workspaces', {})).json();
+    return (await (await request(workspace, 'build', {base:0})).json())['style.css'];
+  };
+  assert.match(await css(noNode), /39px/);
+  await config(43);
+  assert.match(await css(process.env), /43px/);
+});

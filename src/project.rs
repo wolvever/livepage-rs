@@ -1,4 +1,4 @@
-use crate::cache::{Cache, Stats, uses_tailwind};
+use crate::cache::{Cache, Stats, Usage, uses_tailwind};
 use crate::tools::{ROOT, Tools};
 use anyhow::{Result, ensure};
 use livepage_rs::{Change, Edit, Graph, MAX_BYTES, MAX_FILES, Snapshot, valid_name};
@@ -30,6 +30,7 @@ pub enum Output {
     Browser,
 }
 
+#[derive(Clone)]
 pub struct Project {
     pub root: PathBuf,
     tools: Tools,
@@ -107,8 +108,15 @@ impl Project {
         })
     }
 
+    pub fn template(mut self) -> Result<Self> {
+        let mut cache = Cache::open(&self.root, &mut self.graph, Usage::Pool)?;
+        self.render_inner(Some(&mut cache))?;
+        self.graph.freeze()?;
+        Ok(self)
+    }
+
     pub fn warm(&mut self) -> Result<Stats> {
-        let mut cache = Cache::open(&self.root, &mut self.graph)?;
+        let mut cache = Cache::open(&self.root, &mut self.graph, Usage::Warm)?;
         let frame = self.render_inner(Some(&mut cache))?;
         cache.save(&frame)
     }
@@ -118,7 +126,7 @@ impl Project {
             return self.render_inner(None);
         }
         // An unavailable cache must never prevent previews or exports.
-        let mut cache = match Cache::open(&self.root, &mut self.graph) {
+        let mut cache = match Cache::open(&self.root, &mut self.graph, Usage::Project) {
             Ok(cache) => cache,
             Err(e) => {
                 eprintln!("cache: {e}");
@@ -134,7 +142,7 @@ impl Project {
 
     fn render_inner(&mut self, mut cache: Option<&mut Cache>) -> Result<Arc<Frame>> {
         let tools = &self.tools;
-        let view = self.graph.render(|path, text| {
+        let mut view = self.graph.render(|path, text| {
             Ok(serde_json::from_str(
                 &tools.run(json!({"vue":path,"source":text}))?,
             )?)
@@ -143,7 +151,16 @@ impl Project {
             disk.prepare(&self.root, &self.graph, &view)?;
         }
         let previous = self.frame.as_ref();
+        if let Some(prev) = previous {
+            if prev.view.links == view.links {
+                view.links = Arc::clone(&prev.view.links);
+            }
+            if prev.view.css == view.css {
+                view.css = Arc::clone(&prev.view.css);
+            }
+        }
         let vendor = if let Some(prev) = previous.filter(|f| f.view.packages == view.packages) {
+            view.packages = Arc::clone(&prev.view.packages);
             Arc::clone(&prev.vendor)
         } else if let Some(js) = cache.as_ref().and_then(|c| c.vendor()) {
             js
@@ -162,22 +179,25 @@ impl Project {
             }
         }
         let style_key = hash.finish();
-        let css = if let Some(prev) = previous.filter(|f| f.style_key == style_key) {
-            Arc::clone(&prev.css)
-        } else if let Some(css) = cache.and_then(|c| c.tailwind()) {
-            css
-        } else if utilities {
-            let mut content = String::new();
-            for path in view.modules.keys() {
-                if let Some(text) = self.graph.draft.text(path) {
-                    content.push_str(&text);
-                    content.push('\n');
+        let css =
+            if let Some(prev) = previous.filter(|f| f.style_key == style_key) {
+                Arc::clone(&prev.css)
+            } else if let Some(css) = cache.and_then(|c| c.tailwind()) {
+                css
+            } else if utilities {
+                let mut content = String::new();
+                for path in view.modules.keys() {
+                    if let Some(text) = self.graph.draft.text(path) {
+                        content.push_str(&text);
+                        content.push('\n');
+                    }
                 }
-            }
-            Arc::new(tools.run(json!({"css":view.css,"content":content}))?)
-        } else {
-            Arc::new(view.css.to_owned())
-        };
+                Arc::new(tools.run(
+                    json!({"css":view.css,"content":content,"isolated":self.graph.is_shared()}),
+                )?)
+            } else {
+                Arc::clone(&view.css)
+            };
         let frame = Arc::new(Frame {
             revision: self.graph.draft.revision,
             view,

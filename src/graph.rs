@@ -12,9 +12,9 @@ pub struct Sfc {
 #[derive(Debug, Default)]
 pub struct Snapshot {
     pub modules: BTreeMap<String, Arc<Unit>>,
-    pub links: BTreeMap<String, BTreeMap<String, String>>,
-    pub packages: Imports,
-    pub css: String,
+    pub links: Arc<BTreeMap<String, BTreeMap<String, String>>>,
+    pub packages: Arc<Imports>,
+    pub css: Arc<String>,
 }
 
 #[derive(Serialize, Debug)]
@@ -57,10 +57,11 @@ impl Snapshot {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Graph {
     pub entry: String,
     pub draft: Draft,
+    shared: Arc<BTreeMap<String, Arc<Unit>>>,
     cache: BTreeMap<String, Arc<Unit>>,
 }
 
@@ -69,7 +70,28 @@ impl Graph {
         Self {
             entry,
             draft: Draft::default(),
+            shared: Arc::default(),
             cache: BTreeMap::new(),
+        }
+    }
+
+    /// Move immutable sources and transforms into shared storage. Cloning
+    /// the resulting graph starts with empty source and transform overlays.
+    pub fn freeze(&mut self) -> Result<()> {
+        self.draft.freeze()?;
+        self.shared = Arc::new(std::mem::take(&mut self.cache));
+        Ok(())
+    }
+
+    pub fn is_shared(&self) -> bool {
+        !self.shared.is_empty()
+    }
+
+    fn cached(&self, path: &str) -> Option<&Arc<Unit>> {
+        if self.is_shared() && self.draft.inherits(path) {
+            self.shared.get(path).or_else(|| self.cache.get(path))
+        } else {
+            self.cache.get(path)
         }
     }
 
@@ -140,13 +162,16 @@ impl Graph {
     }
 
     pub fn render(&mut self, mut sfc: impl FnMut(&str, &str) -> Result<Sfc>) -> Result<Snapshot> {
-        let mut view = Snapshot::default();
+        let mut modules = BTreeMap::new();
+        let mut links = BTreeMap::<String, BTreeMap<String, String>>::new();
+        let mut packages = Imports::new();
+        let mut css = String::new();
         let mut pending = vec![self.entry.to_owned()];
         while let Some(path) = pending.pop() {
-            if view.modules.contains_key(&path) {
+            if modules.contains_key(&path) {
                 continue;
             }
-            let unit = if let Some(unit) = self.cache.get(&path) {
+            let unit = if let Some(unit) = self.cached(&path) {
                 Arc::clone(unit)
             } else {
                 let Some(text) = self.draft.text(&path) else {
@@ -170,46 +195,48 @@ impl Graph {
                 unit
             };
             if !unit.css.is_empty() {
-                view.css.push_str(&unit.css);
-                view.css.push('\n');
+                css.push_str(&unit.css);
+                css.push('\n');
             }
             for (spec, names) in &unit.imports {
                 if spec.starts_with('.') || spec.starts_with("@/") {
                     let target = self.resolve(&path, spec)?;
-                    view.links
+                    links
                         .entry(path.to_owned())
                         .or_default()
                         .insert(spec.to_owned(), target.to_owned());
                     pending.push(target);
                 } else {
-                    view.packages
+                    packages
                         .entry(spec.to_owned())
                         .or_default()
                         .extend(names.iter().cloned());
                 }
             }
-            view.modules.insert(path, unit);
+            modules.insert(path, unit);
         }
         if self.entry.ends_with(".vue") {
-            view.packages
+            packages
                 .entry("vue".into())
                 .or_default()
                 .insert("createApp".into());
         }
-        if self.entry.ends_with('x') || view.packages.contains_key("react-dom/client") {
+        if self.entry.ends_with('x') || packages.contains_key("react-dom/client") {
             for (dep, name) in [
                 ("react", "createElement"),
                 ("react", "useSyncExternalStore"),
                 ("react-dom", "flushSync"),
                 ("react-dom/client", "createRoot"),
             ] {
-                view.packages
-                    .entry(dep.into())
-                    .or_default()
-                    .insert(name.into());
+                packages.entry(dep.into()).or_default().insert(name.into());
             }
         }
-        self.cache.retain(|key, _| view.modules.contains_key(key));
-        Ok(view)
+        self.cache.retain(|key, _| modules.contains_key(key));
+        Ok(Snapshot {
+            modules,
+            links: Arc::new(links),
+            packages: Arc::new(packages),
+            css: Arc::new(css),
+        })
     }
 }

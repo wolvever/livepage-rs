@@ -42,12 +42,18 @@ async function bundle(packages) {
 }
 
 let processor, current;
-function style({css, content}) {
-  if (!processor) {
+function style({css, content, isolated}) {
+  if (!processor || isolated) {
     const tailwind = project('tailwindcss');
     const postcss = createRequire(project.resolve('tailwindcss'))('postcss');
     const config = ['js','cjs','ts','mjs'].map(ext => resolve('tailwind.config.' + ext)).find(existsSync);
     const options = config ? project('tailwindcss/loadConfig')(config) : {};
+    // Tailwind 3 keeps old classes for the same config. Include the actual
+    // content in the config hash when the helper serves different drafts.
+    if (isolated) {
+      const config = {...options, content:[{raw:content, extension:'tsx'}]};
+      return postcss([tailwind(config)]).process(css, {from:undefined}).then(result => result.css);
+    }
     // Keep the Tailwind configuration stable while scanning the latest in-memory draft.
     options.content = {files:[{raw:'source',extension:'tsx'}],transform:{tsx:()=>current}};
     processor = postcss([tailwind(options)]);
