@@ -41,6 +41,7 @@ pub struct Unit {
     pub imports: Imports,
     pub css: String,
     pub candidates: u64,
+    pub tokens: std::sync::Arc<String>,
     pub shape: String,
 }
 
@@ -100,6 +101,11 @@ pub fn compile(name: &str, source: &str) -> Result<Unit> {
     let mut hash = DefaultHasher::new();
     tokens.candidates.hash(&mut hash);
     unit.candidates = hash.finish();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        unit.tokens =
+            std::sync::Arc::new(tokens.candidates.into_iter().collect::<Vec<_>>().join(" "));
+    }
     // Hash every byte except literal JSX text. A changed hook or expression forces a remount.
     if jsx && !tokens.text.is_empty() {
         let mut shape = DefaultHasher::new();

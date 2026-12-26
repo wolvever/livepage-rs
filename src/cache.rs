@@ -20,6 +20,7 @@ struct Image {
     modules: BTreeMap<String, (String, Arc<Unit>)>,
     vendor: Option<Asset>,
     tailwind: Option<Asset>,
+    rules: Option<Arc<crate::styles::Index>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -38,13 +39,11 @@ pub struct Stats {
 
 #[derive(PartialEq, Eq)]
 pub enum Usage {
-    Project,
-    Warm,
-    Pool,
+    Reuse,
+    Refresh,
 }
 
 pub struct Cache {
-    usage: Usage,
     file: PathBuf,
     stamp: blake3::Hasher,
     image: Image,
@@ -59,11 +58,17 @@ fn digest(data: &[u8]) -> String {
 // Include the actual transforms and their pinned toolchains in the format version.
 fn stamp() -> Result<blake3::Hasher> {
     let mut hash = blake3::Hasher::new();
-    hash.update(b"livepage-1");
+    hash.update(b"livepage-2");
+    hash.update(include_bytes!("styles.rs"));
     hash.update(include_bytes!("compiler.rs"));
     hash.update(include_bytes!("graph.rs"));
     hash.update(include_bytes!("../Cargo.lock"));
-    for name in ["package-lock.json", "web/sfc.mjs", "scripts/tools.mjs"] {
+    for name in [
+        "package-lock.json",
+        "web/sfc.mjs",
+        "scripts/tools.mjs",
+        "scripts/style-index.mjs",
+    ] {
         hash.update(&fs::read(Path::new(ROOT).join(name))?);
     }
     Ok(hash)
@@ -130,7 +135,16 @@ impl Cache {
         ensure!(!dir.is_symlink(), "cache directory is a symbolic link");
         let file = dir.join(digest(graph.entry.as_bytes()));
         let stamp = stamp()?;
-        let mut image = read(&file, &stamp).unwrap_or_default();
+        let mut image = if usage == Usage::Refresh {
+            Image::default()
+        } else {
+            read(&file, &stamp).unwrap_or_default()
+        };
+        if let Some(index) = image.rules.as_mut().and_then(Arc::get_mut)
+            && let Some(asset) = image.tailwind.as_ref().and_then(|a| a.output.as_ref())
+        {
+            index.css = Arc::clone(asset);
+        }
         let count = image.modules.len();
         image.modules.retain(|path, (hash, unit)| {
             if graph
@@ -145,7 +159,6 @@ impl Cache {
             }
         });
         Ok(Self {
-            usage,
             file,
             stamp,
             dirty: count != image.modules.len(),
@@ -195,8 +208,7 @@ impl Cache {
         } else {
             None
         };
-        // Only explicit warm can prepare executable configuration for an
-        // immutable pool. Normal previews always run user configuration.
+        // Reuse the prepared template until the config or its tracked inputs change.
         let config = ["js", "cjs", "ts", "mjs"]
             .iter()
             .map(|ext| root.join(format!("tailwind.config.{ext}")))
@@ -205,16 +217,8 @@ impl Cache {
             hash.update(source.finalize().as_bytes())
                 .update(view.css.as_bytes());
             if let Some(path) = config {
-                if self.usage == Usage::Warm {
-                    // Re-run even when the config reads untracked inputs.
-                    self.image.tailwind = None;
-                }
-                if self.usage == Usage::Project {
-                    None
-                } else {
-                    hash.update(b"frozen-config").update(&fs::read(path)?);
-                    Some(hash.finalize().to_hex().to_string())
-                }
+                hash.update(b"frozen-config").update(&fs::read(path)?);
+                Some(hash.finalize().to_hex().to_string())
             } else {
                 Some(hash.finalize().to_hex().to_string())
             }
@@ -260,7 +264,11 @@ impl Cache {
             .and_then(|a| a.output.as_ref().map(Arc::clone))
     }
 
+    pub fn rules(&self) -> Option<Arc<crate::styles::Index>> {
+        self.image.rules.as_ref().map(Arc::clone)
+    }
     pub fn save(mut self, frame: &Frame) -> Result<Stats> {
+        self.image.rules = frame.prepared.as_ref().map(|s| Arc::clone(&s.index));
         if self.dirty {
             if let Some(asset) = &mut self.image.vendor {
                 asset.output = Some(Arc::clone(&frame.vendor));

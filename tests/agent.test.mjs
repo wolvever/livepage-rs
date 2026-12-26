@@ -4,6 +4,7 @@ import {execFileSync, spawn} from 'node:child_process';
 import {once} from 'node:events';
 import {createInterface} from 'node:readline';
 import {resolve} from 'node:path';
+import {realpathSync} from 'node:fs';
 import assert from 'node:assert/strict';
 
 const bin = resolve(process.env.CARGO_TARGET_DIR ?? 'target', 'release/livepage');
@@ -41,10 +42,16 @@ test('inspection is scoped to one workspace and matches CLI and stdio MCP', asyn
   }
   assert((await rpc(1,'initialize',{protocolVersion:'2025-11-25'})).capabilities.tools);
   await rpc(undefined,'notifications/initialized');
-  assert((await rpc(2,'tools/list')).tools.some(tool => tool.name === 'inspect'));
+  const names=(await rpc(2,'tools/list')).tools.map(tool=>tool.name);
+  for(const name of ['inspect','check','page','files'])assert(names.includes(name));
   const result = await rpc(3,'tools/call',{name:'inspect',arguments:{path:info.entry}});
   assert.deepEqual(JSON.parse(result.content[0].text),file);
   assert((await rpc(4,'tools/call',{name:'inspect',arguments:{path:'missing.ts'}})).isError);
+  const missing=await rpc(5,'tools/call',{name:'check',arguments:{tools:['eslint'],config:{eslint:'missing.js'}}});
+  assert(missing.isError);
+  assert.equal(JSON.parse(missing.content[0].text).failures[0].tool,'eslint');
+  const files=await rpc(6,'tools/call',{name:'files',arguments:{paths:[info.entry]}});
+  assert.equal(JSON.parse(files.content[0].text).directory,realpathSync(fixture.root));
 });
 
 test('targeted edits reject ambiguity, stale revisions and partial batches', () => {

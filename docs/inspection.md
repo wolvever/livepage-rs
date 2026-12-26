@@ -1,0 +1,137 @@
+# Edit a workspace and check the result
+
+Use a trusted project with its dependencies installed. The examples assume the release binary is on `PATH`. Set `LIVEPAGE_URL` and `LIVEPAGE_TOKEN` from the workspace response for `livepage agent` and `livepage mcp`. Keep the administrator token separate.
+
+## Prepare the template
+
+```sh
+livepage warm /path/to/starter src/main.tsx
+livepage pool /path/to/starter src/main.tsx
+```
+
+Run `warm` when you receive a template. It compiles reachable source files and prepares the dependency bundle and CSS. Use the same entry for each run. Pin dependencies with a lockfile. A second `warm` reports the modules reused and the status of each asset. Make the template read-only after preparation. A pool can also start without a snapshot. In that case it builds shared output in memory once.
+
+The first Tailwind 3 pass records CSS rules and their positions in the cascade. Rust can insert common spacing, text and layout utilities, including supported whole pixel values such as `text-[37px]`. This works after the Node worker has exited. Each workspace starts with the template CSS. Removing a class can leave its original template rule in the stylesheet. Private additions stay local to the workspace. Unsupported candidates, changed stylesheets and configurations that use a prefix or global `important` still use the installed compiler. Use `warm ROOT ENTRY --refresh` and restart the service when a configuration depends on files or environment values outside the tracked inputs.
+
+## Edit files with any local editor
+
+For a normal checkout, start `livepage serve ROOT ENTRY` and write files in the source tree. No edit request is needed. For an entry under `src/`, keep editable sources there. Save a complete file in one rename when possible. A watcher can see intermediate writes.
+
+In a pool, request a writable directory when creating the workspace. This example uses the administrator URL and token printed by `pool`.
+
+```sh
+workspace=$(curl -fsS -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -d '{"files":["src/App.tsx"]}' "${ADMIN_URL}workspaces")
+export LIVEPAGE_URL=$(echo "$workspace" | jq -r .url)
+export LIVEPAGE_TOKEN=$(echo "$workspace" | jq -r .token)
+dir=$(echo "$workspace" | jq -r .directory)
+"$EDITOR" "$dir/src/App.tsx"
+livepage agent state
+```
+
+The directory holds only the files requested and files you create. Imports still resolve against the shared template. To expose another existing file, call `livepage agent files '{"paths":["src/Card.tsx"]}'`. For an existing pool session, this also works if you omitted `files` at creation. An empty list requests an empty directory for new files.
+
+A successful compile saves the workspace overlay. Check that `savedRevision` has advanced after the file notification. During a syntax error the invalid bytes are still in the editor's file and the previous page stays visible. Correct the file to resume. Normal workspace closure removes its private directory. Reopen by ID and request paths again to recreate the files from saved state. Abrupt termination can leave temporary directories in the store.
+
+For atomic batches, concurrent clients or an incomplete stream, use the [revisioned edit API](../README.md#agent-api). Complete API edits also update exposed files. Finish or discard a streaming draft before changing its files on disk. Use `draft:true` or a temporary tail to keep intermediate edits in memory.
+
+## Check source code
+
+```sh
+livepage check /path/to/starter
+livepage check /path/to/starter --tool eslint --config eslint=eslint.config.mjs \
+  --path src/App.tsx --ignore eslint:no-console --severity error --limit 20
+livepage agent check '{"tools":["biome","typescript"],"path":"src/App.tsx","ignore":["TS6133"]}'
+livepage agent check '{"tools":["ast-grep"],"config":{"ast-grep":".rules/example.yml"}}'
+```
+
+Use `check ROOT` for files on disk. It prints JSON and exits with a failure if errors remain or a tool failed. The workspace tool checks the saved revision. A changed pool workspace uses a temporary source tree for the duration of the check and shares the installed dependencies. This work runs on demand. Run it after completing a change.
+
+| Tool | Files detected at the project root | Command |
+| --- | --- | --- |
+| Biome | `biome.json`, `biome.jsonc` | `biome lint` |
+| ESLint | `eslint.config.js`, `.mjs`, `.cjs`, `.ts` or legacy `.eslintrc.json`, `.js`, `.cjs` | `eslint` |
+| TypeScript | First of `tsconfig.check.json`, `tsconfig.app.json`, `tsconfig.json` | local `tsgo` or `tsc --noEmit` |
+| ast-grep | `sgconfig.yml` or `sgconfig.yaml` | `ast-grep scan` |
+
+Binaries come from the project's `node_modules/.bin` first, then `PATH`. Install compatible versions. Config files can execute code. No package scripts run automatically. TypeScript checks the configured project and filters the reported paths afterward. The other tools target the selected file, `src` when present, or the project root.
+
+- Each issue includes its tool, rule, severity and message. Locations, source lines and suggested fixes appear when available.
+- Repeat `--tool`, `--config tool=path` or `--ignore` as needed. Ignore an exact rule ID or qualify it with its tool. Filtering affects this response only. Tool failures stay visible.
+- `severity` is a minimum of `all`, `warning` or `error`. The default limit is 50 issues and the maximum is 500. The summary counts errors before truncation. Read `ok`, `failures` and `summary`. A source compilation failure returns `error` directly.
+
+## Inspect the rendered page
+
+```sh
+livepage agent page
+livepage agent page '{"selector":"h1","expect":"Dashboard","waitMs":250}'
+livepage agent preview
+livepage agent verify '{"base":1,"action":"click","selector":"#open","after":"h2","expect":"Details"}'
+```
+
+`page` reuses an open `previewUrl` viewer. When multiple viewers are open, select a `viewer` from `preview`. With no viewer the server starts a temporary browser at the preview URL and closes it after inspection. `verify` actions require an open viewer. Pass `base` to check a specific revision. A concurrent revision change returns HTTP 409.
+
+The report includes the route, title, matching count, first match's text, bounds, visibility and computed styles, up to 40 controls, and recent errors. Text is limited to 4,096 characters. `expect` tests for a substring in this text. `route` checks the current pathname. The temporary browser also records HTTP error responses. `waitMs` adds up to two seconds for asynchronous work. Inspect `ok` in the JSON from `livepage agent`. The MCP response marks failures with `isError`.
+
+Install the smaller Chromium shell from the checkout to use it for DOM inspections.
+
+```sh
+node node_modules/playwright-core/cli.js install chromium --only-shell
+```
+
+If the shell is missing, the default uses installed Google Chrome. Set `LIVEPAGE_BROWSER=chrome` on the **service** for animation or frame-dependent checks. Use `LIVEPAGE_BROWSER=shell` to require the smaller browser. An existing viewer uses no additional browser process. The HTTP calls are authenticated POST requests to `/files`, `/check` and `/page` with the same JSON as the CLI and MCP tools.
+
+## Benchmark
+
+On 26 December 2026 the same React 18 app served [in the earlier test](workspaces.md#benchmark) ran with Tailwind 3.4.17, React Router, Lucide and Supabase. The project had 74 TSX files and 40 reachable modules. Tests used an Apple M1 with 16 GiB, macOS 26.5.1, an external SSD, Node 24.22.2 and a release binary. The test blocked external HTTP requests. Each column shows medians across three runs. The host also ran other builds.
+
+**Template preparation** took 1.83 s for a forced build including npm bundling. The three runs ranged from 1.35 to 2.70 s. Nine fresh processes then reused all 40 modules, the bundle and the Tailwind output in 28.5 ms at the median. Eight checks took 24–41 ms and one took 1.48 s. The read-only snapshot was 1,060,195 bytes. Preparation and package installation are outside the timings below.
+
+### One browser and 1,000 workspaces
+
+Each run created 1,000 workspace URLs. Then 1,000 protocol clients connected and saved distinct headings in the same source file with up to 16 concurrent edits. One browser tab showed the initial and changed headings. Each run checked 42 SVGs, one input and a 30 px heading. The direct-write runs also created 1,000 private copies of just the edited TSX file, about 8 MiB of source data on disk. No run copied the template or dependencies per workspace.
+
+| Measurement | API + Chrome 159 | Direct files + Chrome 159 | API + Chromium shell 158 |
+| --- | ---: | ---: | ---: |
+| Launch to 1,000 workspace URLs | 294 ms | 665 ms | 295 ms |
+| Launch through 1,000 state checks | 588 ms | 1,086 ms | 596 ms |
+| Idle service | 13.4 MiB | 15.2 MiB | 13.0 MiB |
+| Save to WebSocket patch p50 / p95 | 13.16 / 21.00 ms | 14.86 / 20.04 ms | 12.54 / 21.14 ms |
+| All 1,000 saves and patches | 861 ms | 927 ms | 855 ms |
+| Service after saves | 72.8 MiB | 73.8 MiB | 72.8 MiB |
+| Browser after saves | 193.0 MiB | 195.3 MiB | 49.7 MiB |
+| Service + browser after saves | 265.7 MiB | 269.4 MiB | 122.5 MiB |
+| Including the Node load driver | 658.6 MiB | 643.6 MiB | 519.6 MiB |
+| Service + browser with 1,000 unsaved drafts | 305.1 MiB | 306.7 MiB | 136.1 MiB |
+| Restart to reopening 1,000 saved IDs | 629 ms | 670 ms | 696 ms |
+
+The API timers include the save response. The file timers begin before writing and include the file notification. Neither includes browser paint. Drafts used the API in all runs. All 9,000 saves recovered byte for byte across the nine runs. All unfinished drafts disappeared. Reopening IDs did not request new writable files. Direct file setup ranged from 653 to 1,992 ms including process launch.
+
+Memory uses macOS physical footprint samples of each process tree. Totals sum each run before taking the median. Sampling can miss peaks. The load driver runs the protocol clients and Playwright. The test measures a single rendering browser. The smaller shell saved 74% of browser memory in this workload. It produced no animation frames on this Mac. Use full Chrome for visual timing. The earlier full Chrome result was 192.6 MiB, so regular Chrome memory was effectively unchanged. Earlier API workspace creation was faster at 248 ms.
+
+### Visible edits and Tailwind
+
+A separate Chrome run kept 999 workspaces idle. A DOM observer measured 40 heading edits after five warmups. The test requested a chunked release and a ZIP, waited 2.3 seconds for the Node worker to exit, then replaced the responsive heading size with `text-[37px]`. The timer stopped when Chrome reported a computed size of 37 px. Each column shows medians of three runs.
+
+| Measurement | Earlier build | Current |
+| --- | ---: | ---: |
+| First new indexed utility after idle | 1,038.52 ms | 20.29 ms |
+| Service immediately after utility edit | 97.3 MiB | 17.8 MiB |
+| Service + Chrome at that point | 329.7 MiB | 253.7 MiB |
+| Heading edit to DOM p50 / p95 | 5.05 / 6.03 ms | 5.23 / 7.00 ms |
+| Heading edit to two animation frames p50 / p95 | 33.06 / 33.70 ms | 33.23 / 34.73 ms |
+| Incremental release manifest | 3.49 ms | 3.98 ms |
+
+The indexed edit ran with one Rust process and no CSS worker. A first build or an unknown utility can still start the full compiler. Two animation frames approximate display time. One 15,719-byte module changed in a 1,037,511-byte release. See [the pool benchmark commands](../README.md#checks).
+
+### Temporary page inspections
+
+With 1,000 idle workspaces and no viewer, three consecutive `page` calls per engine checked the real heading and its 30 px size. The table includes the Rust service, temporary Node process and browser. It excludes the external test driver. The timer includes process startup, the default wait, process teardown and polling overhead. These are separate trials from the connected-client measurements.
+
+| Median of three calls | Chromium shell 158 | Chrome 159 |
+| --- | ---: | ---: |
+| Largest observed service tree sample per call | 158.1 MiB | 330.8 MiB |
+| Service tree 400 ms after return | 13.8 MiB | 14.4 MiB |
+| Time per call | 1.35 s | 3.89 s |
+
+The sampler waited at least 65 ms between readings and can miss short peaks. The temporary browser costs more time than a patch to an existing viewer. Keep the preview open for a sequence of interactive checks.

@@ -10,16 +10,20 @@ const bin=resolve(process.env.CARGO_TARGET_DIR??'target','release/livepage');
 const original='export default (root: HTMLElement) => { root.textContent="template"; }';
 async function fixture(t,entry='main.ts',source=original){
   const dir=await mkdtemp(join(tmpdir(),'lp-store-'));
-  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const stops=[];
+  t.after(async()=>{
+    for(const stop of stops)await stop();
+    await rm(dir,{recursive:true,force:true});
+  });
   const root=join(dir,'app');
   await mkdir(root);
   await symlink(resolve('node_modules'),join(root,'node_modules'));
   const path=join(root,entry);
   await writeFile(path,source);
-  const start=async(mode='serve')=>{
-    const child=spawn(bin,[mode,root,entry],{stdio:['ignore','pipe','inherit'],env:{...process.env,LIVEPAGE_STORE:join(dir,'store')}});
+  const start=async(mode='serve',overrides={})=>{
+    const child=spawn(bin,[mode,root,entry],{stdio:['ignore','pipe','inherit'],env:{...process.env,...overrides,LIVEPAGE_STORE:join(dir,'store')}});
     const stop=async()=>{if(child.exitCode==null&&!child.killed){child.kill();await once(child,'exit')}};
-    t.after(stop);
+    stops.push(stop);
     return {...JSON.parse((await once(child.stdout,'data',{signal:AbortSignal.timeout(15000)}))[0]),stop};
   };
   return {root,path,start};
@@ -298,4 +302,110 @@ test('review comments and pinned bytes survive closing and reopening a workspace
   const reopened=await fetch(b.url+'download/'+key+'/0');
   assert.equal(reopened.status,200);
   assert.deepEqual(Buffer.from(await reopened.arrayBuffer()),archive);
+});
+
+async function until(fn) {
+  for(let i=0;i<200;i++){
+    if(await fn())return;
+    await new Promise(resolve=>setTimeout(resolve,40));
+  }
+  assert.fail('timed out waiting for a filesystem revision');
+}
+for(const mode of ['pool','serve'])test(mode+' watches direct writes, recovers from partial input, and mirrors API saves',async t=>{
+  const {root,start,path}=await fixture(t);
+  const host=await start(mode);
+  const w=mode==='pool'?await rpc(host,'workspaces',{files:['main.ts']}):host;
+  const dir=mode==='pool'?w.directory:root;
+  assert(dir);
+  const file=join(dir,'main.ts');
+  assert.equal(await readFile(file,'utf8'),original);
+  await writeFile(file,'export default (');
+  await until(async()=>!!(await rpc(w,'state')).error);
+  await writeFile(file,original.replace('template','disk'));
+  await until(async()=> (await rpc(w,'state')).savedRevision===2);
+  assert.match((await rpc(w,'inspect',{path:'main.ts'})).source,/disk/);
+  await replace(w,2,'disk','api');
+  assert.match(await readFile(file,'utf8'),/api/);
+  await new Promise(resolve=>setTimeout(resolve,250));
+  assert.equal((await rpc(w,'state')).revision,3);
+  if(mode==='pool'){
+    assert.equal(await readFile(path,'utf8'),original);
+    await assert.rejects(rpc(w,'files',{paths:['../escape.ts']}),/409/);
+    const second=await rpc(host,'workspaces',{files:['main.ts']});
+    assert.equal(await readFile(join(second.directory,'main.ts'),'utf8'),original);
+  }
+});
+
+test('page reports asynchronous errors and inspects the active viewer without loading the JSON template',async t=>{
+  const {start}=await fixture(t,'main.ts',`export default (root:HTMLElement)=>{
+    root.innerHTML='<h1>Viewer</h1><button>Increment</button>';
+    setTimeout(()=>console.error('late error'),10);
+  }`);
+  const w=await rpc(await start('pool'),'workspaces',{});
+  const inspected=await rpc(w,'page',{selector:'h1',expect:'Viewer'});
+  assert.equal(inspected.text,'Viewer');
+  assert.equal(inspected.ok,false);
+  assert(inspected.issues.includes('late error'));
+  await until(async()=>(await rpc(w,'state')).clients===0);
+  const {chromium}=await import('playwright-core');
+  const browser=await chromium.launch({channel:'chrome'});
+  t.after(()=>browser.close());
+  const page=await browser.newPage();
+  const requests=[];
+  page.on('request',r=>requests.push(new URL(r.url()).pathname));
+  await page.goto(w.previewUrl);
+  await page.getByText('Viewer',{exact:true}).waitFor();
+  assert(!requests.includes('/template.json'));
+  const view=await rpc(w,'page',{base:0,waitMs:60});
+  assert.equal(view.controls[0].label,'Increment');
+  assert(view.viewer);
+  assert(view.issues.includes('late error'));
+  await assert.rejects(rpc(w,'page',{base:1}),/409/);
+});
+
+test('checker uses the saved overlay, filters rules and keeps tool failures visible',async t=>{
+  const {start,root}=await fixture(t);
+  const tools=join(root,'tools');
+  await mkdir(tools);
+  const {chmod}=await import('node:fs/promises');
+  const script=join(tools,'ast-grep');
+  await writeFile(join(root,'sgconfig.yml'),'ruleDirs: []');
+  await writeFile(script,`#!/usr/bin/env node
+const fs=require('node:fs');
+if (!fs.readFileSync('main.ts','utf8').includes('changed'))process.exit(2);
+console.log(JSON.stringify(['one','two'].map(ruleId=>({ruleId,message:'Fix this',severity:'error',file:'main.ts',range:{start:{line:0,column:1}}}))));
+process.exitCode=1;`);
+  await chmod(script,0o755);
+  const host=await start('pool',{PATH:tools+':'+process.env.PATH});
+  const w=await rpc(host,'workspaces',{});
+  await replace(w,0,'template','changed');
+  const result=await rpc(w,'check',{base:1,ignore:['one']});
+  assert.equal(result.summary.filtered,1);
+  assert.equal(result.issues[0].rule,'two');
+  assert.equal(result.issues[0].column,2);
+  assert.match(result.issues[0].excerpt,/changed/);
+  assert.equal(result.ok,false);
+  assert((await rpc(w,'check',{ignore:['one','two']})).ok);
+  await mkdir(join(root,'config'));
+  await writeFile(join(root,'config','rule.yml'),'id: one');
+  const custom=await rpc(w,'check',{config:{'ast-grep':'config/rule.yml'}});
+  assert.equal(custom.run[0]?.config,'config/rule.yml');
+  assert.equal((await rpc(w,'check',{config:{missing:'config/rule.yml'}})).failures[0].tool,'missing');
+  const failed=await rpc(w,'check',{tools:['eslint'],config:{eslint:'absent.js'}});
+  assert.equal(failed.ok,false);
+  assert.equal(failed.failures.length,1);
+  await rpc(w,'edit',{base:1,draft:true,changes:{'main.ts':original}});
+  await assert.rejects(rpc(w,'check',{}),/save a complete/);
+});
+
+test('Chrome page inspection starts clean and reports missing application resources',async t=>{
+  const {start}=await fixture(t);
+  const w=await start('serve',{LIVEPAGE_BROWSER:'chrome'});
+  const first=await rpc(w,'page',{expect:'template',waitMs:250});
+  assert.deepEqual(first.issues,[]);
+  assert.equal(first.ok,true);
+  await rpc(w,'edit',{base:0,changes:{'main.ts':original+";fetch('/missing.json')"}});
+  const next=await rpc(w,'page',{base:1,waitMs:250});
+  assert.equal(next.ok,false);
+  assert(next.issues.includes('404 /missing.json'));
 });

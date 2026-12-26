@@ -1,7 +1,7 @@
 function applyPatch(preview, frame) {
   const entries = Object.entries(frame.changes);
   for (const [path, unit] of entries) {
-    if (unit) {
+    if (unit && !unit.factory) {
       unit.factory = new Function('require', 'exports', '__env', unit.code + '\n//# sourceURL=livepage/' + path);
       delete unit.code;
     }

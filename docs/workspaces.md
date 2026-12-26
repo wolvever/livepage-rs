@@ -14,7 +14,7 @@ Choose `serve` for a real checkout. Choose `pool` when several agents start from
 | `restore` with `base` and `revision` | Restore a saved checkpoint as a new revision. To redo, restore a later checkpoint. |
 | A stale request, invalid path or failed write | Return an error. Reinspect before retrying. |
 
-A successful compile only checks the source transformation and import graph. Run the project's type checks and tests separately. Review the displayed revision before a browser action.
+A successful compile only checks the source transformation and import graph. Use [check and page](inspection.md) to run the project checks and inspect the rendered page. Run the project tests separately. Review the displayed revision before a browser action.
 
 ### Local projects
 
@@ -73,6 +73,8 @@ curl -fsS -H "Authorization: Bearer $LIVEPAGE_TOKEN" "${LIVEPAGE_URL}source.zip"
 Use an HTML entry for a directory site. The preview preserves compatible DOM edits and reloads scripts when they change. A typed module script can trigger a Vite build. The native compiler also tries the project Vite configuration when a local import cannot resolve and the project includes Vite and an HTML entry. Generated Vite markup does not carry editable source markers. Use source edits there. Common image and font assets load from `public/` or an HTML directory, with a 64 MiB limit. JSON file maps use base64 for binary assets. ZIPs contain the original bytes.
 
 ## Benchmark
+
+This section records the earlier baseline at `c8b5691`. See [the follow-up measurements](inspection.md#benchmark) for the current implementation.
 
 On 26 December 2026, one Rust process served 1,000 simultaneous workspaces from one 1,007,404-byte snapshot. The read-only React 18 project had 74 TSX files, 40 reachable modules, Tailwind 3, React Router, Lucide and Supabase. Each workspace changed a different heading value in the same 8,346-byte module. All 3,000 saved versions matched byte for byte after restart. None of the 3,000 temporary tails survived.
 

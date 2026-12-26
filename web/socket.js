@@ -16,12 +16,15 @@ if (viewer) {
   download = shadow.querySelector('a');
   socket.onclose = () => { bar.textContent = 'Disconnected'; download.hidden = true; };
 }
-let preview;
+let preview, initialFrame;
 socket.onmessage = async ({data}) => {
   const message = JSON.parse(data);
-  const frame = message.template ? await (await fetch('/template.json')).json() : message;
+  const frame = message.template ? initialFrame ?? await (await fetch('/template.json')).json() : message;
+  initialFrame = null;
   if (frame.reload || !globalThis.__packages) return location.reload();
   if(!frame.site)preview ??= createPreview(frame.entry, frame.env);
+  attempted=frame.revision;
+  issues.length=0;
   let error;
   try {
     if(frame.site)await showSite(frame);
@@ -41,7 +44,7 @@ socket.onmessage = async ({data}) => {
 };
 
 // The write credential stays outside the page. Only an explicit preview opens this channel.
-let mounted, mappedRevision, selected;
+let mounted, mappedRevision, selected, attempted;
 const issues=[];
 if(viewer){
   const id=crypto.randomUUID();
@@ -54,6 +57,30 @@ if(viewer){
   button.style.cssText='font:inherit;color:white;background:none;border:1px solid #789;border-radius:6px;padding:4px 10px;cursor:pointer';
   bar.after(button);
   const doc=()=>document.querySelector('iframe[data-livepage]')?.contentDocument??document;
+  const previousError=console.error;
+  console.error=(...args)=>{record(args.map(String).join(' '));previousError.apply(console,args)};
+  globalThis.livepageInspect=(query={})=>{
+    const root=doc();
+    const result={revision:attempted,displayed:mounted,route:root.location.pathname,title:root.title,issues:[...issues]};
+    try{
+      if(query.route && query.route!==result.route)throw Error('Wrong route');
+      if(attempted!==mounted)throw Error('Render failed');
+      const matches=query.selector?root.querySelectorAll(query.selector):[root.body];
+      result.matches=matches.length;
+      if(!matches.length)throw Error('No matching element');
+      const el=matches[0],rect=el.getBoundingClientRect();
+      const style=root.defaultView.getComputedStyle(el);
+      result.text=(el.innerText??el.textContent).trim().slice(0,4096);
+      result.visible=!!el.getClientRects().length && style.visibility!=='hidden';
+      result.bounds={x:rect.x,y:rect.y,width:rect.width,height:rect.height};
+      result.style={color:style.color,background:style.backgroundColor,fontSize:style.fontSize};
+      result.controls=Array.from(el.querySelectorAll('a,button,input,textarea,select,[role=button]')).slice(0,40)
+        .map(node=>({tag:node.localName,label:(node.getAttribute('aria-label')||node.placeholder||node.innerText||'').trim().slice(0,100),disabled:!!node.disabled}));
+      if(query.expect!=null&&!result.text.includes(query.expect))throw Error('Expected text missing');
+      result.ok=!issues.length;
+    }catch(e){result.ok=false;result.error=e.message}
+    return result;
+  };
   async function mark(){
     if(mappedRevision===mounted)return;
     const r=await fetch('/mapped/'+encodeURIComponent(viewer)+'/'+mounted+(site?'?'+site.contentWindow.location.pathname.slice(6):''));
@@ -96,6 +123,10 @@ if(viewer){
     const route=()=>doc().location.pathname;
     const send=result=>actions.send(JSON.stringify({viewer:id,revision:mounted,route:route(),issues,...result}));
     try{
+      if(q.action==='page'){
+        if(q.waitMs)await new Promise(resolve=>setTimeout(resolve,Math.min(2000,q.waitMs)));
+        return send(globalThis.livepageInspect(q));
+      }
       if(mounted!==q.base||q.route&&q.route!==route())throw Error('Wrong viewer revision or route');
       if(q.action==='selection'){
         if(selected?.base!==mounted)throw Error('Select an element first');

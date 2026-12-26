@@ -5,6 +5,7 @@ Edit a React, Vue, DOM or HTML page as a stream of source changes. Completed age
 | Mode | Where edits compile | Output |
 | --- | --- | --- |
 | `warm` | Local Rust process | Prepare a reusable snapshot for one template entry |
+| `check` | Project lint and type tools | JSON diagnostics with source lines and rule filters |
 | `pool` | Shared Rust process | Independent agent workspaces on one read-only template |
 | `serve` | Local Rust process | File watcher, agent HTTP API and one WebSocket per viewer |
 | `browser` | Rust compiled to WebAssembly | Static folder with an in-page editor API. The compiler loads on the first edit |
@@ -22,6 +23,8 @@ cargo build --release
 bin="${CARGO_TARGET_DIR:-target}/release/livepage"
 "$bin" serve examples/react App.tsx
 ```
+
+See [direct file editing and page inspection](docs/inspection.md) for the CLI, HTTP and MCP workflow.
 
 Open the loopback `previewUrl` printed on stdout. Keep the bearer token private. Edit the file or send an edit to the API. For Vue use `examples/vue App.vue`. For a plain DOM example use `examples/dom main.ts`.
 
@@ -53,7 +56,7 @@ Use `pool` below to share one template across workspaces. For a separate standal
 
 - Each entry has one snapshot of its reachable modules. Startup still reads source files, checks their contents and resolves imports again. Changed files compile individually. New imports load on demand. Counts include stylesheets.
 - Reuse of the npm bundle requires the same imported symbols and a frozen install. Without a lockfile, only source transforms persist. After editing installed packages or linked dependencies outside the lockfile, delete `.livepage-cache/` and restart.
-- Default Tailwind output can be reused across JSX text edits. Changes to class declarations or CSS trigger a new pass. Standalone builds run custom Tailwind configurations on each startup because they can depend on other files or environment values.
+- A prepared template includes CSS and a rule index from the installed Tailwind 3 compiler. JSX text edits reuse CSS. Common utilities and supported pixel lengths can update in Rust. Other changes use Tailwind. See [what the cache covers](docs/inspection.md#prepare-the-template).
 - The cache stores the initial disk revision. The server saves completed edits separately. A restart checks saved files. A failed compile leaves the previous snapshot intact. On a missing or damaged snapshot the next successful build replaces it atomically. Normal previews and builds can run without a writable cache. Explicit `warm` reports write errors. Snapshots are limited to 32 MiB per entry.
 
 ## Share a template across agent workspaces
@@ -91,8 +94,8 @@ curl -fsS -X POST -H "Authorization: Bearer $ADMIN_TOKEN" \
 The default database is in `.livepage-workspaces` beside the template directory. Set `LIVEPAGE_STORE` to a writable directory if the parent is also read-only. Keep the path, entry and template source fixed to reopen the same history. Changes to the template source select a different database. See [workspace storage and recovery](docs/workspaces.md).
 
 - The pool reads sources and validates the snapshot once at startup. It builds missing output once in memory. It never writes the cache. Each new workspace starts at revision zero and shares the initial sources, compiled modules, npm bundle, CSS and first preview frame. Edits and deletions stay in that workspace. New imports can compile additional files.
-- There are no per-workspace directories, cache copies, watchers or tool processes. All workspaces share the same public `VITE_*` values and one on-demand Node helper. Restart the pool to change the template. Restarting drops unsaved drafts.
-- An explicit `warm` also prepares custom Tailwind CSS for the pool. The pool checks the config file, lockfile, source and stylesheet inputs. If the config reads other files or environment values, keep them fixed and run `warm` again when they change. Normal `serve` and export commands still execute custom configuration.
+- By default a workspace needs no private directory. Supply `files` at creation or call the `files` tool to edit selected files directly. One watcher serves all these directories. All workspaces share the same public `VITE_*` values and one on-demand Node helper. Restart the pool to change the template. Restarting drops unsaved drafts.
+- Startup checks the Tailwind config, lockfile, source and stylesheet inputs. This applies to pools, local previews and exports. If the config reads other files or environment values, run `warm ROOT ENTRY --refresh` when they change. Restart the server after refreshing.
 - Each workspace uses a loopback port so browser routes can start at `/`. Allow enough file descriptors for one listener per workspace plus live connections. The preview URL and assets are readable by local clients. Tokens protect administration and agent operations. Use one trust boundary per pool.
 
 ## Preview and download
@@ -124,6 +127,9 @@ See [editing, review and browser checks](docs/workspaces.md) for complete exampl
 | Tool | HTTP endpoint | Result |
 | --- | --- | --- |
 | `state` | `GET /state` | Draft and saved revisions, last receipt, error and viewer count |
+| `files` | `POST /files` | Request selected source files in a writable directory for a local editor. |
+| `check` | `POST /check` | Check a saved revision using the project rule files. Return errors, warnings and tool failures. |
+| `page` | `POST /page` | Read rendered text, controls, bounds, styles and runtime errors. Reuse a viewer or start a temporary browser. |
 | `inspect` | `POST /inspect` | Entry, sources and npm packages. With `path`, returns the draft text and resolved local imports. Pass `next` back as `offset` for another 16,000 characters. Imports describe `compiledRevision`. |
 | `edit` | `POST /edit` | Updated revision or a conflict. A `find` and `replace` pair requires exactly one match in a file without a temporary tail. |
 | `preview` | `POST /preview` | Local URL, mounted heading, error and readiness. Optional `waitMs` waits up to 5 seconds for a browser receipt. A client must open the URL. |
@@ -203,7 +209,7 @@ Node runs esbuild for the npm bundle, the Vue compiler for single-file component
 
 Supported entries include a default React component, a React 18 entry that calls `createRoot(...).render(...)`, a default Vue 3 component with an inline template and plain styles, and a default DOM function that receives the root element. DOM functions can return a cleanup function.
 
-The native compiler expects static imports and a single entry. For a configured Vite app use `index.html` with a typed module script, or the explicit Vite build mode. Prerendering needs a default React or Vue component that can run on the server. Dependency installation, type checking and cloud deployment remain external. Module-level effects and asynchronous browser failures cannot be rolled back. Restart after changing dependencies or configuration.
+The native compiler expects static imports and a single entry. For a configured Vite app use `index.html` with a typed module script, or the explicit Vite build mode. Prerendering needs a default React or Vue component that can run on the server. Use `check` to run the installed type checker on demand. Install dependencies and deploy separately. Module-level effects and asynchronous browser failures cannot be rolled back. Restart after changing dependencies or configuration.
 
 ## Checks
 
@@ -229,12 +235,18 @@ To benchmark a pool, use Node 24 and Chrome. Choose a module with a unique, lite
 
 ```sh
 "$bin" warm /path/to/starter src/main.tsx
-node scripts/bench-pool.mjs /path/to/starter src/main.tsx src/pages/Home.tsx 'Page title' 1000
+LIVEPAGE_BROWSER=chrome node scripts/bench-pool.mjs /path/to/starter src/main.tsx src/pages/Home.tsx 'Page title' 1000
+LIVEPAGE_BROWSER=chrome node scripts/bench-pool.mjs /path/to/starter src/main.tsx src/pages/Home.tsx 'Page title' 1000 --files
+LIVEPAGE_BROWSER=shell node scripts/bench-pool.mjs /path/to/starter src/main.tsx src/pages/Home.tsx 'Page title' 1000
 ```
 
-The JSON report separates process startup, workspace creation, HTTP verification, initial frame delivery and edit-to-patch latency. The driver uses 16 concurrent requests, keeps all workspaces live and checks a distinct edit in each. Each protocol client reads and acknowledges frames. One real Chrome tab checks the initial heading and its edit. The tab timings start at navigation. Two animation frames approximate paint. For each memory pair the first value covers the service tree and the second covers Chrome. Driver memory is separate. Repeat with an unprepared template to measure a cache miss.
+The JSON report separates process startup, workspace creation, HTTP verification, initial frame delivery and edit-to-patch latency. The driver uses 16 concurrent requests, keeps all workspaces live and checks a distinct edit in each. Each protocol client reads and acknowledges frames. One browser tab checks the initial heading and its edit. The tab timings start at navigation. Two animation frames approximate paint. A missing frame measurement is `null`. For each memory pair the first value covers the service tree and the second covers the browser. The `--files` run writes one private file per workspace. Driver memory is separate. Repeat with an unprepared template to measure a cache miss.
 
-### Example with 1,000 workspaces
+### Measurements with 1,000 workspaces
+
+See the [latest results for direct writes, API edits, browser memory and Tailwind](docs/inspection.md#benchmark).
+
+#### Earlier cache comparison at `c8b5691`
 
 Each workspace received a unique heading edit and a streaming draft. After a restart, all saved edits matched the expected source and all drafts were gone. The results below are medians of three release runs per condition on an Apple M1 with 16 GiB, macOS 26.5.1, Node 24 and Chrome 159. The React 18 app used a custom Tailwind 3 configuration and 40 reachable modules. A cache miss built the shared template once in memory.
 

@@ -5,7 +5,7 @@ use livepage_rs::{Change, Draft, Edit, valid_name};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::Write,
     path::Path,
@@ -258,6 +258,9 @@ pub struct Workspace {
     pub saved: u64,
     pub pool: bool,
     prior: Files,
+    pub checkout: Option<Arc<tempfile::TempDir>>,
+    pub tracked: Arc<BTreeSet<String>>,
+    pub disk_pending: bool,
 }
 
 impl Workspace {
@@ -287,7 +290,41 @@ impl Workspace {
             saved,
             pool,
             prior: Files::new(),
+            checkout: None,
+            tracked: Arc::default(),
+            disk_pending: false,
         })
+    }
+
+    pub fn materialize(&mut self, paths: &[String]) -> Result<Value> {
+        let Some(checkout) = &self.checkout else {
+            return Ok(json!({"directory":self.project.root,"revision":self.saved}));
+        };
+        ensure!(self.latest(), "finish or discard the current draft first");
+        let dir = checkout.path();
+        let mut files = Files::new();
+        for name in paths {
+            ensure!(valid_name(name), "invalid source path");
+            if !self.tracked.contains(name) {
+                let value = self
+                    .project
+                    .graph
+                    .draft
+                    .shared_text(name)
+                    .context("unknown source file")?;
+                ensure!(read(dir, name)?.is_none(), "untracked file already exists");
+                files.insert(name.to_owned(), Some(value));
+            }
+        }
+        for (name, value) in &files {
+            let path = dir.join(name);
+            fs::create_dir_all(path.parent().context("missing parent")?)?;
+            if let Some(text) = value {
+                fs::File::create_new(path)?.write_all(text.as_bytes())?;
+            }
+        }
+        Arc::make_mut(&mut self.tracked).extend(files.into_keys());
+        Ok(json!({"directory":dir,"paths":self.tracked,"revision":self.saved}))
     }
 
     pub fn latest(&self) -> bool {
@@ -295,9 +332,11 @@ impl Workspace {
     }
 
     pub fn watch_echo(&self, name: &str, bytes: Option<&str>) -> bool {
-        self.prior
-            .get(name)
-            .is_some_and(|prior| prior.as_deref().map(String::as_str) == bytes)
+        !self.disk_pending
+            && self
+                .prior
+                .get(name)
+                .is_some_and(|prior| prior.as_deref().map(String::as_str) == bytes)
     }
 
     pub fn diff(&self) -> Files {
@@ -420,6 +459,26 @@ impl Workspace {
             serde_json::to_string(&changes)?
         };
         let disk = !self.pool && origin == Origin::Agent && !changes.is_empty();
+        // A checkout is a disposable mirror. Never write the template.
+        let mirror = self
+            .checkout
+            .as_ref()
+            .filter(|_| origin == Origin::Agent)
+            .map(|checkout| {
+                let subset = |files: &Files| -> Files {
+                    files
+                        .iter()
+                        .filter(|(name, _)| self.tracked.contains(*name))
+                        .map(|(k, v)| (k.to_owned(), v.clone()))
+                        .collect()
+                };
+                (checkout.path(), subset(&self.prior), subset(&changes))
+            });
+        if let Some((dir, before, _)) = &mirror {
+            for (name, old) in before {
+                ensure!(read(dir, name)? == *old, "external change in {name}");
+            }
+        }
         let mut db = lock(&self.db)?;
         let prior = if self.pool {
             String::new()
@@ -439,6 +498,9 @@ impl Workspace {
         let mut commit = || -> Result<()> {
             if disk {
                 write(root, &self.prior, &changes)?;
+            }
+            if let Some((dir, before, after)) = &mirror {
+                write(dir, before, after)?;
             }
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             ensure!(
@@ -461,8 +523,12 @@ impl Workspace {
                 write(root, &changes, &self.prior)?;
                 db.execute("DELETE FROM recovery WHERE id=?", [&self.id])?;
             }
+            if let Some((dir, before, after)) = &mirror {
+                write(dir, after, before)?;
+            }
             return Err(error);
         }
+        self.disk_pending = false;
         self.saved = revision;
         self.prior.clear();
         Ok(())

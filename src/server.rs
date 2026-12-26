@@ -1,5 +1,6 @@
 use crate::store::{Origin, Session, Storage};
 mod downloads;
+mod files;
 use downloads::{asset, download, review, site_file};
 mod viewer;
 use crate::project::{CLIENT, Frame, HTML, Project, RUNTIME, environment, source_root};
@@ -18,14 +19,12 @@ use axum::{
     routing::{delete, get, post},
 };
 use livepage_rs::{Change, Edit, MAX_BYTES, valid_name};
-use notify::{RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    sync::{Arc, Mutex, mpsc},
-    thread,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::sync::{Notify, watch};
@@ -45,6 +44,60 @@ struct Status {
 }
 
 type Probe = (Value, tokio::sync::oneshot::Sender<Value>);
+struct Template {
+    wire: Bytes,
+    script: std::sync::OnceLock<Bytes>,
+    files: Mutex<Option<files::Hub>>,
+}
+
+fn client() -> String {
+    format!("{RUNTIME}\n{CLIENT}\n{}", include_str!("../web/socket.js"))
+}
+
+// Emit the initial factories as normal JavaScript once. Chrome can parse them lazily.
+// The existing JSON snapshot remains available to protocol clients.
+fn bootstrap(entry: &str, frame: &Frame) -> Result<Bytes> {
+    use std::fmt::Write;
+    let mut js = client();
+    let metadata = json!({"entry":entry,"revision":0,"env":environment(),"css":frame.css});
+    writeln!(js, "\ninitialFrame={metadata}; initialFrame.changes={{}};")?;
+    for (path, patch) in frame.view.delta(None) {
+        if let Some(unit) = patch {
+            writeln!(
+                js,
+                "initialFrame.changes[{}]={{shape:{},links:{},factory(require,exports,__env){{\n{}\n}}}};",
+                serde_json::to_string(path)?,
+                serde_json::to_string(unit.shape)?,
+                serde_json::to_string(&unit.links)?,
+                unit.code
+            )?;
+        }
+    }
+    Ok(Bytes::from(js))
+}
+
+fn client_script(app: &App) -> Bytes {
+    if let Some(template) = &app.template {
+        let latest = app.latest.borrow();
+        if let Some(frame) = latest
+            .as_ref()
+            .filter(|f| f.revision == 0 && f.site.is_none())
+        {
+            return template
+                .script
+                .get_or_init(|| match bootstrap(&app.entry, frame) {
+                    Ok(script) => script,
+                    Err(e) => {
+                        eprintln!("initial script: {e}");
+                        Bytes::from(client())
+                    }
+                })
+                .clone();
+        }
+    }
+    Bytes::from(client())
+}
+
 struct App {
     viewers: Mutex<BTreeMap<String, tokio::sync::mpsc::Sender<Probe>>>,
     project: Mutex<Workspace>,
@@ -55,7 +108,7 @@ struct App {
     bearer: String,
     viewer: String,
     host: String,
-    template: Option<Bytes>,
+    template: Option<Arc<Template>>,
     closed: watch::Sender<bool>,
     changed: Notify,
 }
@@ -67,7 +120,7 @@ impl App {
         workspace: Workspace,
         host: String,
         secret: &str,
-        template: Option<Bytes>,
+        template: Option<Arc<Template>>,
         error: Option<String>,
     ) -> Result<Shared> {
         let project = &workspace.project;
@@ -234,6 +287,36 @@ impl App {
         Ok(result)
     }
 
+    fn files(self: &Shared, paths: &[String]) -> Result<Value> {
+        let mut w = self
+            .project
+            .lock()
+            .map_err(|_| anyhow!("project unavailable"))?;
+        if w.pool && w.checkout.is_none() {
+            let mut slot = self
+                .template
+                .as_ref()
+                .ok_or_else(|| anyhow!("missing template"))?
+                .files
+                .lock()
+                .map_err(|_| anyhow!("file watcher unavailable"))?;
+            if slot.is_none() {
+                let db = store::lock(&w.db)?
+                    .path()
+                    .map(std::path::PathBuf::from)
+                    .ok_or_else(|| anyhow!("missing store"))?;
+                *slot = Some(files::Hub::new(
+                    db.parent()
+                        .ok_or_else(|| anyhow!("missing storage directory"))?,
+                )?);
+            }
+            if let Some(hub) = slot.as_ref() {
+                w.checkout = Some(hub.attach(self)?);
+            }
+        }
+        w.materialize(paths)
+    }
+
     fn refresh(&self, paths: BTreeSet<std::path::PathBuf>) -> Result<()> {
         let mut workspace = self
             .project
@@ -241,13 +324,13 @@ impl App {
             .map_err(|_| anyhow!("project unavailable"))?;
         let project = &workspace.project;
         let draft = &project.graph.draft;
+        let root = workspace
+            .checkout
+            .as_ref()
+            .map_or(project.root.as_path(), |c| c.path());
         let mut changes = BTreeMap::new();
         for path in paths {
-            let Some(name) = path
-                .strip_prefix(&project.root)
-                .ok()
-                .and_then(|p| p.to_str())
-            else {
+            let Some(name) = path.strip_prefix(root).ok().and_then(|p| p.to_str()) else {
                 continue;
             };
             if !valid_name(name)
@@ -268,7 +351,11 @@ impl App {
                 {
                     changes.insert(name.to_owned(), Some(Change::Set(text)));
                 }
-            } else if draft.contains(name) && !workspace.watch_echo(name, None) {
+            } else if !path.is_symlink()
+                && draft.contains(name)
+                && (!workspace.pool || workspace.tracked.contains(name))
+                && !workspace.watch_echo(name, None)
+            {
                 changes.insert(name.to_owned(), None);
             }
         }
@@ -278,45 +365,17 @@ impl App {
                 changes,
             };
             let mut candidate = workspace.clone();
-            let dirty = !candidate.latest();
+            let from_disk = candidate.latest() || candidate.disk_pending;
+            if candidate.pool {
+                Arc::make_mut(&mut candidate.tracked).extend(edit.changes.keys().cloned());
+            }
             candidate.apply(&edit)?;
-            self.publish(&mut candidate, (!dirty).then_some(Origin::Watcher))?;
+            candidate.disk_pending = from_disk;
+            self.publish(&mut candidate, from_disk.then_some(Origin::Watcher))?;
             *workspace = candidate;
         }
         Ok(())
     }
-}
-
-fn watch_files(app: Shared) -> Result<notify::RecommendedWatcher> {
-    let (tx, rx) = mpsc::channel();
-    let mut watcher =
-        notify::recommended_watcher(move |result: notify::Result<notify::Event>| match result {
-            Ok(event) if !event.kind.is_access() => {
-                if let Err(e) = tx.send(event.paths) {
-                    eprintln!("{e}");
-                }
-            }
-            Err(e) => eprintln!("watch: {e}"),
-            _ => {}
-        })?;
-    let root = app
-        .project
-        .lock()
-        .map_err(|_| anyhow!("project unavailable"))?
-        .project
-        .root
-        .to_owned();
-    watcher.watch(&source_root(&root, &app.entry), RecursiveMode::Recursive)?;
-    thread::spawn(move || {
-        while let Ok(first) = rx.recv() {
-            thread::sleep(Duration::from_millis(2));
-            let paths = first.into_iter().chain(rx.try_iter().flatten()).collect();
-            if let Err(e) = app.refresh(paths) {
-                eprintln!("watch: {e}");
-            }
-        }
-    });
-    Ok(watcher)
 }
 
 #[derive(Deserialize)]
@@ -502,6 +561,77 @@ async fn agent(
     if uri.path() == "/state" {
         return Json(json!(*app.status())).into_response();
     }
+    if matches!(uri.path(), "/check" | "/page") {
+        let Ok(mut query) = serde_json::from_slice::<Value>(&body) else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        if !query.is_object() {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        let (revision, saved, error) = {
+            let status = app.status();
+            (status.revision, status.saved, status.error.clone())
+        };
+        if query.get("base").is_some_and(|base| base != revision) {
+            return StatusCode::CONFLICT.into_response();
+        }
+        if let Some(error) = error {
+            return Json(
+                json!({"ok":false,"error":error,"revision":revision,"savedRevision":saved}),
+            )
+            .into_response();
+        }
+        query["base"] = json!(revision);
+        let result = if uri.path() == "/page" {
+            let live = app.viewers.lock().is_ok_and(|v| !v.is_empty());
+            if live || query.get("viewer").is_some() {
+                query["action"] = json!("page");
+                verify(&app, query).await
+            } else {
+                let url = app.preview_url();
+                tokio::task::spawn_blocking(move || {
+                    crate::diagnostics::page(&json!({"url":url,"query":query}))
+                })
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|r| r)
+            }
+        } else {
+            let handle = Arc::clone(&app);
+            tokio::task::spawn_blocking(move || {
+                let (root, overlay) = {
+                    let w = handle
+                        .project
+                        .lock()
+                        .map_err(|_| anyhow!("project unavailable"))?;
+                    anyhow::ensure!(
+                        w.latest() && w.saved == revision,
+                        "save a complete revision before linting"
+                    );
+                    (
+                        w.project.root.to_owned(),
+                        (w.pool && w.saved != 0).then(|| w.project.clone()),
+                    )
+                };
+                crate::diagnostics::check(&root, overlay.as_ref(), &query)
+            })
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|r| r)
+        };
+        return match result {
+            Ok(mut value)
+                if app.status().revision == revision
+                    && value.get("revision").is_none_or(|v| v == revision) =>
+            {
+                value["revision"] = json!(revision);
+                value["savedRevision"] = json!(saved);
+                Json(value).into_response()
+            }
+            Ok(_) => (StatusCode::CONFLICT, "revision changed during inspection").into_response(),
+            Err(e) => (StatusCode::CONFLICT, e.to_string()).into_response(),
+        };
+    }
     if uri.path() == "/verify" {
         let Ok(query) = serde_json::from_slice::<Value>(&body) else {
             return StatusCode::BAD_REQUEST.into_response();
@@ -521,7 +651,15 @@ async fn agent(
         )
         .into_response();
     }
-    let work = if uri.path() == "/comments" || uri.path() == "/source" {
+    let work = if uri.path() == "/files" {
+        #[derive(Deserialize)]
+        struct Files {
+            paths: Vec<String>,
+        }
+        tokio::task::spawn_blocking(move || {
+            app.files(&serde_json::from_slice::<Files>(&body)?.paths)
+        })
+    } else if uri.path() == "/comments" || uri.path() == "/source" {
         tokio::task::spawn_blocking(move || {
             let input: Value = serde_json::from_slice(&body)?;
             let workspace = app
@@ -654,12 +792,7 @@ fn preview() -> Router {
         )
         .route(
             "/app.js",
-            get(move || async move {
-                (
-                    JS,
-                    format!("{RUNTIME}\n{CLIENT}\n{}", include_str!("../web/socket.js")),
-                )
-            }),
+            get(move |Extension(app): Extension<Shared>| async move { (JS, client_script(&app)) }),
         )
         .route(
             "/vendor.js",
@@ -676,14 +809,14 @@ fn preview() -> Router {
             "/template.json",
             get(|Extension(app): Extension<Shared>| async move {
                 app.template
-                    .clone()
-                    .map(|bytes| {
+                    .as_ref()
+                    .map(|template| {
                         (
                             [
                                 (header::CONTENT_TYPE, "application/json"),
                                 (header::CACHE_CONTROL, "no-store"),
                             ],
-                            bytes,
+                            template.wire.clone(),
                         )
                     })
                     .ok_or(StatusCode::NOT_FOUND)
@@ -693,10 +826,13 @@ fn preview() -> Router {
         .route("/site/{*name}", get(site_file))
         .route("/actions/{key}/{id}", get(actions))
         .route("/mapped/{key}/{rev}", get(mapped))
+        .route("/check", post(agent))
+        .route("/page", post(agent))
         .route("/verify", post(agent))
         .route("/locate", post(agent))
         .route("/preview", post(agent))
         .route("/inspect", post(agent))
+        .route("/files", post(agent))
         .route("/edit", post(agent))
         .route("/save", post(agent))
         .route("/restore", post(agent))
@@ -725,7 +861,13 @@ fn listen(start: impl FnOnce(String, String) -> Result<(Router, Option<Shared>)>
     let (router, app) = start(host.to_owned(), token.to_owned())?;
     let _watcher = app
         .as_ref()
-        .map(|a| watch_files(Arc::clone(a)))
+        .map(|a| {
+            let w = a
+                .project
+                .lock()
+                .map_err(|_| anyhow!("project unavailable"))?;
+            files::local(a, &source_root(&w.project.root, &a.entry))
+        })
         .transpose()?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .max_blocking_threads(8)
@@ -759,7 +901,7 @@ struct Pool {
     db: Database,
     bearer: String,
     template: Project,
-    payload: Bytes,
+    payload: Arc<Template>,
     router: Router,
     sessions: Mutex<BTreeMap<String, Shared>>,
 }
@@ -781,6 +923,7 @@ async fn create(
     #[derive(Deserialize, Default)]
     struct Create {
         id: Option<String>,
+        files: Option<Vec<String>>,
     }
     let request: Create = if body.is_empty() {
         Create::default()
@@ -831,10 +974,20 @@ async fn create(
         workspace,
         host.to_owned(),
         &secret,
-        Some(pool.payload.clone()),
+        Some(Arc::clone(&pool.payload)),
         None,
     )
     .map_err(|_| unavailable)?;
+    let directory = if let Some(paths) = request.files {
+        let handle = Arc::clone(&app);
+        let value = tokio::task::spawn_blocking(move || handle.files(&paths))
+            .await
+            .map_err(|_| unavailable)?
+            .map_err(|_| StatusCode::BAD_REQUEST)?;
+        value["directory"].clone()
+    } else {
+        Value::Null
+    };
     let preview_url = app.preview_url();
     {
         let mut sessions = pool.sessions.lock().map_err(|_| unavailable)?;
@@ -857,7 +1010,7 @@ async fn create(
         }
     });
     Ok(Json(
-        json!({"id":id,"url":format!("http://{host}/"),"token":secret,"previewUrl":preview_url}),
+        json!({"id":id,"directory":directory,"url":format!("http://{host}/"),"token":secret,"previewUrl":preview_url}),
     ))
 }
 
@@ -884,7 +1037,11 @@ pub fn pool(template: Project) -> Result<()> {
         .frame
         .as_ref()
         .ok_or_else(|| anyhow!("missing template"))?;
-    let payload = Bytes::from(update(&template.graph.entry, frame, None));
+    let payload = Arc::new(Template {
+        wire: Bytes::from(update(&template.graph.entry, frame, None)),
+        script: std::sync::OnceLock::new(),
+        files: Mutex::default(),
+    });
     listen(|_, token| {
         let pool = Arc::new(Pool {
             db: store::open(&template, Storage::Pool)?,

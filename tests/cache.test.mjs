@@ -224,6 +224,7 @@ test('an explicit warm freezes custom Tailwind CSS for the pool and checks confi
     'module.exports={theme:{extend:{spacing:{demo:"' + size + 'px"}}}}');
   await config(39);
   assert.equal(warm(root, entry).tailwind, 'built');
+  assert.equal(warm(root, entry, noNode).tailwind, 'hit');
   const css = async env => {
     const admin = await pool(t, root, entry, env);
     const workspace = await (await request(admin, 'workspaces', {})).json();
@@ -232,4 +233,26 @@ test('an explicit warm freezes custom Tailwind CSS for the pool and checks confi
   assert.match(await css(noNode), /39px/);
   await config(43);
   assert.match(await css(process.env), /43px/);
+});
+
+test('prepared styles handle fresh sizes and static utilities after Node exits', async t => {
+  const {root}=await project(t);
+  const entry='src/App.tsx';
+  const code=cls=>'import "./index.css";export default () => <h1 className="'+cls+'">Title</h1>';
+  await writeFile(join(root,entry),code('text-2xl md:text-3xl'));
+  await writeFile(join(root,'src/index.css'),'@tailwind utilities;');
+  await writeFile(join(root,'tailwind.config.cjs'),'module.exports={theme:{extend:{spacing:{8:"47px"}}}}');
+  warm(root,entry);
+  const admin=await pool(t,root,entry,noNode);
+  const w=await (await request(admin,'workspaces',{})).json();
+  for(const [base,cls] of ['text-[43px] p-8','text-[29px] gap-6','text-xl'].entries()){
+    const res=await (await request(w,'edit',{base,changes:{[entry]:code(cls)}})).json();
+    assert.equal(res.error,null);
+    const css=(await (await request(w,'build',{base:base+1})).json())['style.css'];
+    if(base===0)assert.match(css,/font-size: 43px/);
+    if(base===0)assert.match(css,/padding: 47px/);
+    if(base===1)assert.match(css,/gap: 1.5rem/);
+    if(base>0)assert.doesNotMatch(css,/43px/);
+    if(base===2)assert.match(css,/font-size: 1.25rem/);
+  }
 });

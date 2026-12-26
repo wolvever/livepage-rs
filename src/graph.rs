@@ -177,7 +177,7 @@ impl Graph {
                 let Some(text) = self.draft.text(&path) else {
                     bail!("missing {path}")
                 };
-                let unit = Arc::new(if path.ends_with(".vue") {
+                let mut unit = if path.ends_with(".vue") {
                     let Sfc { code, css } = sfc(&path, &text)?;
                     Unit {
                         css,
@@ -190,7 +190,13 @@ impl Graph {
                     }
                 } else {
                     compile(&path, &text)?
-                });
+                };
+                if let Some(base) = self.shared.get(&path)
+                    && base.tokens == unit.tokens
+                {
+                    unit.tokens = Arc::clone(&base.tokens);
+                }
+                let unit = Arc::new(unit);
                 self.cache.insert(path.to_owned(), Arc::clone(&unit));
                 unit
             };

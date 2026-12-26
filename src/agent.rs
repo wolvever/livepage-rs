@@ -17,6 +17,9 @@ pub struct Client {
 fn tools() -> Value {
     let revision = json!({"type":"integer","minimum":0});
     json!([
+        {"name":"check","description":"Lint the saved revision with project rules. Filter results by exact rule id. Inspect failures, summary and ok.","inputSchema":{"type":"object","properties":{"base":revision,"tools":{"type":"array","items":{"enum":["typescript","biome","eslint","ast-grep"]}},"config":{"type":"object","additionalProperties":{"type":"string"}},"path":{"type":"string"},"ignore":{"type":"array","items":{"type":"string"}},"severity":{"enum":["all","error","warning"]},"limit":revision}}},
+        {"name":"page","description":"Inspect the selected preview or launch a temporary browser. Returns text, controls, styles and runtime errors.","inputSchema":{"type":"object","properties":{"base":revision,"viewer":{"type":"string"},"route":{"type":"string"},"selector":{"type":"string"},"expect":{"type":"string"},"waitMs":revision}}},
+        {"name":"files","description":"Expose selected paths for direct filesystem edits. Returns a private writable directory.","inputSchema":{"type":"object","properties":{"paths":{"type":"array","items":{"type":"string"}}},"required":["paths"]}},
         {"name":"source","description":"Return saved project source files for export.","inputSchema":{"type":"object","properties":{"base":revision},"required":["base"]}},
         {"name":"comments","description":"Read or add review comments on a pinned revision.","inputSchema":{"type":"object","properties":{"base":revision,"comment":{"type":"object","properties":{"text":{"type":"string"}}}},"required":["base"]}},
         {"name":"locate","description":"Get a revision-bound target by source path, tag and zero-based index.","inputSchema":{"type":"object","properties":{"base":revision,"path":{"type":"string"},"tag":{"type":"string"},"index":revision},"required":["base","path"]}},
@@ -72,8 +75,8 @@ impl Client {
                 .get(url)
                 .header("Authorization", &self.auth)
                 .call()?,
-            "inspect" | "edit" | "preview" | "build" | "locate" | "verify" | "comments"
-            | "source" | "diff" | "restore" | "save" => self
+            "check" | "page" | "files" | "inspect" | "edit" | "preview" | "build" | "locate"
+            | "verify" | "comments" | "source" | "diff" | "restore" | "save" => self
                 .http
                 .post(url)
                 .header("Authorization", &self.auth)
@@ -118,14 +121,15 @@ impl Client {
                     return Some(error(-32602, "missing tool name"));
                 };
                 let empty = json!({});
-                let (failed, text) =
-                    match self.call(name, params.get("arguments").unwrap_or(&empty)) {
-                        Ok(value) => (
-                            value.get("error").is_some_and(|e| !e.is_null()),
-                            value.to_string(),
-                        ),
-                        Err(err) => (true, err.to_string()),
-                    };
+                let (failed, text) = match self
+                    .call(name, params.get("arguments").unwrap_or(&empty))
+                {
+                    Ok(value) => (
+                        value.get("error").is_some_and(|e| !e.is_null()) || value["ok"] == false,
+                        value.to_string(),
+                    ),
+                    Err(err) => (true, err.to_string()),
+                };
                 json!({"content":[{"type":"text","text":text}],"isError":failed})
             }
             _ => return Some(error(-32601, "method not found")),

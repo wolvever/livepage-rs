@@ -1,17 +1,18 @@
-// Node 24, Chrome, release binary. ROOT ENTRY MODULE UNIQUE_H1 [COUNT]
-import {chromium} from 'playwright-core';
+// Node 24, Chrome, release binary. ROOT ENTRY MODULE UNIQUE_H1 [COUNT] [--files]
+import {openBrowser} from './headless.mjs';
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
 import {request} from 'node:http';
 import {json} from 'node:stream/consumers';
 import {tmpdir} from 'node:os';
-import {mkdtemp, rm, readFile, readdir, stat} from 'node:fs/promises';
+import {mkdtemp, rm, readFile, writeFile, readdir, stat} from 'node:fs/promises';
 import {resolve} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 import assert from 'node:assert/strict';
 import {memory, physical} from './memory.mjs';
 
-const [root, entry, path, heading, count = '1000'] = process.argv.slice(2);
+const [root, entry, path, heading, count = '1000', mode] = process.argv.slice(2);
+const direct=mode==='--files';
 const n = Number(count);
 const concurrency = Math.min(n, 16);
 const source = await readFile(resolve(root, path), 'utf8');
@@ -19,7 +20,7 @@ assert.equal(source.split(heading).length, 2);
 const bin = resolve(process.env.CARGO_TARGET_DIR ?? 'target', 'release/livepage');
 const now = () => performance.now();
 const round = value => Math.round(value * 1000) / 1000;
-const report = {n, concurrency, node:process.version, sourceBytes:Buffer.byteLength(source)};
+const report = {direct,n, concurrency, node:process.version, sourceBytes:Buffer.byteLength(source)};
 const workspaces = [], sockets = [];
 
 async function snapshot() {
@@ -82,11 +83,14 @@ async function connect(i) {
 
 async function edit(i) {
   const next = receive(sockets[i]);
-  const response = await api(workspaces[i], 'edit', 'POST', {
-    base:0, changes:{[path]:source.replace(heading, label(i))},
-  });
-  assert.equal(response.error, null);
-  assert.equal(response.savedRevision,1);
+  const text=source.replace(heading,label(i));
+  if(direct) {
+    await writeFile(resolve(workspaces[i].directory,path),text);
+  }else{
+    const response=await api(workspaces[i],'edit','POST',{base:0,changes:{[path]:text}});
+    assert.equal(response.error,null);
+    assert.equal(response.savedRevision,1);
+  }
   const patch = await next;
   assert.equal(patch.revision, 1);
   assert.deepEqual(Object.keys(patch.changes), [path]);
@@ -109,12 +113,13 @@ try {
   const admin = JSON.parse(data);
   report.startupMs = round(now() - start);
   report.create = await batch(async i => {
-    workspaces[i] = await api(admin, 'workspaces', 'POST');
+    workspaces[i] = await api(admin, 'workspaces', 'POST', direct?{files:[path]}:undefined);
   });
   report.spawnToAllCreatedMs = round(now() - start);
   assert.equal(new Set(workspaces.map(w => w.url)).size, n);
   report.verify = await batch(async i => {
     const state = await api(workspaces[i], 'state');
+    if(direct)assert.equal(await readFile(resolve(workspaces[i].directory,path),'utf8'),source);
     assert.equal(state.revision, 0);
     assert.equal(state.error, null);
   });
@@ -123,7 +128,7 @@ try {
   await delay(2200); // let the optional Node worker exit
   [report.idle] = memory(pool.pid);
 
-  browser = await chromium.launch({channel:'chrome'});
+  browser = await openBrowser();
   report.chrome = browser.version();
   const system = await browser.newBrowserCDPSession();
   const pid = (await system.send('SystemInfo.getProcessInfo')).processInfo.find(p => p.type === 'browser').id;
@@ -139,9 +144,11 @@ try {
     observer.observe(document, {subtree:true, childList:true, characterData:true});
   });
   await page.goto(workspaces[0].url);
-  await page.waitForFunction(h => window.frameMs && document.querySelector('h1').textContent.trim() === h, heading);
+  // Some headless shells do not schedule animation frames. Never substitute a timer for paint.
+  await page.waitForFunction(h => window.domMs && (window.frameMs || performance.now()-window.domMs>500) &&
+    document.querySelector('h1')?.textContent.trim() === h, heading, {polling:20});
   report.page = await page.evaluate(() => ({
-    domMs:window.domMs, twoFramesMs:window.frameMs,
+    domMs:window.domMs, twoFramesMs:window.frameMs??null,
     font:getComputedStyle(document.querySelector('h1')).fontSize,
     icons:document.querySelectorAll('svg').length, inputs:document.querySelectorAll('input').length,
   }));
@@ -150,17 +157,19 @@ try {
   report.connect = await batch(connect);
   report.connected = memory(pool.pid, pid);
   report.editToPatch = await batch(edit);
-  await page.waitForFunction(h => document.querySelector('h1').textContent.trim() === h, label(0));
+  await page.waitForFunction(h => document.querySelector('h1').textContent.trim() === h, label(0), {polling:20});
   await batch(async i => {
     const state = await api(workspaces[i], 'state');
+    assert.equal(state.savedRevision,1);
     assert.equal(state.revision, 1);
     assert.equal(state.clients, i === 0 ? 2 : 1);
     assert.equal(state.displayed, 1);
     assert.equal(state.error, null);
   });
   report.edited = memory(pool.pid, pid);
+  if(direct) report.checkoutBytes=Buffer.byteLength(source.replace(heading,label(0)))*n;
   report.driverAfterSavesMiB=physical(String(process.pid));
-  const journal = async () => (await Promise.all((await readdir(store)).filter(f=>!f.endsWith('-shm')).sort().map(async name=>{
+  const journal = async () => (await Promise.all((await readdir(store)).filter(f=>f.includes('.sqlite')&&!f.endsWith('-shm')).sort().map(async name=>{
     const {size,mtimeMs}=await stat(resolve(store,name));
     return {name,size,mtimeMs};
   })));
@@ -192,7 +201,7 @@ try {
   const stopped=once(pool,'exit');
   pool.kill('SIGKILL');
   await stopped;
-  report.storeBytes=(await Promise.all((await readdir(store)).map(async name=>(await stat(resolve(store,name))).size))).reduce((a,b)=>a+b,0);
+  report.storeBytes=(await Promise.all((await readdir(store)).filter(f=>f.includes('.sqlite')).map(async name=>(await stat(resolve(store,name))).size))).reduce((a,b)=>a+b,0);
   const resumeStart=now();
   pool=launch();
   const restarted=JSON.parse((await once(pool.stdout,'data',{signal:AbortSignal.timeout(60000)}))[0]);

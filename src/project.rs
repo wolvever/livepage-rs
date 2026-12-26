@@ -1,5 +1,6 @@
 use crate::cache::{Cache, Stats, Usage, uses_tailwind};
 use crate::release::Release;
+use crate::styles::{Index, Prepared};
 use crate::tools::{ROOT, Tools};
 use anyhow::{Result, ensure};
 use livepage_rs::{Change, Edit, Graph, MAX_BYTES, MAX_FILES, Snapshot, valid_name};
@@ -16,7 +17,7 @@ use std::{
 
 pub const RUNTIME: &str = include_str!("../web/runtime.js");
 pub const CLIENT: &str = include_str!("../web/client.js");
-pub const HTML: &str = r#"<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style id="style"></style></head><body><div id="root"></div><script src="./vendor.js"></script><script src="./app.js"></script></body></html>"#;
+pub const HTML: &str = r#"<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="data:,"><style id="style"></style></head><body><div id="root"></div><script src="./vendor.js"></script><script src="./app.js"></script></body></html>"#;
 
 type Styles = Arc<Mutex<std::collections::VecDeque<(u64, Arc<String>)>>>;
 pub type Site = BTreeMap<String, Arc<String>>;
@@ -29,6 +30,7 @@ pub struct Frame {
     pub vendor: Arc<String>,
     pub css: Arc<String>,
     style_key: u64,
+    pub prepared: Option<Arc<Prepared>>,
     release: Mutex<Option<Arc<Release>>>,
 }
 
@@ -132,18 +134,18 @@ impl Project {
             self.graph.freeze()?;
             return Ok(self);
         }
-        let mut cache = Cache::open(&self.root, &mut self.graph, Usage::Pool)?;
+        let mut cache = Cache::open(&self.root, &mut self.graph, Usage::Reuse)?;
         self.render_inner(Some(&mut cache))?;
         self.graph.freeze()?;
         Ok(self)
     }
 
-    pub fn warm(&mut self) -> Result<Stats> {
+    pub fn warm(&mut self, usage: Usage) -> Result<Stats> {
         if self.graph.entry.ends_with(".html") {
             self.render()?;
             return Ok(Stats::default());
         }
-        let mut cache = Cache::open(&self.root, &mut self.graph, Usage::Warm)?;
+        let mut cache = Cache::open(&self.root, &mut self.graph, usage)?;
         let frame = self.render_inner(Some(&mut cache))?;
         if frame.site.is_some() {
             return Ok(Stats::default());
@@ -181,6 +183,7 @@ impl Project {
             ),
             css: Arc::default(),
             style_key: 0,
+            prepared: None,
             release: Mutex::default(),
         });
         self.frame = Some(Arc::clone(&frame));
@@ -217,7 +220,7 @@ impl Project {
             return self.render_inner(None);
         }
         // An unavailable cache must never prevent previews or exports.
-        let mut cache = match Cache::open(&self.root, &mut self.graph, Usage::Project) {
+        let mut cache = match Cache::open(&self.root, &mut self.graph, Usage::Reuse) {
             Ok(cache) => cache,
             Err(e) => {
                 eprintln!("cache: {e}");
@@ -284,9 +287,17 @@ impl Project {
             }
         }
         let style_key = hash.finish();
+        let mut prepared = previous.and_then(|f| f.prepared.as_ref().map(Arc::clone));
         let css = if let Some(prev) = previous.filter(|f| f.style_key == style_key) {
             Arc::clone(&prev.css)
-        } else if let Some(css) = cache.and_then(|c| c.tailwind()) {
+        } else if let Some(disk) = cache
+            && let Some(css) = disk.tailwind()
+        {
+            prepared = disk
+                .rules()
+                .map(|index| Arc::new(Prepared::new(index, &view)));
+            prepared.as_ref().map_or(css, |p| Arc::clone(&p.index.css))
+        } else if utilities && let Some(css) = prepared.as_ref().and_then(|p| p.apply(&view)) {
             css
         } else if utilities {
             let mut content = String::new();
@@ -296,7 +307,16 @@ impl Project {
                     content.push('\n');
                 }
             }
-            self.stylesheet(style_key, &view.css, &content)?
+            if previous.is_none() && self.graph.draft.revision == 0 {
+                let index: Index = serde_json::from_str(&self.tools.run(
+                    json!({"css":view.css,"content":content,"isolated":true,"prepare":true}),
+                )?)?;
+                let css = Arc::clone(&index.css);
+                prepared = Some(Arc::new(Prepared::new(Arc::new(index), &view)));
+                css
+            } else {
+                self.stylesheet(style_key, &view.css, &content)?
+            }
         } else {
             Arc::clone(&view.css)
         };
@@ -308,6 +328,7 @@ impl Project {
             css,
             vendor,
             style_key,
+            prepared,
             release: Mutex::default(),
         });
         self.frame = Some(Arc::clone(&frame));

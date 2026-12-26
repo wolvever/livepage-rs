@@ -42,7 +42,7 @@ async function bundle(packages) {
 }
 
 let processor, current;
-function style({css, content, isolated}) {
+async function style({css, content, isolated, prepare}) {
   if (!processor || isolated) {
     const tailwind = project('tailwindcss');
     const postcss = createRequire(project.resolve('tailwindcss'))('postcss');
@@ -52,6 +52,7 @@ function style({css, content, isolated}) {
     // content in the config hash when the helper serves different drafts.
     if (isolated) {
       const config = {...options, content:[{raw:content, extension:'tsx'}]};
+      if(prepare)return (await import('./style-index.mjs')).prepareStyles(postcss,tailwind,config,css,content);
       return postcss([tailwind(config)]).process(css, {from:undefined}).then(result => result.css);
     }
     // Keep the Tailwind configuration stable while scanning the latest in-memory draft.
