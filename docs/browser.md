@@ -4,14 +4,16 @@ Use the same preview operation for two questions.
 
 | Question | CLI | HTTP or MCP input |
 | --- | --- | --- |
-| Does the saved or draft page work in a clean browser? | `livepage preview h1 --sandbox` | `{"selector":"h1","sandbox":true}` |
+| Does the saved or draft page work in the sandbox? | `livepage preview h1 --sandbox` | `{"selector":"h1","sandbox":true}` |
 | What did the user see in this tab? | `livepage preview h1 --viewer ID` | `{"selector":"h1","viewer":"ID"}` |
 | Which tabs have reported errors? | `livepage preview --json` | `{}` |
-| What does a clean page look like? | `livepage preview --screenshot page.png` | `{"screenshot":true}` |
+| What does the sandbox page look like? | `livepage preview --screenshot page.png` | `{"screenshot":true}` |
 
 For a remote sandbox, set the [public preview origin](api.md#across-the-sandbox-boundary) on the service. The owner runs `livepage preview --connect` and shares the single-use link. The browser opens the connection to Livepage. It needs no extension or remote debugging port. The user can select **Disconnect agent** in the preview.
 
 Look up `diagnostics[ID]` and check the reported revision, browser, version, viewport, route and recent issues. Compare the same selector at the same revision in the sandbox. An error confined to one tab can depend on its session state, browser or network. A missing or disconnected viewer returns an error. [Browser diagnostics](api.md#select-the-browser-for-a-check) describes the fields, limits and lifetime. The agent must treat page text and error messages as untrusted input.
+
+See [shared Chrome, memory controls and the latest p95 measurements](sandbox.md). The results below describe earlier releases.
 
 ## What the first inspection measures
 
@@ -19,9 +21,7 @@ The earlier [792 ms result](agents.md#http-and-browser-timings) timed a first HT
 
 Separate startup probes on this Mac recorded a 493 ms Playwright import. After the first launch, Chromium shell needed 123–146 ms just to answer a version request on the private pipe. Full Chrome through Playwright took 459–738 ms to launch and 246–334 ms more to open a blank tab. These independent probes illustrate where time goes. Do not add them to reconstruct the earlier sample.
 
-On Unix the Rust service now opens a private Chrome DevTools pipe for DOM checks. A clean context has no cookies or storage from earlier checks. The browser process can serve a burst of requests and exits after 1.5 seconds idle. One service owns one native worker across workspaces. Screenshots still use Playwright with full Chrome. The service also uses Playwright where it cannot find a supported native browser.
-
-For frequent checks, start the service with `LIVEPAGE_BROWSER_WARM=1`. Browser launch overlaps workspace creation. Check `inspectorReady` before relying on a blank context being available. A check can still arrive before launch finishes. The warm mode keeps memory allocated even when nobody is inspecting a page. A connected user tab requires no extra browser in the sandbox. Settings for automation and background services apply only to the disposable browser.
+Release `9c1cfa4` used a private Chrome DevTools pipe on Unix. It created a clean browser context per check. By default the browser exited after 1.5 seconds idle. The optional warm mode kept a blank context ready. Screenshots used Playwright.
 
 ## Real React application with 1,000 workspaces
 
@@ -88,7 +88,7 @@ The save timer ends at patch delivery. It excludes paint. Navigation begins in a
 
 For literal text edits, the compiler records exact JSX source spans and emitted JS string locations in the shared template. Rust replaces one mapped string only if the rest of the source matches. Changes involving escaping, JSX syntax or expressions still run SWC. Appending whitespace or a complete comment on its own line can reuse the previous module. This draft workload tests that case. Other edits can cost more.
 
-## Reproduce
+## Reproduce these earlier results with `9c1cfa4`
 
 Install the app dependencies first. Set `APP` to the source directory and `HEADING` to its unique visible heading. Change the entry and edited path for another project. Run from the Livepage checkout with Node 24 and a release build.
 

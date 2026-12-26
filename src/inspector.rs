@@ -1,5 +1,6 @@
 // A private DevTools pipe for the sandbox's disposable browser. No debugging
 // port, extension, profile reuse or access to the user's installed sessions.
+use crate::project::Frame;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -9,7 +10,7 @@ use std::{
     path::PathBuf,
     process::{Child, Command, Stdio},
     sync::{
-        OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -19,6 +20,11 @@ use std::{
 
 fn executable() -> Option<PathBuf> {
     let mode = env::var("LIVEPAGE_BROWSER").unwrap_or_default();
+    let mac_chrome = PathBuf::from("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome");
+    // macOS Headless Shell can answer DOM queries but stalls on compositor frames.
+    if cfg!(target_os = "macos") && mode != "shell" && mac_chrome.is_file() {
+        return Some(mac_chrome);
+    }
     if mode != "chrome" {
         let cache = env::var_os("PLAYWRIGHT_BROWSERS_PATH")
             .map(PathBuf::from)
@@ -61,82 +67,37 @@ fn executable() -> Option<PathBuf> {
             return None;
         }
     }
-    [
-        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-        "/usr/bin/google-chrome",
-        "/usr/bin/chromium",
-    ]
-    .into_iter()
-    .map(PathBuf::from)
-    .find(|p| p.is_file())
+    ["/usr/bin/google-chrome", "/usr/bin/chromium"]
+        .into_iter()
+        .map(PathBuf::from)
+        .find(|p| p.is_file())
 }
 
-type Job = (Value, mpsc::Sender<Result<Value>>);
-static READY: AtomicBool = AtomicBool::new(false);
-
-pub fn ready() -> bool {
-    READY.load(Ordering::Relaxed)
+pub struct Page {
+    pub host: String,
+    pub id: String,
+    pub template: bool,
+    pub frame: Arc<Frame>,
 }
 
-static WORKER: OnceLock<Option<mpsc::Sender<Job>>> = OnceLock::new();
+struct Job {
+    page: Page,
+    query: Value,
+    reply: Option<tokio::sync::oneshot::Sender<Result<Value>>>,
+}
 
-fn worker() -> Option<&'static mpsc::Sender<Job>> {
-    WORKER
-        .get_or_init(|| {
-            let exe = executable()?;
-            let (tx, rx) = mpsc::channel::<Job>();
-            thread::spawn(move || {
-                let warm = enabled();
-                let mut last_reply = Instant::now();
-                let mut prepared = warm.then(|| Tab::open(&exe)).and_then(Result::ok);
-                loop {
-                    READY.store(prepared.is_some(), Ordering::Relaxed);
-                    let job = if prepared.is_some() && !warm {
-                        // Creating a clean context is part of the idle window.
-                        let left = Duration::from_millis(1500).saturating_sub(last_reply.elapsed());
-                        match rx.recv_timeout(left) {
-                            Ok(job) => job,
-                            Err(mpsc::RecvTimeoutError::Timeout) => {
-                                READY.store(false, Ordering::Relaxed);
-                                prepared = None;
-                                continue;
-                            }
-                            Err(_) => break,
-                        }
-                    } else if let Ok(job) = rx.recv() {
-                        job
-                    } else {
-                        break;
-                    };
-                    READY.store(false, Ordering::Relaxed);
-                    let (input, reply) = job;
-                    let mut tab = match prepared.take().map_or_else(|| Tab::open(&exe), Ok) {
-                        Ok(tab) => tab,
-                        Err(e) => {
-                            if reply.send(Err(e)).is_err() {
-                                break;
-                            }
-                            continue;
-                        }
-                    };
-                    let result = tab.inspect(&input);
-                    let reusable = result.is_ok();
-                    last_reply = Instant::now();
-                    if reply.send(result).is_err() {
-                        break;
-                    }
-                    if reusable {
-                        prepared = tab.reset().ok()
-                    }
-                }
-            });
-            Some(tx)
-        })
-        .as_ref()
+static READY: Mutex<Option<String>> = Mutex::new(None);
+static PRIMED: AtomicBool = AtomicBool::new(false);
+static WORKER: OnceLock<Option<mpsc::SyncSender<Option<Job>>>> = OnceLock::new();
+
+pub fn ready(id: &str) -> bool {
+    READY
+        .lock()
+        .is_ok_and(|target| target.as_deref() == Some(id))
 }
 
 fn enabled() -> bool {
-    env::var("LIVEPAGE_BROWSER_WARM").is_ok_and(|v| v == "1")
+    !env::var("LIVEPAGE_BROWSER_WARM").is_ok_and(|s| s == "0")
 }
 
 pub fn warm() {
@@ -145,17 +106,133 @@ pub fn warm() {
     }
 }
 
-pub fn inspect(input: &Value) -> Option<Result<Value>> {
-    let tx = worker()?;
-    let (send, recv) = mpsc::channel();
-    if tx.send((input.clone(), send)).is_err() {
-        return Some(Err(anyhow::anyhow!("browser stopped")));
+// Use one renderer for the service. Only a shared template may mount
+// during warmup. Ordinary checkouts wait for an explicit inspection.
+pub fn prime(load: impl FnOnce() -> Option<Page>) {
+    if PRIMED.load(Ordering::Relaxed) || !enabled() {
+        return;
     }
-    Some(
-        recv.recv_timeout(Duration::from_secs(35))
-            .context("browser unavailable")
-            .and_then(|r| r),
-    )
+    let Some(page) = load() else { return };
+    if PRIMED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    if let Some(tx) = worker()
+        && tx
+            .try_send(Some(Job {
+                page,
+                query: Value::Null,
+                reply: None,
+            }))
+            .is_err()
+    {
+        PRIMED.store(false, Ordering::Relaxed);
+    }
+}
+
+// A pressure notification interrupts the worker even when it is idle.
+pub fn release() {
+    if let Some(Some(tx)) = WORKER.get() {
+        drop(tx.try_send(None));
+    }
+}
+
+fn worker() -> Option<&'static mpsc::SyncSender<Option<Job>>> {
+    WORKER
+        .get_or_init(|| {
+            let exe = executable()?;
+            // Allow a warmup and one waiting request. A slow page cannot grow the queue.
+            let (tx, rx) = mpsc::sync_channel::<Option<Job>>(2);
+            thread::spawn(move || {
+                let warm = enabled();
+                let dom_only = cfg!(target_os = "macos") && exe.ends_with("chrome-headless-shell");
+                let mut browser = if warm && !crate::limits::pressure() {
+                    Tab::open(&exe).ok()
+                } else {
+                    None
+                };
+                loop {
+                    let current = browser.as_ref().and_then(|b| b.page.as_ref());
+                    if let Ok(mut ready) = READY.lock() {
+                        *ready = current.map(|p| p.id.clone());
+                    }
+                    let timeout = if browser.as_ref().is_some_and(|b| b.inspected) {
+                        Duration::from_millis(1500)
+                    } else {
+                        Duration::from_secs(15)
+                    };
+                    let job = match rx.recv_timeout(timeout) {
+                        Ok(Some(job)) => job,
+                        Ok(None) => {
+                            browser = None;
+                            continue;
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if let Ok(mut ready) = READY.lock() {
+                                *ready = None
+                            }
+                            if !warm
+                                || crate::limits::pressure()
+                                || browser.as_mut().is_some_and(|b| b.park().is_err())
+                            {
+                                browser = None;
+                            }
+                            continue;
+                        }
+                    };
+                    if let Ok(mut ready) = READY.lock() {
+                        *ready = None
+                    }
+                    let Job { page, query, reply } = job;
+                    if dom_only && query["screenshot"] == true {
+                        if let Some(reply) = reply {
+                            let message =
+                                "macOS screenshots need full Chrome. Use LIVEPAGE_BROWSER=chrome";
+                            drop(reply.send(Err(anyhow::anyhow!(message))));
+                        }
+                        continue;
+                    }
+                    let result = (|| {
+                        ensure!(
+                            !crate::limits::pressure(),
+                            "browser paused under memory pressure"
+                        );
+                        if browser.is_none() {
+                            browser = Some(Tab::open(&exe)?)
+                        }
+                        let tab = browser.as_mut().context("browser unavailable")?;
+                        tab.inspect(page, &query)
+                    })();
+                    if result.is_err() {
+                        browser = None
+                    }
+                    if let Some(reply) = reply {
+                        // A disconnected caller must not stop the shared worker.
+                        drop(reply.send(result));
+                    } else if let Err(error) = result {
+                        eprintln!("browser warmup: {error}");
+                    }
+                }
+            });
+            Some(tx)
+        })
+        .as_ref()
+}
+
+pub async fn inspect(page: Page, query: Value) -> Result<Value> {
+    let tx =
+        worker().context("install Chrome or Chromium Headless Shell for sandbox inspection")?;
+    let (send, recv) = tokio::sync::oneshot::channel();
+    tx.try_send(Some(Job {
+        page,
+        query,
+        reply: Some(send),
+    }))
+    .map_err(|_| anyhow::anyhow!("browser busy"))?;
+    tokio::time::timeout(Duration::from_secs(35), recv)
+        .await
+        .context("browser timeout")?
+        .context("browser stopped")?
 }
 
 enum WaitFor {
@@ -172,11 +249,14 @@ struct Tab {
     context: Value,
     browser: Value,
     errors: Vec<String>,
+    page: Option<Page>,
+    inspected: bool,
 }
 
 impl Drop for Tab {
     fn drop(&mut self) {
-        // Closing the pipe also closes Chrome if the server itself exits.
+        // Close the lifetime pipe before waiting for the supervisor.
+        drop(self.child.stdin.take());
         drop(self.pipe.get_ref().shutdown(std::net::Shutdown::Both));
         for _ in 0..25 {
             if matches!(self.child.try_wait(), Ok(Some(_))) {
@@ -190,18 +270,39 @@ impl Drop for Tab {
 }
 impl Tab {
     fn open(exe: &std::path::Path) -> Result<Self> {
+        let reserve = if exe.ends_with("chrome-headless-shell") {
+            96
+        } else {
+            224
+        };
+        ensure!(
+            crate::limits::available_mib() >= reserve,
+            "insufficient memory for Chrome"
+        );
         let dir = tempfile::tempdir()?;
         let (parent, child) = UnixStream::pair()?;
         parent.set_read_timeout(Some(Duration::from_secs(12)))?;
         parent.set_write_timeout(Some(Duration::from_secs(3)))?;
-        // Chrome expects its control streams on file descriptors 3 and 4.
-        // All arguments, including the binary path, are passed positionally.
+        // Chrome can survive DevTools EOF during startup. The shell watches a
+        // separate stdin for service exit (including SIGKILL). The full-duplex
+        // socket on stdout supplies Chrome's control descriptors 3 and 4.
         let process = Command::new("/bin/sh")
             .args([
                 "-c",
-                r#"exec "$@" 3<&0 4>&1 </dev/null >/dev/null"#,
+                r#"
+                profile=$1
+                shift
+                "$@" 3<&1 4>&1 </dev/null >/dev/null &
+                browser=$!
+                exec >/dev/null
+                read -r _
+                kill "$browser" 2>/dev/null
+                wait "$browser"
+                /bin/rm -rf -- "$profile"
+                "#,
                 "livepage",
             ])
+            .arg(dir.path())
             .arg(exe)
             .args([
                 "--headless",
@@ -220,6 +321,7 @@ impl Tab {
                 "--disable-default-apps",
                 "--disable-sync",
                 "--no-startup-window",
+                "--renderer-process-limit=1",
                 "--disable-gpu-compositing",
                 "--disable-gpu-shader-disk-cache",
                 "--num-raster-threads=1",
@@ -231,7 +333,7 @@ impl Tab {
             .arg(format!("--user-data-dir={}", dir.path().display()))
             .env_remove("LIVEPAGE_TOKEN")
             .env_remove("LIVEPAGE_URL")
-            .stdin(Stdio::from(OwnedFd::from(child.try_clone()?)))
+            .stdin(Stdio::piped())
             .stdout(Stdio::from(OwnedFd::from(child)))
             .stderr(Stdio::null())
             .spawn()?;
@@ -244,6 +346,8 @@ impl Tab {
             context: Value::Null,
             browser: Value::Null,
             errors: Vec::new(),
+            page: None,
+            inspected: false,
         };
         let version = tab.call("Browser.getVersion", json!({}))?;
         tab.browser = json!(
@@ -253,10 +357,13 @@ impl Tab {
                 .split('/')
                 .next_back()
         );
-        tab.reset()
+        Ok(tab)
     }
 
-    fn reset(mut self) -> Result<Self> {
+    fn park(&mut self) -> Result<()> {
+        self.errors.clear();
+        self.page = None;
+        self.inspected = false;
         self.session = Value::Null;
         if !self.context.is_null() {
             self.call(
@@ -264,6 +371,11 @@ impl Tab {
                 json!({"browserContextId":self.context}),
             )?;
         }
+        self.context = Value::Null;
+        Ok(())
+    }
+
+    fn reset(&mut self) -> Result<()> {
         self.context = self.call(
             "Target.createBrowserContext",
             json!({"disposeOnDetach":true}),
@@ -292,7 +404,7 @@ impl Tab {
             json!({"expression":"document.readyState"}),
         )?;
         self.errors.clear();
-        Ok(self)
+        Ok(())
     }
 
     fn call(&mut self, method: &str, params: Value) -> Result<Value> {
@@ -352,11 +464,50 @@ impl Tab {
         }
     }
 
-    fn inspect(&mut self, input: &Value) -> Result<Value> {
-        let nav = self.call("Page.navigate", json!({"url":input["url"]}))?;
-        ensure!(nav["errorText"].is_null(), "navigation failed");
-        self.read(WaitFor::Document)?;
-        let expr = format!("globalThis.livepageCheck({})", input["query"]);
+    fn inspect(&mut self, page: Page, query: &Value) -> Result<Value> {
+        let same = self.page.as_ref().is_some_and(|old| old.id == page.id);
+        let mut patch = String::new();
+        let load = if !same {
+            true
+        } else if let Some(old) = &self.page
+            && !Arc::ptr_eq(&old.frame, &page.frame)
+        {
+            if old.frame.entry == page.frame.entry
+                && old.frame.site.is_none()
+                && page.frame.site.is_none()
+                && Arc::ptr_eq(&old.frame.vendor, &page.frame.vendor)
+            {
+                patch.push(',');
+                patch.push_str(&crate::server::update(
+                    &page.frame.entry,
+                    &page.frame,
+                    Some(&old.frame),
+                    None,
+                ));
+                self.errors.clear();
+                false
+            } else {
+                true
+            }
+        } else {
+            false
+        };
+        if load {
+            if !self.context.is_null() {
+                self.park()?
+            }
+            self.reset()?;
+            let url = format!("http://{}/?sandbox=1", page.host);
+            let nav = self.call("Page.navigate", json!({"url":url}))?;
+            ensure!(nav["errorText"].is_null(), "navigation failed");
+            self.read(WaitFor::Document)?;
+        }
+        let warm_template = page.template && page.frame.revision == 0;
+        self.page = Some(page);
+        if query.is_null() && !warm_template {
+            return Ok(Value::Null);
+        }
+        let expr = format!("globalThis.livepageCheck({query}{patch})");
         let mut msg = self.call(
             "Runtime.evaluate",
             json!({"expression":expr,"awaitPromise":true,"returnByValue":true}),
@@ -366,13 +517,46 @@ impl Tab {
             result.is_object() && result["revision"].is_u64(),
             "page did not mount"
         );
+        // Keep the longer first-use timeout until a real request arrives.
+        if query.is_null() {
+            return Ok(Value::Null);
+        }
+        self.inspected = true;
+        if query["screenshot"] == true && result.get("error").is_none() {
+            self.capture(&mut result)?;
+        }
         result["browser"] = self.browser.clone();
         if !self.errors.is_empty() {
             result["ok"] = json!(false);
             if let Some(items) = result["issues"].as_array_mut() {
-                items.extend(self.errors.drain(..).map(Value::String));
+                items.extend(self.errors.iter().cloned().map(Value::String));
             }
         }
         Ok(result)
+    }
+
+    fn capture(&mut self, result: &mut Value) -> Result<()> {
+        let mut clip = result
+            .as_object_mut()
+            .and_then(|obj| obj.remove("clip"))
+            .context("missing screenshot bounds")?;
+        let width = clip["width"].as_f64().unwrap_or_default().ceil();
+        let height = clip["height"].as_f64().unwrap_or_default().ceil();
+        ensure!(
+            width > 0.
+                && height > 0.
+                && width <= 16384.
+                && height <= 16384.
+                && width * height <= 8_000_000.,
+            "screenshot exceeds 8 megapixels or has empty bounds"
+        );
+        clip["scale"] = json!(1);
+        let mut image = self.call(
+            "Page.captureScreenshot",
+            json!({"format":"png","clip":clip,"captureBeyondViewport":true}),
+        )?;
+        ensure!(image["data"].is_string(), "missing screenshot");
+        result["png"] = image["data"].take();
+        Ok(())
     }
 }

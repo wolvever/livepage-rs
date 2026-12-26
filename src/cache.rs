@@ -1,5 +1,5 @@
 // A single bounded snapshot per entry. Only the initial disk revision can read or write it.
-use crate::{project::Frame, tools::ROOT};
+use crate::project::Frame;
 use anyhow::{Context, Result, ensure};
 use livepage_rs::{Graph, Snapshot, Unit};
 use serde::{Deserialize, Serialize};
@@ -56,22 +56,23 @@ fn digest(data: &[u8]) -> String {
 }
 
 // Include the actual transforms and their pinned toolchains in the format version.
-fn stamp() -> Result<blake3::Hasher> {
-    let mut hash = blake3::Hasher::new();
-    hash.update(b"livepage-2");
-    hash.update(include_bytes!("styles.rs"));
-    hash.update(include_bytes!("compiler.rs"));
-    hash.update(include_bytes!("graph.rs"));
-    hash.update(include_bytes!("../Cargo.lock"));
-    for name in [
-        "package-lock.json",
-        "web/sfc.mjs",
-        "scripts/tools.mjs",
-        "scripts/style-index.mjs",
-    ] {
-        hash.update(&fs::read(Path::new(ROOT).join(name))?);
-    }
-    Ok(hash)
+fn stamp() -> blake3::Hasher {
+    static STAMP: std::sync::OnceLock<blake3::Hasher> = std::sync::OnceLock::new();
+    STAMP
+        .get_or_init(|| {
+            let mut hash = blake3::Hasher::new();
+            hash.update(b"livepage-2");
+            hash.update(include_bytes!("styles.rs"));
+            hash.update(include_bytes!("compiler.rs"));
+            hash.update(include_bytes!("graph.rs"));
+            hash.update(include_bytes!("../Cargo.lock"));
+            hash.update(include_bytes!("../package-lock.json"));
+            hash.update(include_bytes!("../web/sfc.mjs"));
+            hash.update(include_bytes!("../scripts/tools.mjs"));
+            hash.update(include_bytes!("../scripts/style-index.mjs"));
+            hash
+        })
+        .clone()
 }
 
 fn read(file: &Path, stamp: &blake3::Hasher) -> Option<Image> {
@@ -134,7 +135,7 @@ impl Cache {
         let dir = root.join(DIR);
         ensure!(!dir.is_symlink(), "cache directory is a symbolic link");
         let file = dir.join(digest(graph.entry.as_bytes()));
-        let stamp = stamp()?;
+        let stamp = stamp();
         let mut image = if usage == Usage::Refresh {
             Image::default()
         } else {

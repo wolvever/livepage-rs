@@ -227,6 +227,26 @@ pub(super) async fn guard(
             return DENIED.into_response();
         }
     }
+    // Limit outstanding payloads before decoding the body or scheduling a build.
+    static REQUESTS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    let _request = if control
+        && path != "/v2/preview"
+        && !matches!(
+            *req.method(),
+            axum::http::Method::GET | axum::http::Method::DELETE
+        ) {
+        let slots = REQUESTS
+            .get_or_init(|| tokio::sync::Semaphore::new((crate::limits::workers() * 4).max(16)));
+        let Ok(slot) = slots.try_acquire() else {
+            return BUSY.into_response();
+        };
+        if crate::limits::pressure() {
+            return BUSY.into_response();
+        }
+        Some(slot)
+    } else {
+        None
+    };
     let requested = path
         .strip_prefix("/actions/")
         .or_else(|| path.strip_prefix("/mapped/"))

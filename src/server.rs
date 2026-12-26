@@ -88,9 +88,13 @@ fn bootstrap(frame: &Frame) -> Result<Bytes> {
 
 fn client_script(app: &App) -> Bytes {
     let frame = app.latest.borrow().clone();
-    let Some(frame) = frame.filter(|f| f.site.is_none()) else {
+    let Some(frame) = frame else {
         return Bytes::from(client());
     };
+    if frame.site.is_some() {
+        let data = update(&frame.entry, &frame, None, None);
+        return Bytes::from(format!("{RUNTIME}\n{CLIENT}\nlet first={data};\n{SOCKET}"));
+    }
     let build = || match bootstrap(&frame) {
         Ok(script) => script,
         Err(e) => {
@@ -270,6 +274,21 @@ impl App {
         Ok(())
     }
 
+    #[cfg(unix)]
+    fn page(&self) -> Option<crate::inspector::Page> {
+        Some(crate::inspector::Page {
+            host: self.host.clone(),
+            id: self.viewer.clone(),
+            template: self.template.is_some(),
+            frame: self.latest.borrow().clone()?,
+        })
+    }
+
+    fn prime(&self) {
+        #[cfg(unix)]
+        crate::inspector::prime(|| self.page());
+    }
+
     fn preview_url(&self) -> String {
         format!("http://{}/?preview={}", self.host, self.viewer)
     }
@@ -305,7 +324,7 @@ impl App {
                         result["diagnostics"] = Value::Object(diagnostics)
                     }
                     #[cfg(unix)]
-                    if crate::inspector::ready() {
+                    if crate::inspector::ready(&self.viewer) {
                         result["inspectorReady"] = Value::Bool(true);
                     }
                     return result;
@@ -529,7 +548,12 @@ struct Receipt {
     error: Option<String>,
 }
 
-fn update(entry: &str, frame: &Frame, prev: Option<&Frame>, runtime: Option<&str>) -> String {
+pub(crate) fn update(
+    entry: &str,
+    frame: &Frame,
+    prev: Option<&Frame>,
+    runtime: Option<&str>,
+) -> String {
     if let Some(site) = &frame.site {
         let scripts = prev.and_then(|f| f.site.as_ref()).is_some_and(|old| {
             old.iter().chain(site.iter()).any(|(p, _)| {
@@ -766,13 +790,18 @@ fn preview(router: Router) -> Router {
         .merge(control::routes())
         .route(
             "/",
-            get(|Extension(app): Extension<Shared>| async move {
+            get(|Extension(app): Extension<Shared>, uri: Uri| async move {
+                let document = if uri.query() == Some("sandbox=1") {
+                    Html(Bytes::from_static(HTML.as_bytes()))
+                } else {
+                    document(&app).await
+                };
                 (
                     [
                         (header::REFERRER_POLICY, "no-referrer"),
                         (header::CACHE_CONTROL, "no-store"),
                     ],
-                    document(&app).await,
+                    document,
                 )
             }),
         )
@@ -828,8 +857,6 @@ fn listen(start: impl FnOnce(String, String) -> Result<(Router, Option<Shared>)>
     listener.set_nonblocking(true)?;
     let host = listener.local_addr()?.to_string();
     let token = token()?;
-    #[cfg(unix)]
-    crate::inspector::warm();
     let (router, app) = start(host.to_owned(), token.to_owned())?;
     let _watcher = app
         .as_ref()
@@ -842,11 +869,12 @@ fn listen(start: impl FnOnce(String, String) -> Result<(Router, Option<Shared>)>
         })
         .transpose()?;
     let runtime = tokio::runtime::Builder::new_current_thread()
-        .max_blocking_threads(8)
+        .max_blocking_threads(crate::limits::workers())
         .enable_all()
         .build()?;
     let mut credentials = json!({"url":format!("http://{host}/"),"token":token});
     if let Some(app) = app {
+        app.prime();
         credentials["agentToken"] = json!(app.agent_token);
         credentials["sourceToken"] = json!(app.source_token);
         credentials["previewUrl"] = json!(app.preview_url());
@@ -890,7 +918,8 @@ struct Pool {
     template: Project,
     payload: Arc<Template>,
     router: Router,
-    sessions: Mutex<BTreeMap<String, Shared>>,
+    sessions: Mutex<BTreeMap<String, (Shared, tokio::sync::OwnedSemaphorePermit)>>,
+    slots: Arc<tokio::sync::Semaphore>,
 }
 
 async fn create(
@@ -902,6 +931,14 @@ async fn create(
         return Err(StatusCode::UNAUTHORIZED);
     }
     let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+    if crate::limits::pressure() {
+        return Err(unavailable);
+    }
+    let permit = pool
+        .slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| unavailable)?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|_| unavailable)?;
@@ -982,8 +1019,9 @@ async fn create(
         if sessions.contains_key(&id) {
             return Err(StatusCode::CONFLICT);
         }
-        sessions.insert(id.to_owned(), Arc::clone(&app));
+        sessions.insert(id.to_owned(), (Arc::clone(&app), permit));
     }
+    app.prime();
     // Layer the workspace handle around the single shared route table.
     let service = Extension(Arc::clone(&app)).layer(pool.router.clone());
     let router = axum::ServiceExt::<axum::extract::Request>::into_make_service(service);
@@ -1011,7 +1049,7 @@ async fn remove(
     let Ok(mut sessions) = pool.sessions.lock() else {
         return StatusCode::INTERNAL_SERVER_ERROR;
     };
-    let Some(app) = sessions.remove(&id) else {
+    let Some((app, _permit)) = sessions.remove(&id) else {
         return StatusCode::NOT_FOUND;
     };
     app.closed.send_replace(true);
@@ -1036,6 +1074,7 @@ pub fn pool(template: Project) -> Result<()> {
             payload,
             router: preview(Router::new()),
             sessions: Mutex::default(),
+            slots: Arc::new(tokio::sync::Semaphore::new(crate::limits::workspaces())),
         });
         let router = Router::new()
             .route("/v2/workspaces", post(create))

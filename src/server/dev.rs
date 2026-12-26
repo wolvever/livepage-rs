@@ -130,6 +130,7 @@ pub fn run(
     port: u16,
     json_output: crate::cli::Format,
 ) -> Result<()> {
+    crate::limits::monitor();
     #[cfg(unix)]
     crate::inspector::warm();
     ensure!(port == 0 || roots.len() == 1, "use --port with one folder");
@@ -139,7 +140,7 @@ pub fn run(
     );
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        .max_blocking_threads(8)
+        .max_blocking_threads(crate::limits::workers())
         .build()?
         .block_on(async move {
             let mut jobs = Vec::new();
@@ -177,6 +178,7 @@ pub fn run(
                 let listener = tokio::net::TcpListener::from_std(socket)?;
                 let router = preview(Router::new().route("/v2/session", delete(stop)))
                     .layer(Extension(Arc::clone(&app)));
+                app.prime();
                 servers.spawn(async move {
                     let _resources = (watcher, session);
                     axum::serve(listener, router)

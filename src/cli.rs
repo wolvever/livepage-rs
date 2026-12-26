@@ -21,8 +21,8 @@ use std::{
 const HELP: &str = "livepage dev [DIR...] [-d]    Watch and warm projects. -d runs in background
   preview [CSS]               URL and revision, or inspect matching elements
     --expect TEXT             Wait for rendered text
-    --sandbox                 Check a clean page inside the service
-    --screenshot FILE.png     Capture fresh Chrome
+    --sandbox                 Check the page inside the service
+    --screenshot FILE.png     Capture sandbox PNG
     --connect                 Invite Chrome. --viewer ID selects a tab
     --disconnect ID           Revoke a paired tab
     --dist DIR                Serve a static build
@@ -334,6 +334,9 @@ pub fn run(mut args: Vec<String>) -> Result<bool> {
             } else {
                 crate::store::Storage::Auto
             };
+            crate::limits::monitor();
+            #[cfg(unix)]
+            crate::inspector::warm();
             let project = Project::discover(path, entry)?;
             if template {
                 server::pool(project.template()?)?;

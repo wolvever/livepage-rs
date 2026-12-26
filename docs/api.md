@@ -19,9 +19,9 @@ The default MCP tools use the same inputs as HTTP. Send `{}` for defaults. A suc
 | POST `/v2/lint` | `base`, `path`, `tools`, `config`, `ignore`, `severity`, `limit` | Saved source diagnostics and tool failures. See [filters](inspection.md#check-source-code) |
 | POST `/v2/build` | `base`, `mode`, `since`, `manifest` | Build `id`, `revision`, `changed`, `removed`, `previewUrl`, `reviewUrl` and `downloadUrl` |
 
-A plain preview reads status without launching Chrome. `revision` tracks the current source. `savedRevision` tracks the committed checkpoint. `displayed` tracks a viewer receipt. `ready` requires a receipt for the current revision. A connected page can have no heading. `waiting` indicates a missing entry.
+A plain preview reads status. It does not request a DOM check. On Unix, `inspectorReady:true` means the shared inspector has a page for this workspace. This field is independent of `ready`. It does not guarantee that the app has mounted or that the latest edit has rendered. `revision` tracks the current source. `savedRevision` tracks the committed checkpoint. `displayed` tracks a viewer receipt. `ready` requires a receipt for the current revision. A connected page can have no heading. `waiting` indicates a missing entry.
 
-After a direct file write, pass `after:{"path":"src/App.tsx","sha256":"…"}` with the full SHA-256 of the bytes written. The service waits for the matching source and pins that revision. A timeout returns 409. Use `expect` to wait for a substring of the first match. Without a pinned revision this assertion follows edits. The default wait for `expect` or `after` is 2,000 ms. The maximum is 5,000 ms. Browser startup and image capture can add time. A screenshot uses a fresh Chrome context and cannot select an existing viewer. HTTP returns a base64 `png`, MCP returns an image and the CLI writes a file.
+After a direct file write, pass `after:{"path":"src/App.tsx","sha256":"…"}` with the full SHA-256 of the bytes written. The service waits for the matching source and pins that revision. A timeout returns 409. Use `expect` to wait for a substring of the first match. Without a pinned revision this assertion follows edits. The default wait for `expect` or `after` is 2,000 ms. The maximum is 5,000 ms. Browser startup and image capture can add time. A screenshot captures the sandbox page and cannot select a user tab. The limit is 8 million pixels, 16,384 pixels per side and 8 MiB for the encoded DevTools response. HTTP returns a base64 `png`, MCP returns an image and the CLI writes a file.
 
 ```js
 // session is the private workspace response. Use the scoped credential.
@@ -125,11 +125,13 @@ Send the same input to `POST /v2/preview` or the MCP `preview` tool.
 | Input | Behavior |
 | --- | --- |
 | `{}` | Read workspace status, active viewer IDs and the latest available `diagnostics` by viewer ID |
-| `{"sandbox":true,"selector":"h1"}` | Start a clean, independent check in the service. The response includes `browserSession:"sandbox"` |
+| `{"sandbox":true,"selector":"h1"}` | Read the sandbox page in the service. The response includes `browserSession:"sandbox"` |
 | `{"viewer":"ID","selector":"h1"}` | Check the specific tab, including its current application state |
-| `{"screenshot":true}` | Capture a PNG in a separate Chrome context |
+| `{"screenshot":true}` | Capture a PNG with `browserSession:"sandbox"` |
 
-A selector without a browser choice uses a single connected viewer or a fresh context if none is connected. Choose a viewer when several are available. The API rejects `viewer` with `sandbox:true` or `screenshot:true`. A missing or revoked viewer fails the request. The service never substitutes another tab.
+A selector without a browser choice uses a single connected viewer or the sandbox if none is connected. Choose a viewer when several are available. The API rejects `viewer` with `sandbox:true` or `screenshot:true`. A missing or revoked viewer fails the request. The service never substitutes another tab.
+
+Consecutive sandbox reads and screenshots share state in one workspace. Switching workspaces creates a new context. The service discards the loaded page 1.5 seconds after the last check, or after 15 seconds if the initial page received no checks. See [browser lifetime, request limits and memory pressure](sandbox.md).
 
 A connected preview sends its latest route path, attempted revision, displayed revision, `environment` and up to eight recent issues. The environment includes browser name, reported version, CSS viewport width and height, pixel ratio, language and online status. Browser privacy settings can limit version details. The page reports console errors, exceptions, unhandled rejections and failed resource loads. It clears issues on the next render. Reports are asynchronous. Compare the report's revision with the source revision.
 

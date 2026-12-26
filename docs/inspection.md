@@ -70,9 +70,9 @@ livepage preview h1 --expect Dashboard --wait 250
 livepage preview h1 --screenshot heading.png
 ```
 
-A DOM query reuses an open `previewUrl` viewer. When several viewers are open, select a viewer ID from `preview --json` with `--viewer ID`. With no viewer the server opens a temporary browser context and closes it after inspection. Requests in a short burst reuse the browser process. By default the browser exits after 1.5 seconds of idle time. On Unix a native worker uses a private DevTools pipe when it finds the Chromium shell or Chrome. There is no debugging port. Set `LIVEPAGE_BROWSER_WARM=1` for a persistent blank context. Each completed check discards its storage. The service uses Playwright for PNGs and when the native worker has no supported executable. Interactive actions require the [owner API](api.md#editor) and a connected viewer. Include `base` for a specific revision. A concurrent revision change can return HTTP 409.
+A DOM query uses the connected viewer if there is only one. When several viewers are open, select one with `--viewer ID`. With no viewer or with `--sandbox` the service uses its own browser. Nearby requests from the same workspace share a page, including storage and timers. A different workspace gets a new context. The [Rust inspector](sandbox.md) uses a private DevTools pipe for DOM reads and screenshots on Unix. Interactive actions require the [owner API](api.md#editor) and a connected viewer. Include `base` for a specific revision. A concurrent revision change can return HTTP 409.
 
-The report includes the route, title, matching count, first match's text, bounds, visibility and computed styles, up to 40 controls, and recent errors. Text is limited to 4,096 characters. `expect` tests for a substring in this text. `route` checks the current pathname. The temporary browser also records HTTP error responses. `waitMs` allows up to five seconds for asynchronous work. Inspect `ok` in the JSON from `livepage preview body --json`. The MCP response marks failures with `isError`.
+The report includes the route, title, matching count, first match's text, bounds, visibility and computed styles, up to 40 controls, and recent errors. Text is limited to 4,096 characters. `expect` tests for a substring in this text. `route` checks the current pathname. The sandbox browser also records HTTP error responses. `waitMs` allows up to five seconds for asynchronous work. Inspect `ok` in the JSON from `livepage preview body --json`. The MCP response marks failures with `isError`.
 
 Install the smaller Chromium shell from the checkout to use it for DOM inspections.
 
@@ -80,7 +80,7 @@ Install the smaller Chromium shell from the checkout to use it for DOM inspectio
 node node_modules/playwright-core/cli.js install chromium --only-shell
 ```
 
-If the shell is missing, the default uses installed Google Chrome. Set `LIVEPAGE_BROWSER=chrome` on the **service** for animation or frame-dependent checks. Use `LIVEPAGE_BROWSER=shell` to require the smaller browser. An existing viewer uses no additional browser process. See [HTTP calls and MCP inputs](api.md#three-operations).
+macOS prefers installed Google Chrome. Linux prefers an installed Chromium Headless Shell. Set `LIVEPAGE_BROWSER=chrome` on the service for screenshots on macOS. Use `LIVEPAGE_BROWSER=shell` to require the smaller browser for DOM checks. See [HTTP calls and MCP inputs](api.md#three-operations).
 
 ## v1 CPU and memory with 1,000 workspaces
 

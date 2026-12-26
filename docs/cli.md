@@ -27,7 +27,7 @@ livepage preview --sandbox h1 --json
 livepage preview --sandbox main --expect Welcome --wait 2000
 ```
 
-This selects a clean browser context inside the service. It works while the user has a different state open in Chrome. Use `--viewer ID` separately to check that state. To keep a single blank browser context ready for a sandbox, set `LIVEPAGE_BROWSER_WARM=1` before starting `dev` or `serve`. The service returns `inspectorReady:true` in its JSON status when the native inspector has a clean context available.
+This checks the sandbox page even when the user has a different state open in Chrome. Use `--viewer ID` separately to inspect that tab. One browser starts with `dev` or `serve`. Look for `inspectorReady:true` in `preview --json` before timing a check. Repeated checks can see timers and storage from the same page. Switching workspaces discards this state. See [browser lifetime and resource limits](sandbox.md).
 
 ## Connect a Chrome tab
 
@@ -60,7 +60,7 @@ Chrome 159.0.8154.113  1280x720
 error: Expected text missing
 ```
 
-A plain preview uses the current session. Add a selector to inspect the first match, `--viewer ID` to select one open tab, or `--expect TEXT` to wait for a substring. Use `--wait MS` up to 5,000 ms. A screenshot always uses a fresh Chrome session. It may differ from a user's signed-in tab. Use `--json` for structured results. Failed checks exit with a nonzero status.
+A plain preview uses the current session. Add a selector to inspect the first match, `--viewer ID` to select one open tab, or `--expect TEXT` to wait for a substring. Use `--wait MS` up to 5,000 ms. A screenshot captures the sandbox page. It may differ from a user's signed-in tab. Use `--json` for structured results. Failed checks exit with a nonzero status.
 
 ## Files, ZIPs and Vite
 

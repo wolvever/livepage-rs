@@ -7,6 +7,7 @@ mod diagnostics;
 #[cfg(unix)]
 mod inspector;
 mod interface;
+mod limits;
 mod project;
 mod release;
 mod server;

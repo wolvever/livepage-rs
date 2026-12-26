@@ -6,7 +6,7 @@ const channel = (location.protocol==='https:'?'wss://':'ws://') + location.host;
 const dataNode=document.getElementById('lp-first');
 if(dataNode){first=JSON.parse(dataNode.textContent);dataNode.textContent='';dataNode.remove()}
 const query = [first?'seen='+first.revision:'',globalThis.__packages?'':'runtime',paired?'paired='+encodeURIComponent(paired):''].filter(Boolean);
-const socket = sandbox && first ? null : new WebSocket(channel+'/events'+(query.length?'?'+query.join('&'):''));
+const socket = sandbox ? null : new WebSocket(channel+'/events'+(query.length?'?'+query.join('&'):''));
 let bar, download;
 if (viewer) {
   const host = document.createElement('div');
@@ -309,13 +309,28 @@ async function showSite(frame){
 }
 
 // Mount the first frame while the socket connects.
-const initialReceipt=first&&display(first);
+let initialReceipt=!sandbox&&first&&display(first);
 
 // Called only in an isolated sandbox context. Wait for the application instead
 // of polling the full DOM while the browser is still parsing its scripts.
-if(sandbox)globalThis.livepageCheck=async q=>{
+if(sandbox)globalThis.livepageCheck=async (q,patch)=>{
   const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+  if(!initialReceipt&&first){
+    // An edit may arrive after the scripts loaded and before the first check.
+    // Mount only the latest revision. Never run effects from obsolete code.
+    if(patch){
+      first.revision=patch.revision;
+      first.css=patch.css??first.css;
+      Object.assign(first.changes,patch.changes);
+      patch=null;
+    }
+    initialReceipt=display(first);
+    first=null;
+  }
   await initialReceipt;
+  if(patch)await display(patch);
+  // Prewarm mounts the template. Each inspection still reads the live DOM.
+  if(q==null)return {revision:attempted};
   const deadline=performance.now()+10000;
   while(attempted==null&&performance.now()<deadline)await pause(10);
   if(q.waitMs && q.expect==null)await pause(q.waitMs);
@@ -325,6 +340,18 @@ if(sandbox)globalThis.livepageCheck=async q=>{
   while(q.expect!=null&&result.error&&performance.now()<stop){
     await pause(16);
     result=livepageInspect(q);
+  }
+  if(q.screenshot&&!result.error){
+    const root=doc();
+    await root.fonts.ready;
+    const win=root.defaultView;
+    if(q.selector){
+      const box=root.querySelector(q.selector).getBoundingClientRect();
+      const frame=win.frameElement?.getBoundingClientRect();
+      result.clip={x:box.x+(frame?.x??win.scrollX),y:box.y+(frame?.y??win.scrollY),width:box.width,height:box.height};
+    }else{
+      result.clip={x:0,y:0,width:document.documentElement.scrollWidth,height:document.documentElement.scrollHeight};
+    }
   }
   return result;
 };

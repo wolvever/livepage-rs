@@ -92,7 +92,7 @@ async fn preview(Extension(app): Extension<Shared>, Json(input): Json<Value>) ->
     }
     let shot = q.screenshot == Some(true);
     if shot && q.viewer.is_some() {
-        return bad("screenshots require fresh Chrome. Omit viewer");
+        return bad("screenshots use the sandbox. Omit viewer");
     }
     let inspect = sandbox
         || shot
@@ -239,13 +239,17 @@ async fn examine(app: Shared, mut query: Value, summary: Option<Value>) -> Respo
             query["action"] = json!("page");
             verify(&app, query).await
         } else {
-            let url = format!("http://{}/?sandbox=1", app.host);
-            tokio::task::spawn_blocking(move || {
-                crate::diagnostics::page(json!({"url":url,"query":query}))
-            })
-            .await
-            .map_err(anyhow::Error::from)
-            .and_then(|r| r)
+            #[cfg(unix)]
+            {
+                let Some(page) = app.page() else {
+                    return stale(&app, revision);
+                };
+                crate::inspector::inspect(page, query).await
+            }
+            #[cfg(not(unix))]
+            {
+                Err(anyhow!("sandbox Chrome requires Unix"))
+            }
         }
     } else {
         let handle = Arc::clone(&app);
@@ -281,9 +285,7 @@ async fn examine(app: Shared, mut query: Value, summary: Option<Value>) -> Respo
                 for key in ["url", "ready", "clients", "viewers", "heading"] {
                     value[key] = summary[key].take();
                 }
-                if value["png"].is_string() {
-                    value["browserSession"] = json!("fresh");
-                } else if value["viewer"].is_null() {
+                if value["viewer"].is_null() {
                     value["browserSession"] = json!("sandbox");
                 }
             }

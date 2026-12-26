@@ -18,7 +18,7 @@ See the [complete API, CLI and framework reference](docs/reference.md) for suppo
 
 ## Two browser workflows
 
-Use `livepage preview h1 --sandbox` for an independent quality check. The service opens a clean browser context even when a user is viewing the app. A sandbox that runs frequent checks can set `LIVEPAGE_BROWSER_WARM=1` on the server. That keeps one empty browser context ready for the whole process. It costs memory while idle.
+Use `livepage preview h1 --sandbox` to inspect the app independently of user tabs. On Unix, `serve` and `dev` start one shared Chrome in parallel with project setup. A template pool runs the first workspace’s app during warmup. Nearby checks reuse the same page in a workspace. Check `inspectorReady` in `preview --json` for readiness. Set `LIVEPAGE_BROWSER_WARM=0` to start Chrome on demand. See [inspection times and pod budgets](docs/sandbox.md).
 
 Use `livepage preview --connect` to invite a user's Chrome tab. Read `livepage preview --json` for browser details and recent errors. Inspect one tab with `livepage preview h1 --viewer ID`. The user can disconnect at any time. For remote sandboxes, [configure the public preview origin](docs/api.md#across-the-sandbox-boundary). See the [browser measurements](docs/browser.md).
 
@@ -112,7 +112,7 @@ See [Claude Code and Codex setup](docs/agents.md#claude-code-and-codex). Run `li
 2. Run `lint` with `{"ignore":["TS6133"]}` to omit a known rule from the report.
 3. Call `build`. Keep the returned `id`. Send it as `since` on the next build to get changed and removed paths. Request `manifest:true` for hashes and sizes. Use `downloadUrl` to fetch the ZIP.
 
-The host can [connect a user's Chrome tab](docs/api.md#connect-the-users-chrome-tab) with `livepage preview --connect`. A selector reads that tab when selected. Screenshots use a separate Chrome session. [The owner API](docs/api.md#editor) supports visual edits, temporary drafts, undo and review comments.
+The host can [connect a user's Chrome tab](docs/api.md#connect-the-users-chrome-tab) with `livepage preview --connect`. A selector reads that tab when selected. Screenshots capture the sandbox page. [The owner API](docs/api.md#editor) supports visual edits, temporary drafts, undo and review comments.
 
 ## Browser-only editing
 

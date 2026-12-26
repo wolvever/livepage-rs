@@ -469,26 +469,17 @@ test('cached previews mount without waiting for the first socket response',async
   assert.equal(await page.locator('#root').textContent(),'template');
 });
 
-test('one browser inspects a batch with a fresh context for each preview',async t=>{
+test('the shared browser drops storage when switching between workspace origins',async t=>{
   const {start}=await fixture(t,'main.ts',`export default (el:HTMLElement)=>{
-    el.innerHTML='<h1>'+(localStorage.seen?'reused':'fresh')+'</h1>';
+    el.innerHTML='<h1>'+(localStorage.seen||document.cookie?'reused':'fresh')+'</h1>';
     localStorage.seen='yes';
+    document.cookie='seen=true';
   }`);
-  const w=await start();
-  const job={url:w.previewUrl,query:{selector:'h1',waitMs:0}};
-  const child=spawn(process.execPath,['scripts/page.mjs'],{stdio:['pipe','pipe','inherit']});
-  let text='';
-  child.stdout.on('data',chunk=>text+=chunk);
-  const closed=once(child,'close');
-  child.stdin.end(JSON.stringify([job,job]));
-  assert.equal((await closed)[0],0);
-  const rows=text.trim().split('\n').map(JSON.parse);
-  assert.deepEqual(rows.map(r=>r.text),['fresh','fresh']);
-  await until(async()=>(await rpc(w,'preview')).clients===0);
-  // The HTTP worker also shares a browser across requests. Never share tab storage.
-  for(let i=0;i<2;i++){
-    const result=await rpc(w,'preview',job.query);
+  const pool=await start('pool');
+  const a=await rpc(pool,'workspaces',{}),b=await rpc(pool,'workspaces',{});
+  for(const w of [a,b,a]){
+    const result=await rpc(w,'preview',{sandbox:true,selector:'h1'});
     assert.equal(result.text,'fresh');
+    assert.equal((await rpc(w,'preview')).clients,0);
   }
-  await until(async()=>(await rpc(w,'preview')).clients===0);
 });

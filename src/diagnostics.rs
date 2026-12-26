@@ -12,23 +12,6 @@ use std::{
 
 // Checks are independent of the transform worker and never hold the workspace lock.
 static CHECK: Mutex<()> = Mutex::new(());
-static PAGE: Mutex<()> = Mutex::new(());
-
-pub fn page(input: Value) -> Result<Value> {
-    let _slot = PAGE
-        .try_lock()
-        .map_err(|_| anyhow::anyhow!("browser busy"))?;
-    #[cfg(unix)]
-    if input["query"]["screenshot"] != true
-        && let Some(result) = crate::inspector::inspect(&input)
-    {
-        return result;
-    }
-    static BROWSER: OnceLock<Tools> = OnceLock::new();
-    let worker = BROWSER.get_or_init(|| Tools::worker(Path::new(ROOT), "page.mjs"));
-    Ok(serde_json::from_str(&worker.run(input)?)?)
-}
-
 // External project checkers need normal paths for imports and globs. Only a changed
 // pooled revision needs this short-lived directory, and it shares dependencies.
 fn snapshot(project: &Project, query: &Value) -> Result<tempfile::TempDir> {

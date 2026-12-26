@@ -64,14 +64,11 @@ The launch settings alone showed no consistent reduction. Closing each app's con
 
 **Keep the tab for live edits to one app.** The preview can mount the first compiled frame while the socket connects. It uses the revision to confirm receipt, then applies changes over the socket. The service can reuse template JavaScript across clients.
 
-**Use one context per independent app for batch checks.** The local Node inspection driver accepts a JSON array of trusted Livepage preview URLs and queries. It opens one browser, closes each context before starting the next and streams one JSON line per result. One request object still returns one result. This is a local helper. The HTTP API continues to scope each operation to its own workspace. Attached user tabs keep their existing settings and storage.
+**Use one context per independent app for batch checks.** The Rust service reuses a single browser. Inspect each workspace through its own authenticated endpoint. Switching workspaces discards the previous browser context. Attached user tabs keep their settings and storage.
 
 ```sh
-export LIVEPAGE_BROWSER=chrome
-printf '%s\n' "[
-  {\"url\":\"$FIRST_PREVIEW\",\"query\":{\"selector\":\"h1\"}},
-  {\"url\":\"$NEXT_PREVIEW\",\"query\":{\"selector\":\"h1\"}}
-]" | node scripts/page.mjs
+LIVEPAGE_URL="$FIRST_URL" LIVEPAGE_TOKEN="$FIRST_TOKEN" livepage preview h1 --sandbox --json
+LIVEPAGE_URL="$NEXT_URL" LIVEPAGE_TOKEN="$NEXT_TOKEN" livepage preview h1 --sandbox --json
 ```
 
 ## First edit with a fresh Chrome process
