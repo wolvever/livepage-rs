@@ -40,7 +40,7 @@ Use `Authorization: Bearer TOKEN`. Send JSON objects with `Content-Type: applica
 | POST /v1/preview | Optional `waitMs` up to 5000. Get viewer IDs and preview status. Use `pair` for a user outside the sandbox. |
 | POST /v1/pair, /v1/unpair | Issue an invitation with `{}` or revoke it with `{"viewer":"ID"}`. |
 | POST /v1/inspect, /v1/files | Read a file by `path` or expose editable `paths` in the workspace. |
-| POST /v1/edit | Send a base revision and either a file batch or a located target. |
+| POST /v1/edit | Send an [exact source edit](#exact-source-edits), or a base revision with a file batch or a located target. |
 | POST /v1/diff, /v1/save, /v1/restore | Send `base`. Restore an optional saved `revision` or discard drafts. |
 | POST /v1/page, /v1/check | Inspect the page or lint a saved revision. See [checks](inspection.md). |
 | POST /v1/verify, /v1/locate | Send `base` and viewer action or source query. |
@@ -75,6 +75,27 @@ const files = await post(session, 'build', {base: saved.savedRevision, mode: 'cl
 ```
 
 Omit `draft` to save a complete edit automatically. Explicit streaming drafts stay in memory until save. The preview can display a draft before storage finishes. A syntax error may advance the draft revision and leave the last valid frame on screen. Inspect `error`, `revision`, `displayed` and `savedRevision` separately. HTTP 409 means a conflict or failed operation. Refresh state before retrying. Never retry a replacement blindly.
+
+### Exact source edits
+
+`POST /v1/edit`, MCP `edit` and `livepage edit JSON` accept the exact, inline UTF-8 form of Tool Worker’s `fs.edit`. The short command `livepage edit App.tsx Home Welcome` sends `{"path":"App.tsx","old":"Home","new":"Welcome"}` in one request.
+
+```js
+const file = await post(session, 'inspect', {path: 'App.tsx'});
+const result = await post(session, 'edit', {
+  path: file.path, if_sha256: file.sha256,
+  edits: [
+    {old: 'Home', new: 'Welcome'},
+    {old: '<h1>', new: '<h1 className="title">', replace_all: true}
+  ]
+});
+```
+
+Each request edits one existing source file. Send either `old` and `new` or 1–100 entries in `edits`. Every entry matches the original text. Use a nonempty `old`, an empty `new` to delete text and `replace_all:true` for repeated matches. A missing, ambiguous or overlapping match cancels the entire edit. The response includes `path`, `edits_applied`, `replacements`, byte `size`, `sha256` and the Livepage revision fields.
+
+The optional `if_sha256` checks the whole current draft file under the workspace lock. Each page from `inspect` includes the full hash. HTTP 409 includes `code` for `sha_mismatch`, `no_match`, `ambiguous_match` and `edit_overlap`. Read the file again before retrying. You can also require the workspace `base`, preview with `dryRun:true` or keep a `draft:true` change in memory. Finish any temporary tail before replacing text.
+
+Only `match_mode:"exact"` is supported. Use Tool Worker directly for relaxed matching, artifact references, encoded paths or its observation tokens (`if_revision`). Livepage rejects unsupported fields. In a checkout, direct Tool Worker writes also trigger the preview watcher.
 
 ### Visual edits
 

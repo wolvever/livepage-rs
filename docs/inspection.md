@@ -29,7 +29,7 @@ dir=$(echo "$workspace" | jq -r .directory)
 livepage state --json
 ```
 
-The directory holds only the files requested and files you create. Imports still resolve against the shared template. To expose another existing file, call `livepage files '{"paths":["src/Card.tsx"]}'`. For an existing pool session, this also works if you omitted `files` at creation. An empty list requests an empty directory for new files.
+The directory holds only the files requested and files you create. Imports still resolve against the shared template. To expose another existing file, send `{"paths":["src/Card.tsx"]}` to `POST /v1/files` or the MCP `files` tool. For an existing pool session, this also works if you omitted `files` at creation. An empty list requests an empty directory for new files.
 
 A successful compile saves the workspace overlay. In a local checkout the browser can display a disk edit while Livepage writes the history. Check that `savedRevision` has advanced before relying on that checkpoint. The pool commits a completed edit before sending the patch. During a syntax error the invalid bytes are still in the editor's file and the previous page stays visible. Correct the file to resume. Normal workspace closure removes its private directory. Reopen by ID and request paths again to recreate the files from saved state. Abrupt termination can leave temporary directories in the store.
 

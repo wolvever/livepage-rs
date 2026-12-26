@@ -24,7 +24,6 @@ const HELP: &str = "livepage [dev] [dirs...]    Watch and preview projects
   pair | unpair VIEWER      Attach or disconnect a Chrome tab
   state | stop              Show status or stop this project
   edit FILE [OLD NEW]       Replace once, or read full source from stdin
-  inspect [FILE]            Show project or source
   page [SELECTOR]           Read text, controls and errors
   screenshot [FILE.png]     Capture Chrome. --selector CSS crops the image
   lint [FILE]               Check project rules. --tool NAME --ignore RULE
@@ -38,7 +37,7 @@ Use -C DIR to select a project. Add --json for machine output.
 Dev accepts --entry FILE and --port N. Start in an empty folder, then write
 index.html, App.tsx or App.vue. No package script changes are required.
 Other tools accept a JSON object or - for stdin:
-  files verify locate save restore diff source comments
+  edit verify locate save restore source comments
 Service: serve ROOT [ENTRY], pool ROOT ENTRY, browser ROOT ENTRY OUT";
 
 fn flag(args: &mut Vec<String>, name: &str) -> bool {
@@ -200,36 +199,28 @@ fn query(client: &Client, cmd: &str, args: &[String]) -> Result<Value> {
         return client.call(cmd, &q);
     }
     let q = match (cmd, args) {
-        ("edit", [name, ..]) => {
+        ("edit", [path, old, new]) => json!({"path":path,"old":old,"new":new}),
+        ("edit", [name]) => {
+            ensure!(
+                !io::IsTerminal::is_terminal(&io::stdin()),
+                "pipe source into livepage edit FILE or specify OLD NEW"
+            );
             let base = client.call("state", &json!({}))?["revision"]
                 .as_u64()
                 .context("missing revision")?;
-            let change = match &args[1..] {
-                [] => {
-                    ensure!(
-                        !io::IsTerminal::is_terminal(&io::stdin()),
-                        "pipe source into livepage edit FILE or specify OLD NEW"
-                    );
-                    let mut text = String::new();
-                    io::stdin()
-                        .take((livepage_rs::MAX_BYTES + 1) as u64)
-                        .read_to_string(&mut text)?;
-                    ensure!(text.len() <= livepage_rs::MAX_BYTES, "source exceeds 4 MiB");
-                    json!(text)
-                }
-                [find, replacement] => json!({"find":find,"replace":replacement}),
-                _ => bail!("usage: livepage edit FILE [OLD NEW]"),
-            };
-            json!({"base":base,"changes":{(name):change}})
+            let mut text = String::new();
+            io::stdin()
+                .take((livepage_rs::MAX_BYTES + 1) as u64)
+                .read_to_string(&mut text)?;
+            ensure!(text.len() <= livepage_rs::MAX_BYTES, "source exceeds 4 MiB");
+            json!({"base":base,"changes":{(name):text}})
         }
-        ("edit", []) => bail!("usage: livepage edit FILE [OLD NEW]"),
+        ("edit", _) => bail!("usage: livepage edit FILE [OLD NEW]"),
         ("pair", []) => json!({}),
         ("unpair", [id]) => json!({"viewer":id}),
-        ("inspect", [name]) => json!({"path":name}),
-        ("files", paths) => json!({"paths":paths}),
         ("page", [selector]) => json!({"selector":selector}),
-        ("preview" | "page" | "state" | "inspect" | "stop" | "comments", []) => json!({}),
-        ("save" | "restore" | "source" | "diff", []) => {
+        ("preview" | "page" | "state" | "stop" | "comments", []) => json!({}),
+        ("save" | "restore" | "source", []) => {
             json!({"base":client.call("state",&json!({}))?["revision"]})
         }
         _ => bail!("invalid {cmd} arguments. Run livepage --help"),
@@ -377,9 +368,8 @@ pub fn run(mut args: Vec<String>) -> Result<bool> {
         "state" | "stop" if args.len() == 1 && Path::new(&args[0]).is_dir() => {
             query(&Client::local(&folder(&args[0])?)?, name, &[])?
         }
-        "pair" | "unpair" | "preview" | "state" | "stop" | "page" | "files" | "edit"
-        | "inspect" | "build" | "verify" | "locate" | "save" | "restore" | "diff" | "source"
-        | "comments" => query(&client()?, name, &args)?,
+        "pair" | "unpair" | "preview" | "state" | "stop" | "page" | "edit" | "build" | "verify"
+        | "locate" | "save" | "restore" | "source" | "comments" => query(&client()?, name, &args)?,
         _ => bail!("unknown command {name}. Run livepage --help"),
     };
     output::show(name, &value, machine)

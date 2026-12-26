@@ -41,9 +41,12 @@ try {
   }
   const {entry} = await call('inspect');
   await measure('inspect', async () => assert((await call('inspect',{path:entry})).source.includes('React preview')));
-  let base = 0, find = 'React preview';
+  let {revision:base, sha256} = await call('inspect',{path:entry});
+  let find = 'React preview';
   async function edit(replace) {
-    const state = await call('edit',{base, changes:{[entry]:{find,replace}}});
+    const state = await call('edit',{path:entry, old:find, new:replace, if_sha256:sha256});
+    assert.equal(state.replacements,1);
+    sha256 = state.sha256;
     assert.equal(state.revision,base + 1);
     base = state.revision;
     find = replace;

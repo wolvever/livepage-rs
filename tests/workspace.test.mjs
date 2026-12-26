@@ -39,12 +39,14 @@ for(const mode of ['serve','pool'])test(mode+' persists complete changes only an
   const {start,path}=await fixture(t);
   const first=await start(mode);
   const a=mode==='pool'?await rpc(first,'workspaces',{id:'one'}):first;
-  const result=await replace(a,0,'template','saved');
+  const edit={path:'main.ts',old:'template',new:'saved'};
+  const result=await rpc(a,'edit',edit);
   assert.equal(result.savedRevision,1);
   const disk=await readFile(path,'utf8');
   assert.equal(disk,mode==='pool'?original:original.replace('template','saved'));
   const draft=await rpc(a,'edit',{base:1,changes:{'main.ts':{append:'/*temp',tail:'*/'}}});
   assert.equal(draft.savedRevision,1);
+  await assert.rejects(rpc(a,'edit',{...edit,old:'saved',new:'wrong'}),/open tail/);
   assert.equal(await readFile(path,'utf8'),disk);
   await first.stop();
   const second=await start(mode);

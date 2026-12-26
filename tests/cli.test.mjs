@@ -24,6 +24,15 @@ async function setup(t){
   });
   return {app,blank,dir};
 }
+test('source commands are limited to edit',()=>{
+  const usage=run(process.cwd(),'--help');
+  assert.match(usage,/edit FILE/);
+  for(const name of ['files','inspect','diff']){
+    assert(!usage.split(/\s+/).includes(name));
+    assert.match(fail(process.cwd(),name),/unknown command/);
+  }
+});
+
 test('short CLI, one daemon, automatic warm, visual preview and file output',async t=>{
   const {dir,app,blank}=await setup(t);
   assert.match(run(dir,'--help'),/dev/);
@@ -42,7 +51,7 @@ test('short CLI, one daemon, automatic warm, visual preview and file output',asy
   assert.match(fail(blank,'page'),/waiting/);
   assert.match(fail(app,'daemon'),/already running/);
   assert.match(run(app,'edit','App.tsx','Original','Updated'),/saved/);
-  assert.match(run(dir,'-C',app,'inspect','App.tsx'),/Updated/);
+  assert.match(await readFile(join(app,'App.tsx'),'utf8'),/Updated/);
   assert.match(fail(app,'edit','App.tsx','Original','missing'),/match/);
   const browser=await chromium.launch({channel:'chrome'});
   t.after(()=>browser.close());
@@ -133,7 +142,7 @@ test('custom output directories never enter the preview, even after a restart',a
   run(app,'stop');
   for(let n=0;n<100&&await stat(join(app,'.livepage/session.json')).catch(()=>null);n++)await new Promise(done=>setTimeout(done,20));
   run(app,'daemon');
-  assert.deepEqual(raw(app,'inspect').files,['index.html']);
+  assert.deepEqual(Object.keys(raw(app,'source').files),['index.html']);
   assert.match(run(app,'build','--outDir','release'),/0 changed/);
   await assert.rejects(stat(join(app,'release/release/index.html')));
 });

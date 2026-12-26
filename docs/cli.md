@@ -8,7 +8,7 @@ Run `livepage` or `livepage dev` in a trusted project. Open the printed URL. Use
 mkdir -p scratch
 livepage daemon ./shop ./scratch
 livepage -C shop preview
-livepage -C shop inspect
+livepage -C shop state
 livepage -C shop page h1
 livepage -C shop screenshot home.png
 livepage -C shop lint src/App.tsx --ignore TS6133
@@ -52,7 +52,8 @@ heading.png  r2
 error: no match in App.tsx
 ```
 
-- `edit FILE OLD NEW` requires exactly one match. Piping source replaces the whole file. For concurrent edits, send an explicit base revision and a batch of changes through the [edit API](../README.md#agent-api). An invalid edit leaves the last working preview on screen.
+- `edit FILE OLD NEW` requires exactly one match. Piping source replaces the whole file. Use `livepage edit '{"path":"App.tsx","old":"Hello","new":"Welcome","replace_all":true}'` to replace all matches. Use [the same JSON](api.md#exact-source-edits) for multiple changes or a SHA-256 check. An invalid edit leaves the last working preview on screen.
+- Use your editor, filesystem tools and Git for local files. For remote or unsaved state, use `inspect`, `files` and `diff` over HTTP or MCP.
 - `page` reads visible text, controls and errors. It can use the open browser, including the user's current route. With no viewer it starts a temporary browser. Use `page h1 --json` for bounds and styles. Use `preview --json` for viewer IDs and the last receipt.
 - `screenshot` launches fresh Chrome at the entry URL, hides the toolbar and writes `preview.png` by default. It does not copy an open tab's form or navigation state. Give the PNG to a vision model or use the MCP `screenshot` tool, which returns the image directly. Use [verify](workspaces.md) for interactions with an open viewer.
 - `lint` reads project rules for TypeScript, ESLint, Biome and ast-grep. Use `--tool`, `--config tool=path`, `--ignore` or `--limit` to narrow the result. [Filter syntax and tool selection](inspection.md#check-source-code).

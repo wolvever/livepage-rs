@@ -122,8 +122,7 @@ The default component ZIP contains `index.html`, `app.js`, `vendor.js`, `style.c
 Use a project running under `dev` or `daemon`. Run commands from that folder or select it with `-C`. For `serve` or a pool workspace, export its `url` as `LIVEPAGE_URL` and `token` as `LIVEPAGE_TOKEN`. Only IPv4 loopback URLs are accepted. The commands below assume a fresh copy of the React example.
 
 ```sh
-livepage inspect
-livepage inspect App.tsx
+livepage state
 livepage edit App.tsx 'React preview' Hello
 livepage preview '{"waitMs":2000}' --json
 livepage build --outDir dist
@@ -135,7 +134,7 @@ Use `--json` for complete results. Tools that take JSON also accept `-` for stan
 claude --strict-mcp-config --mcp-config '{"mcpServers":{"livepage":{"command":"/absolute/path/to/livepage","args":["mcp"]}}}'
 ```
 
-See [editing, review and browser checks](docs/workspaces.md) for complete examples. Each MCP server operates on one workspace. The MCP tools accept the CLI's JSON arguments. Use `check` for lint and `screenshot` for an image. The MCP client can use the workspace credentials without project files.
+See [editing, review and browser checks](docs/workspaces.md) for complete examples. Each MCP server operates on one workspace. Use local file tools and Git for a checkout. MCP and HTTP retain `inspect`, `files` and `diff` to read drafts, expose pool files and compare pending changes without a checkout. Use `check` for lint and `screenshot` for an image. The MCP client can use the workspace credentials without project files.
 
 | Tool | HTTP endpoint | Result |
 | --- | --- | --- |
@@ -145,8 +144,8 @@ See [editing, review and browser checks](docs/workspaces.md) for complete exampl
 | `page` | `POST /page` | Read rendered text, controls, bounds, styles and runtime errors. Reuse a viewer or start a temporary browser. |
 | `screenshot` | `POST /page` with `screenshot: true` | Fresh Chrome capture. CLI writes a PNG. MCP returns an image. |
 | `build --zip` | `POST /bundle` | ZIP of the current saved revision. Accepts `baseUrl` and `vite`. |
-| `inspect` | `POST /inspect` | Entry, sources and npm packages. With `path`, returns the draft text and resolved local imports. Pass `next` back as `offset` for another 16,000 characters. Imports describe `compiledRevision`. |
-| `edit` | `POST /edit` | Updated revision or a conflict. A `find` and `replace` pair requires exactly one match in a file without a temporary tail. |
+| `inspect` | `POST /inspect` | Entry, sources and npm packages. With `path`, returns the draft text, full SHA-256 and resolved local imports. Pass `next` back as `offset` for another 16,000 characters. Imports describe `compiledRevision`. |
+| `edit` | `POST /edit` | Use [exact source edits](docs/api.md#exact-source-edits) with `path`, `old`, `new` and optional `if_sha256`. Use `base` for streaming or visual edits. |
 | `preview` | `POST /preview` | Local URL, mounted heading, error and readiness. Optional `waitMs` waits up to 5 seconds for a browser receipt. A client must open the URL. |
 | `build` | `POST /release` | Revision, preview and download URLs, file sizes, BLAKE3 hashes and changed names. A browser is optional. |
 | `locate` | `POST /locate` | Resolve a source path, element tag and index into a precise target. |

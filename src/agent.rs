@@ -34,13 +34,32 @@ fn tools() -> Value {
          "inputSchema":{"type":"object","properties":{}}},
         {"name":"preview","description":"Get the user preview URL and last rendered h1. After edits use waitMs 2000 to await the current browser receipt. Ready is false without a connected viewer.",
          "inputSchema":{"type":"object","properties":{"waitMs":{"type":"integer","minimum":0,"maximum":5000}}}},
-        {"name":"inspect","description":"List workspace files and npm imports. Give a path to read its current source and resolved imports. Use offset to continue a long file.",
+        {"name":"inspect","description":"List workspace files and npm imports. Give a path to read its source, SHA-256 and resolved imports. Use offset to continue a long file.",
          "inputSchema":{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","minimum":0}}}},
         {"name":"build","description":"Build the exact current revision and return the user preview URL, downloadable static ZIP URL and file manifest. Review and ZIP links are pinned for this session. Pass known filename-to-hash pairs to see changed files.",
          "inputSchema":{"type":"object","properties":{"base":revision,"mode":{"enum":["client","chunks","static","hydrate","web","vite"]},"known":{"type":"object","additionalProperties":{"type":"string"}}},"required":["base"]}},
-        {"name":"edit","description":"Apply an atomic file batch at base revision. For small edits use {find,replace} with one exact match. You can also send full source, null to delete, or {append,tail} to stream. Check error before building.",
-         "inputSchema":{"type":"object","properties":{"base":revision,"target":{"type":"object"},"scope":{"enum":["all"]},"field":{"enum":["text","class","href","src","style","image","link","icon","video","map","copy","delete"]},"value":{"type":["string","object"]},"draft":{"type":"boolean"},"dryRun":{"type":"boolean"},"changes":{"type":"object","additionalProperties":{"anyOf":[{"type":"string"},{"type":"null"},{"type":"object","properties":{"find":{"type":"string"},"replace":{"type":"string"}},"required":["find","replace"]},{"type":"object","properties":{"append":{"type":"string"},"tail":{"type":"string"}},"required":["append"]}]}}},"required":["base"],"oneOf":[{"required":["changes"]},{"required":["target","field"]}]}}
+        edit_tool(&revision)
     ])
+}
+
+fn edit_tool(revision: &Value) -> Value {
+    let hunk = json!({"type":"object","properties":{
+        "old":{"type":"string","minLength":1},"new":{"type":"string"},"replace_all":{"type":"boolean"}
+    },"required":["old","new"],"additionalProperties":false});
+    let changes = json!({"type":"object","additionalProperties":{"anyOf":[{"type":"string"},{"type":"null"},{"type":"object","properties":{"find":{"type":"string"},"replace":{"type":"string"}},"required":["find","replace"]},{"type":"object","properties":{"append":{"type":"string"},"tail":{"type":"string"}},"required":["append"]}]}});
+    json!({"name":"edit","description":"Use path with exact old/new or edits against one original file. Guard with if_sha256 from inspect. For streaming, file batches or visual targets supply base.",
+         "inputSchema":{"type":"object","properties":{
+            "path":{"type":"string","minLength":1},"old":hunk["properties"]["old"],"new":{"type":"string"},
+            "replace_all":{"type":"boolean"},"edits":{"type":"array","minItems":1,"maxItems":100,"items":hunk},
+            "if_sha256":{"type":"string"},"match_mode":{"enum":["exact"]},
+            "base":revision,
+            "target":{"type":"object"},"scope":{"enum":["all"]},
+            "field":{"enum":["text","class","href","src","style","image","link","icon","video","map","copy","delete"]},
+            "value":{"type":["string","object"]},"draft":{"type":"boolean"},"dryRun":{"type":"boolean"},
+            "changes":changes
+         },"additionalProperties":false,"oneOf":[
+            {"required":["path","old","new"]},{"required":["path","edits"]},
+            {"required":["base","changes"]},{"required":["base","target","field"]}]}})
 }
 
 impl Client {
@@ -154,6 +173,9 @@ impl Client {
         let body = response.body_mut().read_to_string()?;
         if !status.is_success() {
             let error = serde_json::from_str::<Value>(&body).unwrap_or_default();
+            if name == "edit" && error["error"].is_string() {
+                return Ok(error);
+            }
             bail!(
                 "{}",
                 error["error"].as_str().unwrap_or(if body.is_empty() {

@@ -5,6 +5,7 @@ use crate::tools::{ROOT, Tools};
 use anyhow::{Result, ensure};
 use livepage_rs::{Change, Edit, Graph, MAX_BYTES, MAX_FILES, Snapshot, valid_name};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, hash_map::DefaultHasher},
     env,
@@ -14,6 +15,14 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
 };
+
+pub fn sha256(text: &str) -> String {
+    let mut hex = String::with_capacity(64);
+    for byte in Sha256::digest(text.as_bytes()) {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
 
 pub const RUNTIME: &str = include_str!("../web/runtime.js");
 pub const CLIENT: &str = include_str!("../web/client.js");
@@ -619,7 +628,7 @@ impl Project {
             let source: String = chars.by_ref().take(16000).collect();
             return Ok(
                 json!({"revision":draft.revision,"path":path,"source":source,
-                "next":chars.next().map(|_| offset+16000),
+                "size":text.len(),"sha256":sha256(&text),"next":chars.next().map(|_| offset+16000),
                 "imports":view.and_then(|v|v.links.get(path)),
                 "compiledRevision":self.frame.as_ref().map(|f|f.revision)}),
             );

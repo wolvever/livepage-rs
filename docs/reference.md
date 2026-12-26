@@ -19,7 +19,7 @@ Use [the v1 API](api.md) from a sandbox and [the CLI](cli.md) from a checkout. F
 
 The native graph handles static imports and one entry. Use the Vue component itself as the entry for a Vue starter. External SFC blocks, template preprocessors and CSS modules require a different build path. Static rendering and hydration need server-renderable components and installed dependencies. A production build does not run a persistent SSR server.
 
-For a visual edit, call `preview` to choose a viewer. Use `verify` with `action:"locate"` and a selector, or `action:"selection"` after a user selects an element. For a source-only lookup use `locate` with a path, tag and zero-based index. Pass the returned `target`, current `base`, `field` and `value` to `edit`. Check `diff` for a draft, then save and verify the result. For example, after opening a viewer and selecting a unique heading at revision 0, run
+For a visual edit, call `preview` to choose a viewer. Use `verify` with `action:"locate"` and a selector, or `action:"selection"` after a user selects an element. For a source-only lookup use `locate` with a path, tag and zero-based index. Pass the returned `target`, current `base`, `field` and `value` to `edit`. Use MCP `diff` or `POST /v1/diff` to check a draft before saving. For example, after opening a viewer and selecting a unique heading at revision 0, run
 
 ```sh
 target=$(livepage verify '{"base":0,"selector":"h1","action":"locate"}' --json | jq -ce .target)
@@ -50,9 +50,8 @@ Use `livepage -C DIR COMMAND --json` to select a checkout and get structured out
 | `preview [DIR] [--outDir DIR] [--port N]` | Print the live URL or serve the output directory |
 | `pair`, `unpair VIEWER` | Invite or disconnect a browser |
 | `state [DIR]`, `stop [DIR]` | Read status or stop one dev session |
-| `inspect [FILE]`, `files [PATH...]` | Read the graph or source, or expose writable files |
-| `edit FILE [OLD NEW]` | Replace one exact match, or read the full file from stdin |
-| `diff`, `save`, `restore`, `source` | Use the current revision by default. Pass JSON to specify a base or checkpoint |
+| `edit FILE [OLD NEW]`, `edit JSON` | Replace one exact match, read full source from stdin or send [guarded edits](api.md#exact-source-edits) |
+| `save`, `restore`, `source` | Use the current revision by default. Pass JSON to specify a base or checkpoint |
 | `page [SELECTOR]`, `screenshot [FILE.png] [--selector CSS]` | Inspect a live tab or capture a PNG in a separate Chrome session |
 | `verify JSON`, `locate JSON`, `comments JSON` | Run a viewer action, resolve source, or read or add notes on a pinned build |
 | `lint [DIR or FILE]`, `check [DIR or FILE]` | Run project checks. Options are `--tool NAME`, `--config NAME=PATH`, `--ignore RULE`, `--path FILE`, `--severity all\|error\|warning`, `--limit N`. Tools include TypeScript, Biome, ESLint and ast-grep |
@@ -75,7 +74,7 @@ Control requests use the loopback port, a bearer token and JSON for POST. Keep t
 | GET `/v1/state` | Current, saved and displayed revisions, errors and clients |
 | POST `/v1/preview`, `/v1/pair`, `/v1/unpair` | Get URL and viewer state, invite a tab or revoke a viewer |
 | POST `/v1/inspect`, `/v1/files` | Inspect the graph or paginated source, expose selected paths |
-| POST `/v1/edit` | Supply `base` and either `changes` or a visual target. Source values accept text, null for removal, `{find,replace}` or `{append,tail}`. Use `draft:true` for streaming or `dryRun:true` to calculate a diff |
+| POST `/v1/edit` | Use `path` with `old` and `new` or an `edits` array. For file batches or a visual target, supply `base` with `changes` or `target`. Source values accept text, null for removal, `{find,replace}` or `{append,tail}`. Use `draft:true` for streaming or `dryRun:true` to calculate a diff |
 | POST `/v1/diff`, `/v1/save`, `/v1/restore` | Supply `base`. Restore with `revision` for undo or omit it to discard drafts |
 | POST `/v1/page`, `/v1/check` | Read a viewer, request a temporary PNG with `screenshot:true`, or run lint checks |
 | POST `/v1/verify`, `/v1/locate` | Supply `base`. Viewer actions include `read`, `click`, `locate`, `selection`. Source lookup can run without a browser |

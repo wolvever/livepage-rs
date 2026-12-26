@@ -2,6 +2,7 @@ use crate::store::{Origin, Session, Storage};
 mod access;
 pub mod dev;
 mod downloads;
+mod edit;
 mod files;
 use downloads::{asset, download, review, site_file};
 pub mod site;
@@ -240,7 +241,7 @@ impl App {
         }
     }
 
-    fn change(&self, route: &str, body: Value) -> Result<Value> {
+    fn change(&self, route: &str, mut body: Value) -> Result<Value> {
         let mut w = self
             .project
             .lock()
@@ -259,8 +260,7 @@ impl App {
             "/diff" => return w.changes(base),
             _ => {}
         }
-        let draft = body["draft"] == true;
-        let dry = body["dryRun"] == true;
+        let mode = edit::Mode::take(&mut body)?;
         let edit = if route == "/locate" || body.get("target").is_some() {
             let path = body["target"]["path"]
                 .as_str()
@@ -292,12 +292,30 @@ impl App {
         } else {
             serde_json::from_value(body)?
         };
-        let mut candidate = w.clone();
         if edit.changes.is_empty() && route == "/restore" {
             return Ok(json!(*self.status()));
         }
+        self.apply_edit(&mut w, edit, mode)
+    }
+
+    fn edit_file(&self, request: edit::Request, mode: edit::Mode) -> Result<Value> {
+        let mut w = self
+            .project
+            .lock()
+            .map_err(|_| anyhow!("project unavailable"))?;
+        let (edit, meta) = request.prepare(&w.project.graph.draft)?;
+        let mut result = self.apply_edit(&mut w, edit, mode)?;
+        if let (Value::Object(status), Value::Object(fields)) = (&mut result, meta) {
+            status.extend(fields);
+        }
+        Ok(result)
+    }
+
+    fn apply_edit(&self, w: &mut Workspace, edit: Edit, mode: edit::Mode) -> Result<Value> {
+        let base = edit.base;
+        let mut candidate = w.clone();
         candidate.apply(&edit)?;
-        if dry {
+        if mode == edit::Mode::DryRun {
             let mut result = candidate.changes(base + 1)?;
             result["revision"] = json!(base);
             return Ok(result);
@@ -312,7 +330,10 @@ impl App {
             status["applied"] = json!(false);
             return Ok(status);
         }
-        let result = self.publish(&mut candidate, (!draft).then_some(Origin::Agent))?;
+        let result = self.publish(
+            &mut candidate,
+            (mode == edit::Mode::Save).then_some(Origin::Agent),
+        )?;
         *w = candidate;
         Ok(result)
     }
@@ -652,18 +673,6 @@ async fn api(
     };
     let bad =
         |message: &str| (StatusCode::BAD_REQUEST, Json(json!({"error":message}))).into_response();
-    if path == "edit" {
-        let Ok(input) = serde_json::from_slice::<Value>(&body) else {
-            return bad("invalid JSON");
-        };
-        if !input["base"].is_u64()
-            || input.get("target").is_some() == input.get("changes").is_some()
-        {
-            return bad("expected base and either changes or target");
-        }
-        let result = tokio::task::spawn_blocking(move || app.change("/edit", input)).await;
-        return answer(result);
-    }
     if matches!(
         path,
         "verify"
@@ -952,9 +961,36 @@ async fn agent(
             )
         })
     } else {
-        let Ok(edit) = serde_json::from_slice::<Value>(&body) else {
-            return StatusCode::BAD_REQUEST.into_response();
+        let bad = |message: &str| {
+            (StatusCode::BAD_REQUEST, Json(json!({"error":message}))).into_response()
         };
+        let Ok(edit) = serde_json::from_slice::<Value>(&body) else {
+            return bad("invalid JSON");
+        };
+        if uri.path() == "/edit" {
+            let visual = edit.get("target").is_some();
+            if !visual && edit.get("path").is_some() {
+                let (request, mode) = match edit::Request::parse(edit) {
+                    Ok(req) => req,
+                    Err(err) => return bad(&err.to_string()),
+                };
+                return answer(
+                    tokio::task::spawn_blocking(move || app.edit_file(request, mode)).await,
+                );
+            }
+            let allowed = |key: &str| {
+                matches!(key, "base" | "draft" | "dryRun" | "changes")
+                    || (visual && matches!(key, "target" | "path" | "field" | "value" | "scope"))
+            };
+            if !edit["base"].is_u64()
+                || visual == edit.get("changes").is_some()
+                || edit
+                    .as_object()
+                    .is_some_and(|fields| fields.keys().any(|key| !allowed(key)))
+            {
+                return bad("expected path with old/new or edits, or base with changes or target");
+            }
+        }
         tokio::task::spawn_blocking(move || app.change(uri.path(), edit))
     };
     answer(work.await)
@@ -964,7 +1000,12 @@ fn answer(work: std::result::Result<Result<Value>, tokio::task::JoinError>) -> R
     match work {
         Ok(Ok(result)) => Json(result).into_response(),
         Ok(Err(err)) => {
-            (StatusCode::CONFLICT, Json(json!({"error":err.to_string()}))).into_response()
+            let mut body = json!({"error":err.to_string()});
+            if let Some(edit::Conflict(code, _, details)) = err.downcast_ref() {
+                body["code"] = json!(code);
+                body["details"] = json!(details);
+            }
+            (StatusCode::CONFLICT, Json(body)).into_response()
         }
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }

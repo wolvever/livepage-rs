@@ -45,13 +45,6 @@ pub fn show(name: &str, v: &Value, machine: super::Format) -> Result<bool> {
             text(&v["tailwind"]),
             text(&v["vendor"])
         ),
-        "inspect" if v["source"].is_string() => println!("{}", text(&v["source"])),
-        "inspect" => println!(
-            "r{rev} {}  {} files",
-            text(&v["entry"]),
-            v["files"].as_array().map_or(0, Vec::len)
-        ),
-        "files" => println!("{}", text(&v["directory"])),
         "page" => {
             println!("r{rev} {}  {}", text(&v["route"]), short(text(&v["text"])));
             if let Some(controls) = v["controls"].as_array().filter(|c| !c.is_empty()) {
