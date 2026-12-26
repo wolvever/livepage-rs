@@ -5,7 +5,9 @@ Edit a React, Vue, DOM or HTML page as a stream of source changes. Completed age
 | Mode | Where edits compile | Output |
 | --- | --- | --- |
 | `warm` | Local Rust process | Prepare a reusable snapshot for one template entry |
-| `check` | Project lint and type tools | JSON diagnostics with source lines and rule filters |
+| `dev`, `daemon` | One Rust process | Live URLs for one or more folders, automatic preparation and file watching |
+| `preview` | Rust | Current URL or a local server for built files |
+| `lint` | Project lint and type tools | Short findings or JSON with source lines and rule filters |
 | `pool` | Shared Rust process | Independent agent workspaces on one read-only template |
 | `serve` | Local Rust process | File watcher, agent HTTP API and one WebSocket per viewer |
 | `browser` | Rust compiled to WebAssembly | Static folder with an in-page editor API. The compiler loads on the first edit |
@@ -20,22 +22,26 @@ Use stable Rust with edition 2024 support, SQLite development libraries, Node 22
 ```sh
 npm ci
 cargo build --release
-bin="${CARGO_TARGET_DIR:-target}/release/livepage"
-"$bin" serve examples/react App.tsx
+bin="$(cd "${CARGO_TARGET_DIR:-target}/release" && pwd)/livepage"
+"$bin" dev examples/react
 ```
 
-See [direct file editing and page inspection](docs/inspection.md) for the CLI, HTTP and MCP workflow.
+Open the printed URL. Edit a file and the preview updates. Try `examples/vue` or `examples/dom` in the same way. For an existing project, install dependencies in that project first. The native compiler reads public `VITE_*` variables from the launching environment. It does not load dotenv files. Preview and export expose these values to the page.
 
-Open the loopback `previewUrl` printed on stdout. Keep the bearer token private. Edit the file or send an edit to the API. For Vue use `examples/vue App.vue`. For a plain DOM example use `examples/dom main.ts`.
-
-For an existing project install its dependencies in that project, then run the binary with the project directory and its relative entry file. Set public `VITE_*` variables in the launching environment. The tool does not load dotenv files. Both preview and export expose these values to the page.
+To keep the terminal free, start a background process with one or more folders. Each gets its own loopback URL. An empty folder waits for its first entry.
 
 ```sh
-"$bin" serve /path/to/project src/main.tsx
-"$bin" build examples/react App.tsx dist/release
+mkdir -p demo
+"$bin" daemon examples/vue demo
+printf '%s\n' '<h1>Welcome</h1>' | "$bin" -C demo edit index.html
+"$bin" -C demo page h1
+"$bin" -C demo screenshot home.png
+"$bin" -C demo build --zip site.zip
+"$bin" stop demo
+"$bin" stop examples/vue
 ```
 
-Choose an empty output directory. Serve static files at the site root. Configure your host to return index.html for client routes.
+See [CLI examples, preview timings and Vite support](docs/cli.md) and [file editing and page inspection](docs/inspection.md).
 
 ## Start from an existing React or Vue template
 
@@ -106,23 +112,23 @@ The default component ZIP contains `index.html`, `app.js`, `vendor.js`, `style.c
 
 ## CLI and MCP
 
-Start a workspace as above. Export its `url` as `LIVEPAGE_URL` and its `token` as `LIVEPAGE_TOKEN` in the client environment. The client accepts IPv4 loopback URLs and ignores proxy settings. For the included React example, begin at revision zero and open the preview URL.
+Use a project running under `dev` or `daemon`. Run commands from that folder or select it with `-C`. For `serve` or a pool workspace, export its `url` as `LIVEPAGE_URL` and `token` as `LIVEPAGE_TOKEN`. Only IPv4 loopback URLs are accepted. The commands below assume a fresh copy of the React example.
 
 ```sh
-"$bin" agent inspect
-"$bin" agent inspect '{"path":"App.tsx"}'
-"$bin" agent edit '{"base":0,"changes":{"App.tsx":{"find":"React preview","replace":"Hello"}}}'
-"$bin" agent preview '{"waitMs":2000}'
-"$bin" agent build '{"base":1}'
+livepage inspect
+livepage inspect App.tsx
+livepage edit App.tsx 'React preview' Hello
+livepage preview '{"waitMs":2000}' --json
+livepage build --outDir dist
 ```
 
-Use `-` in place of JSON to read standard input. Check the returned revision and error before the next step. For MCP, use the same environment and launch `livepage mcp` as a local stdio server. With Claude Code, a temporary session can use the absolute path to the binary.
+Use `--json` for complete results. Tools that take JSON also accept `-` for standard input. Start `livepage mcp` from the same folder or use the same workspace environment. With Claude Code, a temporary session can use the absolute path to the binary.
 
 ```sh
 claude --strict-mcp-config --mcp-config '{"mcpServers":{"livepage":{"command":"/absolute/path/to/livepage","args":["mcp"]}}}'
 ```
 
-See [editing, review and browser checks](docs/workspaces.md) for complete examples. Each MCP server operates on one workspace. Its tools have the same names and JSON arguments as `livepage agent`. The server needs no direct filesystem access to the project.
+See [editing, review and browser checks](docs/workspaces.md) for complete examples. Each MCP server operates on one workspace. The MCP tools accept the CLI's JSON arguments. Use `check` for lint and `screenshot` for an image. The MCP client can use the workspace credentials without project files.
 
 | Tool | HTTP endpoint | Result |
 | --- | --- | --- |
@@ -130,6 +136,8 @@ See [editing, review and browser checks](docs/workspaces.md) for complete exampl
 | `files` | `POST /files` | Request selected source files in a writable directory for a local editor. |
 | `check` | `POST /check` | Check a saved revision using the project rule files. Return errors, warnings and tool failures. |
 | `page` | `POST /page` | Read rendered text, controls, bounds, styles and runtime errors. Reuse a viewer or start a temporary browser. |
+| `screenshot` | `POST /page` with `screenshot: true` | Fresh Chrome capture. CLI writes a PNG. MCP returns an image. |
+| `build --zip` | `POST /bundle` | ZIP of the current saved revision. Accepts `baseUrl` and `vite`. |
 | `inspect` | `POST /inspect` | Entry, sources and npm packages. With `path`, returns the draft text and resolved local imports. Pass `next` back as `offset` for another 16,000 characters. Imports describe `compiledRevision`. |
 | `edit` | `POST /edit` | Updated revision or a conflict. A `find` and `replace` pair requires exactly one match in a file without a temporary tail. |
 | `preview` | `POST /preview` | Local URL, mounted heading, error and readiness. Optional `waitMs` waits up to 5 seconds for a browser receipt. A client must open the URL. |

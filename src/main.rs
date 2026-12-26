@@ -1,6 +1,8 @@
 mod agent;
 mod assets;
+mod bundle;
 mod cache;
+mod cli;
 mod diagnostics;
 mod project;
 mod release;
@@ -11,14 +13,25 @@ mod tools;
 use anyhow::{Result, bail};
 use std::{env, path::Path};
 
-fn main() -> Result<()> {
+fn main() -> std::process::ExitCode {
     let args: Vec<_> = env::args().skip(1).collect();
-    match args.as_slice() {
-        [cmd, root, rest @ ..] if cmd == "check" => diagnostics::cli(root, rest),
-        [cmd] if cmd == "mcp" => agent::Client::new()?.stdio(),
-        [cmd, name, rest @ ..] if cmd == "agent" && rest.len() <= 1 => {
-            agent::Client::new()?.cli(name, rest.first())
+    let json = args.iter().any(|s| s == "--json");
+    match cli::run(args) {
+        Ok(true) => std::process::ExitCode::SUCCESS,
+        Ok(false) => std::process::ExitCode::FAILURE,
+        Err(e) => {
+            if json {
+                println!("{}", serde_json::json!({"error":format!("{e:#}")}));
+            } else {
+                eprintln!("error: {e:#}");
+            }
+            std::process::ExitCode::FAILURE
         }
+    }
+}
+
+fn explicit(args: &[String]) -> Result<()> {
+    match args {
         [command, root, entry, flags @ ..] if command == "warm" => {
             let usage = match flags {
                 [] => cache::Usage::Reuse,
@@ -57,8 +70,6 @@ fn main() -> Result<()> {
                 },
             )
         }
-        _ => bail!(
-            "livepage (serve|pool|warm) ROOT ENTRY | livepage (build|browser) ROOT ENTRY OUTPUT | livepage check ROOT [--tool NAME] [--config NAME=FILE] [--ignore RULE] | livepage agent TOOL [JSON|-] | livepage mcp"
-        ),
+        _ => bail!("invalid arguments. Run livepage --help"),
     }
 }

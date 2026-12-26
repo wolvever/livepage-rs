@@ -1,7 +1,9 @@
 use crate::store::{Origin, Session, Storage};
+pub mod dev;
 mod downloads;
 mod files;
 use downloads::{asset, download, review, site_file};
+pub mod site;
 mod viewer;
 use crate::project::{CLIENT, Frame, HTML, Project, RUNTIME, environment, source_root};
 use crate::release::Release;
@@ -35,6 +37,7 @@ use viewer::{actions, mapped, verify};
 struct Status {
     #[serde(rename = "savedRevision")]
     saved: u64,
+    waiting: bool,
     revision: u64,
     displayed: Option<u64>,
     error: Option<String>,
@@ -125,6 +128,7 @@ impl App {
     ) -> Result<Shared> {
         let project = &workspace.project;
         let saved = workspace.saved;
+        let waiting = project.waiting;
         let revision = project.graph.draft.revision;
         Ok(Arc::new(Self {
             viewers: Mutex::default(),
@@ -135,6 +139,7 @@ impl App {
             status: Mutex::new(Status {
                 error,
                 saved,
+                waiting,
                 revision,
                 ..Status::default()
             }),
@@ -171,6 +176,7 @@ impl App {
             self.latest.send_replace(Some(Arc::clone(frame)));
         }
         let mut status = self.status();
+        status.waiting = w.project.waiting;
         status.saved = w.saved;
         status.revision = w.project.graph.draft.revision;
         status.error = result.err().map(|e| e.to_string());
@@ -341,6 +347,15 @@ impl App {
             {
                 continue;
             }
+            if !workspace.pool
+                && path
+                    .ancestors()
+                    .skip(1)
+                    .take_while(|dir| *dir != root)
+                    .any(|dir| crate::bundle::is_output(root, dir))
+            {
+                continue;
+            }
             if path.is_file() && path.canonicalize()? == path {
                 if path.metadata()?.len() > u64::try_from(MAX_BYTES)? {
                     continue;
@@ -431,7 +446,7 @@ async fn stream(app: &App, mut socket: WebSocket) -> Result<()> {
         let msg = if app.template.is_some() && frame.revision == 0 {
             Message::Text(r#"{"template":true}"#.into())
         } else {
-            Message::Text(update(&app.entry, &frame, prev).into())
+            Message::Text(update(&frame.entry, &frame, prev).into())
         };
         socket.send(msg).await?;
         let Some(Ok(Message::Text(reply))) = socket.recv().await else {
@@ -532,6 +547,34 @@ async fn agent(
     if !authorized(&headers, &app.bearer) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    if uri.path() == "/bundle" {
+        let Ok(options) = serde_json::from_slice::<Value>(&body) else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        let result = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+            let mut project = {
+                let w = app
+                    .project
+                    .lock()
+                    .map_err(|_| anyhow!("project unavailable"))?;
+                if let Some(error) = &app.status().error {
+                    anyhow::bail!("{error}")
+                }
+                anyhow::ensure!(
+                    w.latest() && !w.project.waiting,
+                    "save a complete entry before building"
+                );
+                w.project.clone()
+            };
+            crate::bundle::archive(&mut project, &options)
+        })
+        .await;
+        return match result {
+            Ok(Ok(bytes)) => ([(header::CONTENT_TYPE, "application/zip")], bytes).into_response(),
+            Ok(Err(e)) => (StatusCode::CONFLICT, e.to_string()).into_response(),
+            Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        };
+    }
     if uri.path() == "/source.zip" {
         let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
             let w = app
@@ -570,6 +613,9 @@ async fn agent(
         }
         let (revision, saved, error) = {
             let status = app.status();
+            if status.waiting {
+                return Json(json!({"ok":false,"error":"waiting for index.html, App.tsx or App.vue","revision":status.revision})).into_response();
+            }
             (status.revision, status.saved, status.error.clone())
         };
         if query.get("base").is_some_and(|base| base != revision) {
@@ -584,7 +630,7 @@ async fn agent(
         query["base"] = json!(revision);
         let result = if uri.path() == "/page" {
             let live = app.viewers.lock().is_ok_and(|v| !v.is_empty());
-            if live || query.get("viewer").is_some() {
+            if query["screenshot"] != true && (live || query.get("viewer").is_some()) {
                 query["action"] = json!("page");
                 verify(&app, query).await
             } else {
@@ -843,6 +889,7 @@ fn preview() -> Router {
         .route("/source.zip", get(agent))
         .route("/review/{key}/{rev}/{mode}/{*name}", get(review))
         .route("/download/{key}/{base}", get(download))
+        .route("/bundle", post(agent))
         .route("/build", post(agent))
         .route("/state", get(agent))
         .fallback(get(
@@ -884,13 +931,22 @@ fn listen(start: impl FnOnce(String, String) -> Result<(Router, Option<Shared>)>
     Ok(())
 }
 
-pub fn serve(mut project: Project) -> Result<()> {
-    let db = store::open(&project, Storage::Local)?;
+fn local(mut project: Project, storage: Storage) -> Result<(Workspace, Option<String>)> {
+    let db = store::open(&project, storage)?;
     if store::recover(&db, &project.root)? {
         project = Project::open(project.root, project.graph.entry)?;
     }
     let mut workspace = Workspace::new(project, db, "local".into(), Session::Local)?;
-    let error = workspace.project.render().err().map(|err| err.to_string());
+    let error = if workspace.project.waiting {
+        None
+    } else {
+        workspace.project.render().err().map(|err| err.to_string())
+    };
+    Ok((workspace, error))
+}
+
+pub fn serve(project: Project) -> Result<()> {
+    let (workspace, error) = local(project, Storage::Local)?;
     listen(|host, token| {
         let app = App::new(workspace, host, &token, None, error)?;
         Ok((preview().layer(Extension(Arc::clone(&app))), Some(app)))

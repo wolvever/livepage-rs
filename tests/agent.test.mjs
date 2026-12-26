@@ -19,7 +19,13 @@ beforeEach(async () => {
 afterEach(async () => {child.kill();await fixture.remove()});
 
 function cli(name, input = {}) {
-  return JSON.parse(execFileSync(bin, ['agent', name, JSON.stringify(input)], {env, stdio:'pipe'}));
+  try {
+    return JSON.parse(execFileSync(bin,[name,JSON.stringify(input),'--json'],{env,stdio:'pipe'}));
+  } catch(e) {
+    const reply=JSON.parse(e.stdout);
+    if(reply.revision!=null&&reply.error)return reply;
+    throw e;
+  }
 }
 
 test('inspection is scoped to one workspace and matches CLI and stdio MCP', async t => {
@@ -52,6 +58,10 @@ test('inspection is scoped to one workspace and matches CLI and stdio MCP', asyn
   assert.equal(JSON.parse(missing.content[0].text).failures[0].tool,'eslint');
   const files=await rpc(6,'tools/call',{name:'files',arguments:{paths:[info.entry]}});
   assert.equal(JSON.parse(files.content[0].text).directory,realpathSync(fixture.root));
+  const image=await rpc(7,'tools/call',{name:'screenshot',arguments:{selector:'h1'}});
+  assert.equal(image.content[0].type,'image');
+  assert.equal(image.content[0].mimeType,'image/png');
+  assert.equal(Buffer.from(image.content[0].data,'base64').subarray(1,4).toString(),'PNG');
 });
 
 test('targeted edits reject ambiguity, stale revisions and partial batches', () => {

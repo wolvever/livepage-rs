@@ -1,7 +1,7 @@
 import {readFileSync} from 'node:fs';
 import {openBrowser} from './headless.mjs';
 const {url,query}=JSON.parse(readFileSync(0,'utf8'));
-const browser=await openBrowser();
+const browser=await openBrowser(query.screenshot?'chrome':undefined);
 try{
   const page=await browser.newPage({viewport:{width:1280,height:720}});
   const errors=[];
@@ -13,6 +13,15 @@ try{
   await page.waitForFunction(()=>window.livepageInspect?.().revision!=null,null,{timeout:10000,polling:25});
   await page.waitForTimeout(Math.min(2000,Math.max(0,query.waitMs??100)));
   const data=await page.evaluate(q=>window.livepageInspect(q),query);
+  if(query.screenshot&&!data.error){
+    await page.evaluate(async()=>{await document.fonts.ready});
+    const opts={animations:'disabled',timeout:8000,style:'[data-livepage-toolbar]{display:none!important}'};
+    const site='iframe[data-livepage]';
+    const scope=await page.locator(site).count()?page.frameLocator(site):page;
+    const image=query.selector?await scope.locator(query.selector).first().screenshot(opts):
+      await page.screenshot({...opts,fullPage:true});
+    data.png=image.toString('base64');
+  }
   data.issues=[...new Set([...data.issues,...errors])];
   data.ok=!data.error&&!data.issues.length;
   data.browser=browser.version();

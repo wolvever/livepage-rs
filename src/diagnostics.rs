@@ -147,7 +147,7 @@ pub fn check(root: &Path, overlay: Option<&Project>, query: &Value) -> Result<Va
     Ok(report)
 }
 
-pub fn cli(root: &str, args: &[String]) -> Result<()> {
+pub fn query(args: &[String]) -> Result<Value> {
     let mut input = json!({});
     for pair in args.chunks(2) {
         let value = pair.get(1).context("missing check option value")?;
@@ -176,8 +176,5 @@ pub fn cli(root: &str, args: &[String]) -> Result<()> {
             _ => anyhow::bail!("unknown check option {}", pair[0]),
         }
     }
-    let report = check(&Path::new(root).canonicalize()?, None, &input)?;
-    println!("{report}");
-    ensure!(report["ok"] == true, "project checks failed");
-    Ok(())
+    Ok(input)
 }

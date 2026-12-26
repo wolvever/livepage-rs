@@ -1,4 +1,4 @@
-// The CLI and the stdio server call the same workspace API. No filesystem access.
+// CLI and stdio MCP use the same loopback credentials and workspace API.
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -18,6 +18,7 @@ fn tools() -> Value {
     let revision = json!({"type":"integer","minimum":0});
     json!([
         {"name":"check","description":"Lint the saved revision with project rules. Filter results by exact rule id. Inspect failures, summary and ok.","inputSchema":{"type":"object","properties":{"base":revision,"tools":{"type":"array","items":{"enum":["typescript","biome","eslint","ast-grep"]}},"config":{"type":"object","additionalProperties":{"type":"string"}},"path":{"type":"string"},"ignore":{"type":"array","items":{"type":"string"}},"severity":{"enum":["all","error","warning"]},"limit":revision}}},
+        {"name":"screenshot","description":"Capture a PNG of the current revision in fresh Chrome. Returns an image for visual review.","inputSchema":{"type":"object","properties":{"base":revision,"selector":{"type":"string"},"waitMs":revision}}},
         {"name":"page","description":"Inspect the selected preview or launch a temporary browser. Returns text, controls, styles and runtime errors.","inputSchema":{"type":"object","properties":{"base":revision,"viewer":{"type":"string"},"route":{"type":"string"},"selector":{"type":"string"},"expect":{"type":"string"},"waitMs":revision}}},
         {"name":"files","description":"Expose selected paths for direct filesystem edits. Returns a private writable directory.","inputSchema":{"type":"object","properties":{"paths":{"type":"array","items":{"type":"string"}}},"required":["paths"]}},
         {"name":"source","description":"Return saved project source files for export.","inputSchema":{"type":"object","properties":{"base":revision},"required":["base"]}},
@@ -41,16 +42,34 @@ fn tools() -> Value {
 }
 
 impl Client {
-    pub fn new() -> Result<Self> {
-        let url = env::var("LIVEPAGE_URL").context("set LIVEPAGE_URL to the workspace URL")?;
+    pub fn local(root: &std::path::Path) -> Result<Self> {
+        let file = root.join(".livepage/session.json");
+        ensure!(
+            file.is_file(),
+            "no preview in {}. Run livepage dev",
+            root.display()
+        );
+        let data: Value = serde_json::from_slice(&std::fs::read(file)?)?;
+        Self::connect(
+            data["url"].as_str().context("missing URL")?,
+            data["token"].as_str().context("missing token")?,
+        )
+    }
+
+    pub fn environment(url: &str) -> Result<Self> {
+        Self::connect(
+            url,
+            &env::var("LIVEPAGE_TOKEN").context("set LIVEPAGE_TOKEN")?,
+        )
+    }
+
+    fn connect(url: &str, token: &str) -> Result<Self> {
         let addr: SocketAddrV4 = url
             .trim_end_matches('/')
             .strip_prefix("http://")
             .context("expected a local HTTP URL")?
             .parse()?;
         ensure!(addr.ip().is_loopback(), "expected a loopback workspace");
-        let token =
-            env::var("LIVEPAGE_TOKEN").context("set LIVEPAGE_TOKEN to the workspace token")?;
         ensure!(!token.is_empty(), "empty token");
         let config = ureq::Agent::config_builder()
             .proxy(None)
@@ -65,8 +84,32 @@ impl Client {
         })
     }
 
-    fn call(&self, name: &str, input: &Value) -> Result<Value> {
+    pub fn bundle(&self, input: &Value) -> Result<Vec<u8>> {
+        let mut response = self
+            .http
+            .post(format!("{}bundle", self.base))
+            .header("Authorization", &self.auth)
+            .header("Content-Type", "application/json")
+            .send(serde_json::to_vec(input)?)?;
+        ensure!(
+            response.status().is_success(),
+            "{}",
+            response.body_mut().read_to_string()?
+        );
+        Ok(response
+            .body_mut()
+            .with_config()
+            .limit(128 << 20)
+            .read_to_vec()?)
+    }
+
+    pub fn call(&self, name: &str, input: &Value) -> Result<Value> {
         ensure!(input.is_object(), "expected a JSON object");
+        if name == "screenshot" {
+            let mut q = input.clone();
+            q["screenshot"] = json!(true);
+            return self.call("page", &q);
+        }
         let path = if name == "build" { "release" } else { name };
         let url = format!("{}{path}", self.base);
         let mut response = match name {
@@ -75,8 +118,8 @@ impl Client {
                 .get(url)
                 .header("Authorization", &self.auth)
                 .call()?,
-            "check" | "page" | "files" | "inspect" | "edit" | "preview" | "build" | "locate"
-            | "verify" | "comments" | "source" | "diff" | "restore" | "save" => self
+            "stop" | "check" | "page" | "files" | "inspect" | "edit" | "preview" | "build"
+            | "locate" | "verify" | "comments" | "source" | "diff" | "restore" | "save" => self
                 .http
                 .post(url)
                 .header("Authorization", &self.auth)
@@ -86,18 +129,18 @@ impl Client {
         };
         let status = response.status();
         let body = response.body_mut().read_to_string()?;
-        ensure!(status.is_success(), "{status}: {body}");
+        if !status.is_success() {
+            let error = serde_json::from_str::<Value>(&body).unwrap_or_default();
+            bail!(
+                "{}",
+                error["error"].as_str().unwrap_or(if body.is_empty() {
+                    status.as_str()
+                } else {
+                    &body
+                })
+            );
+        }
         Ok(serde_json::from_str(&body)?)
-    }
-
-    pub fn cli(&self, name: &str, args: Option<&String>) -> Result<()> {
-        let input = match args.map(String::as_str) {
-            Some("-") => serde_json::from_reader(io::stdin().lock())?,
-            Some(value) => serde_json::from_str(value)?,
-            None => json!({}),
-        };
-        println!("{}", self.call(name, &input)?);
-        Ok(())
     }
 
     fn rpc(&self, request: Value) -> Option<Value> {
@@ -124,6 +167,12 @@ impl Client {
                 let (failed, text) = match self
                     .call(name, params.get("arguments").unwrap_or(&empty))
                 {
+                    Ok(value) if name == "screenshot" && value["png"].is_string() => {
+                        return Some(json!({"jsonrpc":"2.0","id":id,"result":{
+                            "content":[{"type":"image","mimeType":"image/png","data":value["png"]},
+                            {"type":"text","text":json!({"revision":value["revision"],"issues":value["issues"]}).to_string()}],
+                            "isError":value["ok"]==false}}));
+                    }
                     Ok(value) => (
                         value.get("error").is_some_and(|e| !e.is_null()) || value["ok"] == false,
                         value.to_string(),

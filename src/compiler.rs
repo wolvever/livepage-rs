@@ -13,8 +13,8 @@ use swc_core::{
     },
     ecma::{
         ast::{
-            Expr, Ident, ImportSpecifier, JSXText, MemberProp, MetaPropKind, ModuleDecl,
-            ModuleItem, Program, Str, TplElement,
+            Expr, Ident, ImportDecl, ImportSpecifier, JSXText, MemberProp, MetaPropKind,
+            ModuleDecl, ModuleItem, Program, Str, TplElement,
         },
         codegen::to_code,
         parser::{Syntax, TsSyntax, parse_file_as_module},
@@ -53,6 +53,9 @@ struct Tokens {
 
 // Track quoted and template tokens separately from JSX text. Heading edits need no CSS pass.
 impl Visit for Tokens {
+    // Import paths do not add CSS classes. Scan the imported module itself.
+    fn visit_import_decl(&mut self, _node: &ImportDecl) {}
+
     fn visit_jsx_text(&mut self, node: &JSXText) {
         self.text
             .push((node.span.lo.0 as usize - 1, node.span.hi.0 as usize - 1));

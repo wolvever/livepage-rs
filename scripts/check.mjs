@@ -78,6 +78,7 @@ for(const tool of new Set(Array.isArray(tools)?tools:[])){
     const env={...process.env};
     if(tool==='eslint'&&config.includes('.eslintrc.'))env.ESLINT_USE_FLAT_CONFIG='false';
     const result=spawnSync(executable(command),args,{encoding:'utf8',env,timeout:30000,maxBuffer:16<<20});
+    if(result.error?.code==='ENOENT')throw Error(command+' not found. Install project dependencies or add it to PATH');
     if(result.error)throw result.error;
     const before=issues.length;
     try{parse(tool,result.stdout)}catch(e){throw Error(result.stderr.trim()||e.message)}

@@ -58,6 +58,19 @@ impl Release {
         }
         Ok(())
     }
+    pub fn shared_files(&self) -> crate::project::Site {
+        self.files
+            .iter()
+            .map(|(k, v)| (k.clone(), Arc::clone(&v.data)))
+            .collect()
+    }
+    pub fn hash(&self, name: &str) -> Result<&str> {
+        self.files
+            .get(name)
+            .map(|v| v.hash.as_str())
+            .ok_or_else(|| anyhow::anyhow!("missing asset {name}"))
+    }
+
     pub fn manifest(&self) -> Value {
         json!(self.files)
     }
@@ -72,13 +85,16 @@ impl Release {
 
     // Never retain a second copy of large npm bundles inside a cached ZIP.
     pub fn archive(&self) -> Result<Vec<u8>> {
-        let capacity: usize = self.files.values().map(|v| v.bytes + 256).sum();
+        Self::zip(&self.shared_files())
+    }
+    pub fn zip(files: &crate::project::Site) -> Result<Vec<u8>> {
+        let capacity: usize = files.values().map(|v| v.len() + 256).sum();
         let mut writer = ZipWriter::new(Cursor::new(Vec::with_capacity(capacity)));
         let options =
             SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
-        for (name, asset) in &self.files {
+        for (name, asset) in files {
             writer.start_file(name, options)?;
-            writer.write_all(&crate::assets::bytes(name, &asset.data)?)?;
+            writer.write_all(&crate::assets::bytes(name, asset)?)?;
         }
         Ok(writer.finish()?.into_inner())
     }

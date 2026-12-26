@@ -1,6 +1,6 @@
 # Edit a workspace and check the result
 
-Use a trusted project with its dependencies installed. The examples assume the release binary is on `PATH`. Set `LIVEPAGE_URL` and `LIVEPAGE_TOKEN` from the workspace response for `livepage agent` and `livepage mcp`. Keep the administrator token separate.
+Use a trusted project with its dependencies installed. The examples assume the release binary is on `PATH`. Local [CLI commands](cli.md) discover the current folder. For a pool set `LIVEPAGE_URL` and `LIVEPAGE_TOKEN` from the workspace response for `livepage` and `livepage mcp`. Keep the administrator token separate.
 
 ## Prepare the template
 
@@ -15,7 +15,7 @@ The first Tailwind 3 pass records CSS rules and their positions in the cascade. 
 
 ## Edit files with any local editor
 
-For a normal checkout, start `livepage serve ROOT ENTRY` and write files in the source tree. No edit request is needed. For an entry under `src/`, keep editable sources there. Save a complete file in one rename when possible. A watcher can see intermediate writes.
+For a normal checkout, start `livepage dev ROOT` and write files in the source tree. No edit request is needed. For an entry under `src/`, keep editable sources there. Save a complete file in one rename when possible. A watcher can see intermediate writes.
 
 In a pool, request a writable directory when creating the workspace. This example uses the administrator URL and token printed by `pool`.
 
@@ -26,10 +26,10 @@ export LIVEPAGE_URL=$(echo "$workspace" | jq -r .url)
 export LIVEPAGE_TOKEN=$(echo "$workspace" | jq -r .token)
 dir=$(echo "$workspace" | jq -r .directory)
 "$EDITOR" "$dir/src/App.tsx"
-livepage agent state
+livepage state --json
 ```
 
-The directory holds only the files requested and files you create. Imports still resolve against the shared template. To expose another existing file, call `livepage agent files '{"paths":["src/Card.tsx"]}'`. For an existing pool session, this also works if you omitted `files` at creation. An empty list requests an empty directory for new files.
+The directory holds only the files requested and files you create. Imports still resolve against the shared template. To expose another existing file, call `livepage files '{"paths":["src/Card.tsx"]}'`. For an existing pool session, this also works if you omitted `files` at creation. An empty list requests an empty directory for new files.
 
 A successful compile saves the workspace overlay. Check that `savedRevision` has advanced after the file notification. During a syntax error the invalid bytes are still in the editor's file and the previous page stays visible. Correct the file to resume. Normal workspace closure removes its private directory. Reopen by ID and request paths again to recreate the files from saved state. Abrupt termination can leave temporary directories in the store.
 
@@ -38,14 +38,14 @@ For atomic batches, concurrent clients or an incomplete stream, use the [revisio
 ## Check source code
 
 ```sh
-livepage check /path/to/starter
-livepage check /path/to/starter --tool eslint --config eslint=eslint.config.mjs \
+livepage lint /path/to/starter
+livepage lint /path/to/starter --tool eslint --config eslint=eslint.config.mjs \
   --path src/App.tsx --ignore eslint:no-console --severity error --limit 20
-livepage agent check '{"tools":["biome","typescript"],"path":"src/App.tsx","ignore":["TS6133"]}'
-livepage agent check '{"tools":["ast-grep"],"config":{"ast-grep":".rules/example.yml"}}'
+livepage lint '{"tools":["biome","typescript"],"path":"src/App.tsx","ignore":["TS6133"]}'
+livepage lint '{"tools":["ast-grep"],"config":{"ast-grep":".rules/example.yml"}}'
 ```
 
-Use `check ROOT` for files on disk. It prints JSON and exits with a failure if errors remain or a tool failed. The workspace tool checks the saved revision. A changed pool workspace uses a temporary source tree for the duration of the check and shares the installed dependencies. This work runs on demand. Run it after completing a change.
+Use `lint ROOT` for a project. It checks disk files when no session is running. Add `--json` for full diagnostics. The command exits with a failure if errors remain or a tool failed. The workspace tool checks the saved revision. A changed pool workspace uses a temporary source tree for the duration of the check and shares the installed dependencies. This work runs on demand. Run it after completing a change.
 
 | Tool | Files detected at the project root | Command |
 | --- | --- | --- |
@@ -63,15 +63,16 @@ Binaries come from the project's `node_modules/.bin` first, then `PATH`. Install
 ## Inspect the rendered page
 
 ```sh
-livepage agent page
-livepage agent page '{"selector":"h1","expect":"Dashboard","waitMs":250}'
-livepage agent preview
-livepage agent verify '{"base":1,"action":"click","selector":"#open","after":"h2","expect":"Details"}'
+livepage page
+livepage page '{"selector":"h1","expect":"Dashboard","waitMs":250}'
+livepage preview --json
+livepage screenshot heading.png --selector h1
+livepage verify '{"base":1,"action":"click","selector":"#open","after":"h2","expect":"Details"}'
 ```
 
 `page` reuses an open `previewUrl` viewer. When multiple viewers are open, select a `viewer` from `preview`. With no viewer the server starts a temporary browser at the preview URL and closes it after inspection. `verify` actions require an open viewer. Pass `base` to check a specific revision. A concurrent revision change returns HTTP 409.
 
-The report includes the route, title, matching count, first match's text, bounds, visibility and computed styles, up to 40 controls, and recent errors. Text is limited to 4,096 characters. `expect` tests for a substring in this text. `route` checks the current pathname. The temporary browser also records HTTP error responses. `waitMs` adds up to two seconds for asynchronous work. Inspect `ok` in the JSON from `livepage agent`. The MCP response marks failures with `isError`.
+The report includes the route, title, matching count, first match's text, bounds, visibility and computed styles, up to 40 controls, and recent errors. Text is limited to 4,096 characters. `expect` tests for a substring in this text. `route` checks the current pathname. The temporary browser also records HTTP error responses. `waitMs` adds up to two seconds for asynchronous work. Inspect `ok` in the JSON from `livepage page --json`. The MCP response marks failures with `isError`.
 
 Install the smaller Chromium shell from the checkout to use it for DOM inspections.
 

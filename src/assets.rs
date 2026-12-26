@@ -41,7 +41,9 @@ pub fn load(root: &Path, entry: &str) -> Result<Site> {
             }
             let path = child.path();
             if child.file_type()?.is_dir() {
-                scan(root, &path, files, total)?;
+                if !crate::bundle::is_output(root, &path) {
+                    scan(root, &path, files, total)?;
+                }
                 continue;
             }
             if !child.file_type()?.is_file() {

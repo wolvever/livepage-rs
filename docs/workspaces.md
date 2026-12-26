@@ -1,6 +1,6 @@
 # Editing and recovering a workspace
 
-Choose `serve` for a real checkout. Choose `pool` when several agents start from the same immutable project. Run trusted projects only. The local server is a development tool. Run untrusted code in a separate isolated environment.
+Use `dev` or `daemon` for a checkout. Use `serve ROOT ENTRY` for an explicit HTTP session. Choose `pool` when several agents start from the same immutable project. Run trusted projects only. The local server is a development tool. Run untrusted code in a separate isolated environment.
 
 ## What gets saved
 
@@ -32,18 +32,18 @@ The standalone editor stores completed changes in local storage. It keys them by
 
 ## Inspect and edit
 
-Use the same operations through `livepage agent`, stdio MCP or authenticated HTTP. Point `LIVEPAGE_URL` and `LIVEPAGE_TOKEN` at one workspace. The example assumes the original React example is open in a clean disposable project. Open its `previewUrl` in a browser.
+Use the same operations through `livepage`, stdio MCP or authenticated HTTP. Point `LIVEPAGE_URL` and `LIVEPAGE_TOKEN` at one workspace. The example assumes the original React example is open in a clean disposable project. Open its `previewUrl` in a browser.
 
 ```sh
-livepage agent preview '{"waitMs":2000}'
-livepage agent verify '{"base":0,"selector":"button","action":"click","expect":"Count 1"}'
-target=$(livepage agent verify '{"base":0,"selector":"h1","action":"locate"}' | jq .target)
+livepage preview '{"waitMs":2000}' --json
+livepage verify '{"base":0,"selector":"button","action":"click","expect":"Count 1"}'
+target=$(livepage verify '{"base":0,"selector":"h1","action":"locate"}' --json | jq .target)
 request=$(jq -nc --argjson target "$target" '{base:0,target:$target,field:"text",value:"Welcome"}')
-livepage agent edit "$(echo "$request" | jq '.dryRun=true')"
-livepage agent edit "$request"
-livepage agent preview '{"waitMs":2000}'
-livepage agent verify '{"base":1,"selector":"h1","expect":"Welcome"}'
-livepage agent build '{"base":1,"mode":"chunks"}'
+livepage edit "$(echo "$request" | jq '.dryRun=true')"
+livepage edit "$request"
+livepage preview '{"waitMs":2000}' --json
+livepage verify '{"base":1,"selector":"h1","expect":"Welcome"}'
+livepage build '{"base":1,"mode":"chunks"}' --json
 ```
 
 If two previews are open, pass one of the IDs returned in `preview.viewers` as `viewer`. Supply `route` to check the current pathname. Use `after` to inspect another selector after a click. The result includes a short text excerpt, visibility, the route and recent asynchronous errors. A viewer must be open on the local preview URL with controls enabled.
@@ -62,7 +62,7 @@ Direct edits support a single literal text node or the `class`, `href` or `src` 
 | `hydrate` | Populated HTML plus the JavaScript that attaches interactivity. |
 | `vite` | Use the project's installed Vite and configuration. The app needs an HTML entry. |
 
-Use `livepage build ROOT ENTRY OUTPUT MODE` for a disk project. For a pool use the agent build operation. Build results give a live preview link, a read-only review URL and a downloadable ZIP. Each release stores assets by content hash. A later edit keeps the reviewed bytes intact for the session. A new listener needs fresh links. Attach feedback with `comments` and a saved `base`. Include a `comment` object with `text` and optional route, viewport, selection or screenshot reference. Omit the object to list comments.
+Use `livepage build ROOT ENTRY OUTPUT MODE` for a disk project. For a pool use the JSON build operation. Build results give a live preview link, a read-only review URL and a downloadable ZIP. Each release stores assets by content hash. A later edit keeps the reviewed bytes intact for the session. A new listener needs fresh links. Attach feedback with `comments` and a saved `base`. Include a `comment` object with `text` and optional route, viewport, selection or screenshot reference. Omit the object to list comments.
 
 The authenticated source ZIP contains editable source files only. It excludes the install, credentials in dotenv files, generated output and history. Keep a copy of the base project, package manifest and lockfile to reproduce the install.
 

@@ -1,8 +1,9 @@
 // Run only when the dependency set, SFC, or utility candidates change.
 import {createInterface} from "node:readline";
-import {existsSync} from 'node:fs';
+import {existsSync,mkdirSync,writeFileSync} from 'node:fs';
 import {createRequire} from 'node:module';
 import {resolve} from 'node:path';
+import {fileURLToPath} from 'node:url';
 
 console.log = console.error;
 const project = createRequire(resolve('package.json'));
@@ -33,6 +34,8 @@ async function bundle(packages) {
   const contents = imports.join(';\n') + ';\nglobalThis.__packages={' + entries.join(',') + '};';
   const result = await build({
     stdin: {contents, resolveDir: process.cwd()},
+    // Bare folders can use the React and Vue runtimes shipped with this checkout.
+    nodePaths:existsSync('package.json')?[]:[fileURLToPath(new URL('../node_modules',import.meta.url))],
     bundle: true, write: false, minify: true, format: 'iife', platform: 'browser',
     define: {'process.env.NODE_ENV': '"production"', __VUE_OPTIONS_API__: 'true',
       __VUE_PROD_DEVTOOLS__: 'false', __VUE_PROD_HYDRATION_MISMATCH_DETAILS__: 'false'},
@@ -87,7 +90,7 @@ async function render({render:entry, modules, env}) {
 }
 
 async function run(request) {
-  if(request.vite)return (await import('./site.mjs')).buildSite(request.vite);
+  if(request.vite)return (await import('./site.mjs')).buildSite(request.vite,request.base);
   if(request.select||request.mark){
     const {mark,select}=await import('./selection.mjs');
     return JSON.stringify(request.mark?mark(request.mark):select(request.select));
@@ -101,7 +104,18 @@ async function run(request) {
   return style(request);
 }
 
-for await (const line of createInterface({input:process.stdin})) {
+if(process.argv[2]==='--runtimes'){
+  // Prepare framework-only bundles once at installation, outside project folders.
+  const dest=resolve('node_modules/.cache/livepage');
+  mkdirSync(dest,{recursive:true});
+  const runtimes={
+    react:{react:['*'],'react-dom':['*'],'react-dom/client':['*'],'react/jsx-runtime':['*']},
+    vue:{vue:['*']}
+  };
+  for(const [name,imports] of Object.entries(runtimes)){
+    if(existsSync(resolve('node_modules',name)))writeFileSync(resolve(dest,name+'.js'),await bundle(imports));
+  }
+}else for await (const line of createInterface({input:process.stdin})) {
   try {
     process.stdout.write(JSON.stringify({output:await run(JSON.parse(line))}) + '\n');
   } catch (e) {

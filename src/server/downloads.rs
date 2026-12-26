@@ -1,5 +1,5 @@
 use super::*;
-fn content(name: &str) -> &'static str {
+pub(super) fn content(name: &str) -> &'static str {
     if let Some(mime) = crate::assets::mime(name) {
         mime
     } else if name.ends_with(".html") {

@@ -3,11 +3,11 @@ import {relative,resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 
 // Use the project's Vite installation and configuration only for compatibility builds.
-export async function buildSite(files) {
+export async function buildSite(files,base='./') {
   const project=createRequire(resolve('package.json'));
   const {build}=await import(pathToFileURL(project.resolve('vite')));
   const results=await build({
-    base:'./',logLevel:'silent',configLoader:'runner',
+    base,logLevel:'silent',
     build:{write:false,copyPublicDir:false,assetsInlineLimit:()=>true},
     plugins:[{
       name:'livepage-draft',enforce:'pre',

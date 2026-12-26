@@ -17,6 +17,7 @@ pub type Database = Arc<Mutex<Connection>>;
 #[derive(Clone, Copy, PartialEq)]
 pub enum Storage {
     Local,
+    Auto,
     Pool,
 }
 pub enum Session {
@@ -46,7 +47,12 @@ pub fn open(project: &Project, storage: Storage) -> Result<Database> {
     let mut hash = blake3::Hasher::new();
     hash.update(root.as_os_str().as_encoded_bytes())
         .update(&[u8::from(pool)])
-        .update(project.graph.entry.as_bytes());
+        // An empty directory can acquire its first entry after startup.
+        .update(if storage == Storage::Auto {
+            b"<auto>"
+        } else {
+            project.graph.entry.as_bytes()
+        });
     if pool {
         for name in project.graph.draft.names() {
             hash.update(name.as_bytes()).update(&[0]);
@@ -70,11 +76,13 @@ pub fn open(project: &Project, storage: Storage) -> Result<Database> {
         db.execute_batch("PRAGMA locking_mode=EXCLUSIVE;")?;
     }
     db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA wal_autocheckpoint=8192;
+        BEGIN;
         CREATE TABLE IF NOT EXISTS versions(id TEXT,rev INTEGER,patch TEXT,prior TEXT,PRIMARY KEY(id,rev)) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS recovery(id TEXT PRIMARY KEY,prior TEXT,patch TEXT);
         CREATE TABLE IF NOT EXISTS assets(hash TEXT PRIMARY KEY,content TEXT);
         CREATE TABLE IF NOT EXISTS pins(id TEXT, rev INTEGER, mode TEXT, manifest TEXT, PRIMARY KEY(id,rev,mode));
-        CREATE TABLE IF NOT EXISTS notes(id TEXT,rev INTEGER,body TEXT);")?;
+        CREATE TABLE IF NOT EXISTS notes(id TEXT,rev INTEGER,body TEXT);
+        COMMIT;")?;
     if pool && std::env::var_os("LIVEPAGE_SYNC_FULL").is_none() {
         db.execute_batch("PRAGMA synchronous=NORMAL;")?;
     }

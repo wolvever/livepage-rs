@@ -256,3 +256,20 @@ test('prepared styles handle fresh sizes and static utilities after Node exits',
     if(base===2)assert.match(css,/font-size: 1.25rem/);
   }
 });
+
+test('importing a new local component does not start Tailwind',async t=>{
+  const {root}=await project(t);
+  const entry='src/App.tsx';
+  const code='import "./index.css";export default () => <h1>Title</h1>';
+  await writeFile(join(root,entry),code);
+  await writeFile(join(root,'src/index.css'),'@tailwind utilities;');
+  warm(root,entry);
+  const admin=await pool(t,root,entry,noNode);
+  const w=await (await request(admin,'workspaces',{})).json();
+  const result=await (await request(w,'edit',{base:0,changes:{
+    [entry]:'import Title from "./Title";'+code.replace('>Title<','><Title/><'),
+    'src/Title.tsx':'export default () => <span>New title</span>'
+  }})).json();
+  assert.equal(result.error,null);
+  assert.equal(result.savedRevision,1);
+});

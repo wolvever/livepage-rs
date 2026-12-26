@@ -3,6 +3,7 @@ const viewer = new URLSearchParams(location.search).get('preview');
 let bar, download;
 if (viewer) {
   const host = document.createElement('div');
+  host.dataset.livepageToolbar='';
   document.body.append(host);
   const shadow = host.attachShadow({mode:'open'});
   shadow.innerHTML = `<style>
@@ -13,6 +14,7 @@ if (viewer) {
     a:hover{background:white}
   </style><aside><span role="status">Connecting</span><a download hidden>Download ZIP</a></aside>`;
   bar = shadow.querySelector('span');
+  if(!globalThis.__packages)bar.textContent='Waiting for an entry file';
   download = shadow.querySelector('a');
   socket.onclose = () => { bar.textContent = 'Disconnected'; download.hidden = true; };
 }
@@ -21,7 +23,16 @@ socket.onmessage = async ({data}) => {
   const message = JSON.parse(data);
   const frame = message.template ? initialFrame ?? await (await fetch('/template.json')).json() : message;
   initialFrame = null;
-  if (frame.reload || !globalThis.__packages) return location.reload();
+  if (frame.reload) return location.reload();
+  if (!globalThis.__packages) {
+    if (frame.site) globalThis.__packages={};
+    else {
+      const vendor=document.createElement('script');
+      vendor.src='/vendor.js';
+      await new Promise(resolve=>{vendor.onload=vendor.onerror=resolve;document.head.append(vendor)});
+      if (!globalThis.__packages) return location.reload();
+    }
+  }
   if(!frame.site)preview ??= createPreview(frame.entry, frame.env);
   attempted=frame.revision;
   issues.length=0;
