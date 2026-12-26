@@ -39,7 +39,7 @@ impl Hub {
         // workspace must not delay file notifications in every other workspace.
         let runtime = tokio::runtime::Handle::try_current()?;
         let base = root.path().to_path_buf();
-        let watcher = watch(root.path(), move |paths| {
+        let watcher = watch(root.path(), Duration::from_millis(2), move |paths| {
             let mut batches = BTreeMap::<PathBuf, Paths>::new();
             for path in paths {
                 if let Ok(tail) = path.strip_prefix(&base)
@@ -84,15 +84,32 @@ impl Hub {
 
 pub(super) fn local(app: &Shared, dir: &Path) -> Result<RecommendedWatcher> {
     let weak = Arc::downgrade(app);
-    watch(dir, move |paths| dispatch(&weak, paths))
+    watch(dir, Duration::from_millis(1), move |paths| {
+        dispatch(&weak, paths)
+    })
 }
 
-fn watch(dir: &Path, handle: impl Fn(Paths) + Send + 'static) -> Result<RecommendedWatcher> {
+fn watch(
+    dir: &Path,
+    debounce: Duration,
+    handle: impl Fn(Paths) + Send + 'static,
+) -> Result<RecommendedWatcher> {
     let (tx, rx) = mpsc::channel();
     let mut watcher =
         notify::recommended_watcher(move |result: notify::Result<notify::Event>| match result {
-            Ok(event) if !event.kind.is_access() => {
-                if let Err(e) = tx.send(event.paths) {
+            Ok(mut event) if !event.kind.is_access() => {
+                // Do not wake the compiler for SQLite, session and temp files.
+                // Preserve directory removals to retire weak registry entries.
+                if !event.kind.is_remove() {
+                    event.paths.retain(|path| {
+                        path.file_name()
+                            .and_then(|s| s.to_str())
+                            .is_some_and(livepage_rs::valid_name)
+                    });
+                }
+                if !event.paths.is_empty()
+                    && let Err(e) = tx.send(event.paths)
+                {
                     eprintln!("watch: {e}")
                 }
             }
@@ -102,7 +119,7 @@ fn watch(dir: &Path, handle: impl Fn(Paths) + Send + 'static) -> Result<Recommen
     watcher.watch(dir, RecursiveMode::Recursive)?;
     thread::spawn(move || {
         while let Ok(first) = rx.recv() {
-            thread::sleep(Duration::from_millis(2));
+            thread::sleep(debounce);
             handle(first.into_iter().chain(rx.try_iter().flatten()).collect());
         }
     });

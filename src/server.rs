@@ -51,7 +51,7 @@ type Probe = (Value, tokio::sync::oneshot::Sender<Value>);
 struct Template {
     wire: Bytes,
     script: std::sync::OnceLock<Bytes>,
-    files: Mutex<Option<files::Hub>>,
+    files: once_cell::sync::OnceCell<files::Hub>,
 }
 
 fn client() -> String {
@@ -321,26 +321,21 @@ impl App {
             .lock()
             .map_err(|_| anyhow!("project unavailable"))?;
         if w.pool && w.checkout.is_none() {
-            let mut slot = self
+            let template = self
                 .template
                 .as_ref()
-                .ok_or_else(|| anyhow!("missing template"))?
-                .files
-                .lock()
-                .map_err(|_| anyhow!("file watcher unavailable"))?;
-            if slot.is_none() {
-                let db = store::lock(&w.db)?
-                    .path()
-                    .map(std::path::PathBuf::from)
-                    .ok_or_else(|| anyhow!("missing store"))?;
-                *slot = Some(files::Hub::new(
-                    db.parent()
+                .ok_or_else(|| anyhow!("missing template"))?;
+            // Only watcher startup is shared. Create directories concurrently.
+            let hub = template.files.get_or_try_init(|| {
+                let db = store::lock(&w.db)?;
+                let path = db.path().ok_or_else(|| anyhow!("missing store"))?;
+                files::Hub::new(
+                    std::path::Path::new(path)
+                        .parent()
                         .ok_or_else(|| anyhow!("missing storage directory"))?,
-                )?);
-            }
-            if let Some(hub) = slot.as_ref() {
-                w.checkout = Some(hub.attach(self)?);
-            }
+                )
+            })?;
+            w.checkout = Some(hub.attach(self)?);
         }
         w.materialize(paths)
     }
@@ -1304,7 +1299,7 @@ pub fn pool(template: Project) -> Result<()> {
     let payload = Arc::new(Template {
         wire: Bytes::from(update(&template.graph.entry, frame, None, None)),
         script: std::sync::OnceLock::new(),
-        files: Mutex::default(),
+        files: Default::default(),
     });
     listen(|_, token| {
         let pool = Arc::new(Pool {

@@ -7,7 +7,8 @@ import {mkdtemp,readFile,rm,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
-import {chromium} from 'playwright-core';
+import {openBrowser} from './headless.mjs';
+import {checkpoint} from './bench-checkpoint.mjs';
 
 const bin=resolve(process.env.CARGO_TARGET_DIR??'target','release/livepage');
 const rounds=Number(process.argv[2]??5);
@@ -18,7 +19,8 @@ const fixtures=[
   ['setup','App.vue',await readFile(new URL('../examples/vue/App.vue',import.meta.url),'utf8')],
   ['html','index.html','<h1>Ready</h1>'],
 ];
-const browser=await chromium.launch({channel:'chrome'});
+const api=process.argv.includes('--api');
+const browser=await openBrowser('chrome');
 const now=()=>performance.now();
 const elapsed=start=>Number((now()-start).toFixed(2));
 
@@ -43,38 +45,52 @@ async function trial([mode,name,source],open){
     observer.observe(document,{subtree:true,childList:true,characterData:true});
   },mode==='setup'?'Vue preview':'Ready');
   const launch=now();
-  const server=spawn(bin,['dev','--json'],{cwd,stdio:['ignore','pipe','inherit']});
+  const server=spawn(bin,api?['serve','.']:['dev','--json'],{cwd,stdio:['ignore','pipe','inherit']});
   try{
     const [data]=await once(server.stdout,'data',{signal:AbortSignal.timeout(10000)});
-    const [{url,waiting}]=JSON.parse(data);
-    assert(waiting);
+    const control=JSON.parse(data);
+    const url=api?control.previewUrl:control[0].url;
+    if(!api)assert(control[0].waiting);
     result.url=elapsed(launch);
     if(open){
       await page.goto(url);
       await page.waitForFunction(()=>document.querySelector('[data-livepage-toolbar]'));
       await delay(150);
     }
+    const post=async(path,input)=>{
+      const r=await fetch(control.url+'v1/'+path,{
+        method:'POST',headers:{authorization:'Bearer '+control.token,'content-type':'application/json'},
+        body:JSON.stringify(input),signal:AbortSignal.timeout(10000),
+      });
+      assert.equal(r.status,200);
+      const body=await r.json();
+      assert.equal(body.error,null);
+      return body;
+    };
+    const edit=async()=>{
+      const draft=await post('edit',{base:0,changes:{[name]:source},draft:true});
+      assert.equal(draft.savedRevision,0);
+      const t=now();
+      const saved=await post('save',{base:draft.revision});
+      result.save=elapsed(t);
+      result.checkpoint=elapsed(start);
+      assert.equal(saved.savedRevision,1);
+      assert.equal(await readFile(join(cwd,name),'utf8'),source);
+    };
+    const direct=async()=>{
+      await writeFile(join(cwd,name),source);
+      result.write=elapsed(start);
+      const revision=await checkpoint(cwd);
+      result.checkpoint=elapsed(start);
+      return revision;
+    };
     start=now();
-    await Promise.all([writeFile(join(cwd,name),source),
-      open?null:page.goto(url,{waitUntil:'domcontentloaded'})]);
-    await Promise.race([done,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error(mode+' did not mount')),10000)})]);
-    if(!open)result.launchToFrames=elapsed(launch);
-    // The first local checkpoint may still be flushing after a direct write.
+    const [revision]=await Promise.all([api?edit():direct(),
+      open?null:page.goto(url,{waitUntil:'domcontentloaded'}),
+      Promise.race([done,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error(mode+' did not mount')),10000)})])]);
+    if(!open)result.launchToFrames=Number((start-launch+result.frames).toFixed(2));
     const mounted=await page.evaluate(()=>window.livepageInspect());
-    assert(mounted.ok&&mounted.displayed>0);
-    let session;
-    for(let attempt=0;!session;attempt++){
-      try{session=JSON.parse(await readFile(join(cwd,'.livepage/session.json'),'utf8'))}
-      catch(e){if(e.code!=='ENOENT'||attempt>=100)throw e;await delay(10)}
-    }
-    const signal=AbortSignal.timeout(10000);
-    while(true){
-      const response=await fetch(session.url+'state',{headers:{authorization:'Bearer '+session.token},signal});
-      const state=await response.json();
-      assert.equal(state.error,null);
-      if(state.savedRevision===mounted.displayed)break;
-      await delay(25);
-    }
+    assert(mounted.ok&&mounted.displayed===(api?1:revision));
     return result;
   }finally{
     clearTimeout(timer);
@@ -93,5 +109,5 @@ try{
       }
     }
   }
-  console.log(JSON.stringify({chrome:browser.version(),rounds,samples}));
+  console.log(JSON.stringify({chrome:browser.version(),api,rounds,samples}));
 }finally{await browser.close()}

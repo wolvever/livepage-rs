@@ -1,5 +1,6 @@
 // Use a disposable project. Pass project, relative JSX file and its literal heading.
-import {chromium} from 'playwright-core';
+import {openBrowser} from './headless.mjs';
+import {checkpoint} from './bench-checkpoint.mjs';
 import {spawn,execFileSync} from 'node:child_process';
 import {once} from 'node:events';
 import {createServer,request} from 'node:http';
@@ -40,7 +41,7 @@ if(!empty)assert.equal(original.split(heading).length,2);
 assert(!await stat(component).catch(()=>null));
 const now=()=>performance.now();
 const ms=start=>Number((now()-start).toFixed(2));
-const browser=await chromium.launch({channel:'chrome'});
+const browser=await openBrowser('chrome');
 const page=await browser.newPage({viewport:{width:1280,height:720}});
 await page.route('**/*',r=>new URL(r.request().url()).hostname==='127.0.0.1'?r.continue():r.abort());
 let active;
@@ -64,13 +65,16 @@ async function writeTitle(title,first){
     'export default function LivepageBenchTitle(){return <'+(empty?'h1':'span')+'>'+title+'</'+(empty?'h1':'span')+'>}';
   if(api){
     const result=await post('edit',{base:0,changes:{[file.slice(cwd.length+1)]:code},draft:true});
+    const saveStart=now();
     saved=post('save',{base:result.revision}).then(value=>{
       report.launchToSaveMs=ms(start);
+      report.saveMs=ms(saveStart);
       assert.equal(value.savedRevision,1);
     });
     return;
   }
   await writeFile(empty?file:component,code);
+  if(empty&&immediate)saved=checkpoint(cwd).then(()=>report.launchToSaveMs=ms(start));
   if(!empty&&first)await writeFile(file,'import LivepageBenchTitle from "./LivepageBenchTitle";\n'+original.replace(heading,'<LivepageBenchTitle/>'));
 }
 const report={mode,browser:browser.version(),api};
@@ -107,7 +111,10 @@ try{
       page.goto(url,{waitUntil:'domcontentloaded'}).then(()=>report.launchToDocumentMs=ms(start))
     ]));
     report.launchToFrames=ms(start);
-    if(api){await saved;assert((await readFile(file,'utf8')).includes('LivepageTrial0'))}
+    if(empty){
+      await saved;
+      assert((await readFile(file,'utf8')).includes('LivepageTrial0'));
+    }
   }else if(empty){
     await page.goto(url);
     await page.waitForFunction(()=>document.querySelector('[data-livepage-toolbar]'));

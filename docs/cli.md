@@ -115,9 +115,11 @@ The CLI does not install SDKs, sign applications, publish files or emulate devic
 
 ## Fresh Chrome and an empty folder
 
+See [current save, file edit and browser measurements](persistence.md). The table below records the earlier baseline at `c52cd5d`.
+
 Each sample used a new Chrome 159 process, blank page, Livepage process, port and empty folder. A trial starts when the harness launches Livepage, after Chrome opens the blank page. Browser startup can still overlap the test. The timer excludes launching Chrome itself. The harness opens the preview and writes source concurrently. It measures two animation frames after the expected heading appears. The machine was a 16 GiB M1 Mac with a T7 SSD. Other processes were active.
 
-| Five-run median | Previous direct file | Current direct file | v1 API draft | v1 save complete |
+| Five-run median | Previous direct file | Direct file at `c52cd5d` | v1 API draft | v1 save complete |
 | --- | ---: | ---: | ---: | ---: |
 | React | 201.0 ms | 120.6 ms | 92.0 ms | 660.7 ms |
 | Vue template | 205.0 ms | 107.5 ms | 97.5 ms | 643.4 ms |

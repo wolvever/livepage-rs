@@ -6,5 +6,10 @@ export async function openBrowser(mode=process.env.LIVEPAGE_BROWSER) {
     try{return await chromium.launch()}
     catch(e){if(mode==='shell'||!e.message.includes("doesn't exist"))throw e}
   }
-  return chromium.launch({channel:'chrome'});
+  // A one-tab inspection needs no persistent shader cache. Keep WebGL
+  // available and use software compositing for the final page surface.
+  return chromium.launch({channel:'chrome',args:[
+    '--enable-low-end-device-mode','--disable-gpu-shader-disk-cache',
+    '--disable-gpu-compositing','--js-flags=--optimize-for-size',
+  ]});
 }

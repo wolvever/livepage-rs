@@ -22,7 +22,7 @@ async function fixture(t,entry='main.ts',source=original){
   await writeFile(path,source);
   const start=async(mode='serve',overrides={})=>{
     const child=spawn(bin,[mode,root,entry],{stdio:['ignore','pipe','inherit'],env:{...process.env,...overrides,LIVEPAGE_STORE:join(dir,'store')}});
-    const stop=async()=>{if(child.exitCode==null&&!child.killed){child.kill();await once(child,'exit')}};
+    const stop=async signal=>{if(child.exitCode==null&&!child.killed){child.kill(signal);await once(child,'exit')}};
     stops.push(stop);
     return {...JSON.parse((await once(child.stdout,'data',{signal:AbortSignal.timeout(15000)}))[0]),stop};
   };
@@ -206,6 +206,31 @@ test('pool restores additions and tombstones without template files in storage',
   assert.equal(await readFile(join(root,'old.ts'),'utf8'),'export const removeMe=1');
   await rpc(resumed,'restore',{base:1,revision:0});
   assert.deepEqual((await rpc(resumed,'inspect',{})).files.sort(),['main.ts','old.ts']);
+});
+
+for(const direct of [false,true])test('first '+(direct?'direct':'API')+' checkpoint survives SIGKILL and supports undo',async t=>{
+  const {start,path,root}=await fixture(t);
+  const changed=original.replace('template','checkpoint');
+  const app=await start();
+  if(direct){
+    await writeFile(path,changed);
+    await until(async()=> (await rpc(app,'state')).savedRevision>0);
+  }else{
+    const draft=await rpc(app,'edit',{base:0,draft:true,changes:{'main.ts':changed,'sub/new.ts':'export const n=1'}});
+    assert.equal(draft.savedRevision,0);
+    assert.equal(await readFile(path,'utf8'),original);
+    assert.equal((await rpc(app,'save',{base:draft.revision})).savedRevision,1);
+  }
+  await app.stop('SIGKILL');
+  const next=await start();
+  const {revision,savedRevision}=await rpc(next,'state');
+  assert(revision>0);
+  assert.equal(savedRevision,revision);
+  assert.equal(await readFile(path,'utf8'),changed);
+  if(!direct)assert.equal(await readFile(join(root,'sub/new.ts'),'utf8'),'export const n=1');
+  await rpc(next,'restore',{base:revision,revision:0});
+  assert.equal(await readFile(path,'utf8'),original);
+  if(!direct)await assert.rejects(readFile(join(root,'sub/new.ts')),{code:'ENOENT'});
 });
 
 test('no partial writes, no symlink writes and no persisted invalid drafts',async t=>{

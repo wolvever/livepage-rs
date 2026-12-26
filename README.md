@@ -15,6 +15,8 @@ Edit a React, Vue, DOM or HTML page as a stream of source changes. Completed age
 
 **Use trusted code only.** This runs the app in its own top-level page. It provides no execution isolation. Use a separate origin and an isolated process or VM for untrusted projects. Dependency resolution and Tailwind configuration run local code. The editor needs dynamic JavaScript evaluation. Browser exports include source files.
 
+See the [complete API, CLI and framework reference](docs/reference.md) for supported builds, previews and visual edits. See [persistence benchmarks](docs/persistence.md) for timing, memory and recovery tests.
+
 ## Attach a browser
 
 Use [the v1 control API](docs/api.md) inside the sandbox. Run `livepage serve ROOT` for an API workspace with automatic entry detection, including an empty folder. For local CLI work, run `livepage daemon .` then `livepage pair --json`. A one-use link connects a Chrome tab to the workspace. Select that tab with `livepage page '{"viewer":"ID","selector":"h1"}'`. The user can disconnect at any time. See [routing a sandbox preview](docs/api.md#across-the-sandbox-boundary) for the HTTPS proxy settings.

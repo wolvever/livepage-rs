@@ -49,7 +49,7 @@ pub fn open(project: &Project, storage: Storage) -> Result<Database> {
             }
         });
     ensure!(!dir.is_symlink(), "symlinked storage directory");
-    if storage != Storage::Auto {
+    if pool {
         fs::create_dir_all(&dir)?;
     }
     let mut hash = blake3::Hasher::new();
@@ -85,13 +85,16 @@ pub fn open(project: &Project, storage: Storage) -> Result<Database> {
     });
     // Existing projects must recover before serving. A fresh local folder
     // has no history to read. Defer its first disk sync to the first write.
-    if storage != Storage::Auto || db.path.try_exists()? || db.path.is_symlink() {
+    if pool || db.path.try_exists()? || db.path.is_symlink() {
         drop(lock(&db)?);
     }
     Ok(db)
 }
 
-fn connect(journal: &Journal) -> Result<Mutex<Connection>> {
+fn connect(
+    journal: &Journal,
+    initialize: impl FnOnce(&Connection) -> Result<()>,
+) -> Result<Mutex<Connection>> {
     let path = &journal.path;
     let pool = journal.pool;
     ensure!(!path.is_symlink(), "symlinked storage file");
@@ -99,18 +102,28 @@ fn connect(journal: &Journal) -> Result<Mutex<Connection>> {
         fs::create_dir_all(dir)?;
         ensure!(!dir.is_symlink(), "symlinked storage directory");
     }
-    let db = Connection::open(path)?;
+    let mut db = Connection::open(path)?;
     if !pool {
         db.execute_batch("PRAGMA locking_mode=EXCLUSIVE;")?;
     }
-    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA wal_autocheckpoint=8192;
-        BEGIN;
-        CREATE TABLE IF NOT EXISTS versions(id TEXT,rev INTEGER,patch TEXT,prior TEXT,PRIMARY KEY(id,rev)) WITHOUT ROWID;
+    // A new local database needs no WAL conversion or shared-memory file.
+    // Keep the rollback journal open across saves. Never change an existing
+    // WAL before SQLite has recovered it.
+    if !pool && path.metadata()?.len() == 0 {
+        db.execute_batch("PRAGMA journal_mode=PERSIST;")?;
+    } else {
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=8192;")?;
+    }
+    db.execute_batch("PRAGMA synchronous=FULL;")?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    tx.execute_batch("CREATE TABLE IF NOT EXISTS versions(id TEXT,rev INTEGER,patch TEXT,prior TEXT,PRIMARY KEY(id,rev)) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS recovery(id TEXT PRIMARY KEY,prior TEXT,patch TEXT);
         CREATE TABLE IF NOT EXISTS assets(hash TEXT PRIMARY KEY,content TEXT);
         CREATE TABLE IF NOT EXISTS pins(id TEXT, rev INTEGER, mode TEXT, manifest TEXT, PRIMARY KEY(id,rev,mode));
         CREATE TABLE IF NOT EXISTS notes(id TEXT,rev INTEGER,body TEXT);
-        COMMIT;")?;
+        ")?;
+    initialize(&tx)?;
+    tx.commit()?;
     if pool && std::env::var_os("LIVEPAGE_SYNC_FULL").is_none() {
         db.execute_batch("PRAGMA synchronous=NORMAL;")?;
     }
@@ -119,9 +132,28 @@ fn connect(journal: &Journal) -> Result<Mutex<Connection>> {
 
 pub fn lock(db: &Database) -> Result<std::sync::MutexGuard<'_, Connection>> {
     db.connection
-        .get_or_try_init(|| connect(db))?
+        .get_or_try_init(|| connect(db, |_| Ok(())))?
         .lock()
         .map_err(|_| anyhow::anyhow!("store unavailable"))
+}
+
+// When this is the first write, include it in the schema transaction.
+// OnceCell also serializes this with readers opening the same journal.
+fn transaction(db: &Database, apply: impl Fn(&Connection) -> Result<()>) -> Result<()> {
+    if db.connection.get().is_none() {
+        let mut initialized = false;
+        db.connection.get_or_try_init(|| {
+            initialized = true;
+            connect(db, &apply)
+        })?;
+        if initialized {
+            return Ok(());
+        }
+    }
+    let mut conn = lock(db)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    apply(&tx)?;
+    Ok(tx.commit()?)
 }
 
 fn head(db: &Connection, id: &str) -> Result<u64> {
@@ -237,8 +269,33 @@ fn read(root: &Path, name: &str) -> Result<Option<Arc<String>>> {
     }
 }
 
-// Only replace the bytes we inspected. The journal allows an interrupted batch to be reversed.
-fn write(root: &Path, expected: &Files, changes: &Files) -> Result<()> {
+// Stage local source bytes while SQLite prepares the undo record. No
+// destination changes until both the journal and temp files have synced.
+type Staged = BTreeMap<String, tempfile::NamedTempFile>;
+
+fn prepare(path: &Path, text: &str) -> Result<tempfile::NamedTempFile> {
+    let dir = path.parent().context("missing parent")?;
+    fs::create_dir_all(dir)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    if let Ok(old) = path.metadata() {
+        tmp.as_file().set_permissions(old.permissions())?;
+    }
+    tmp.write_all(text.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    Ok(tmp)
+}
+
+fn stage(root: &Path, changes: &Files) -> Result<Staged> {
+    let mut files = Staged::new();
+    for (name, value) in changes {
+        if let Some(text) = value {
+            files.insert(name.to_owned(), prepare(&root.join(name), text)?);
+        }
+    }
+    Ok(files)
+}
+
+fn write(root: &Path, expected: &Files, changes: &Files, mut staged: Staged) -> Result<()> {
     for (name, value) in changes {
         let current = read(root, name)?;
         if current == *value {
@@ -250,14 +307,10 @@ fn write(root: &Path, expected: &Files, changes: &Files) -> Result<()> {
         );
         let path = root.join(name);
         if let Some(text) = value {
-            let dir = path.parent().context("missing parent")?;
-            fs::create_dir_all(dir)?;
-            let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-            if let Ok(old) = path.metadata() {
-                tmp.as_file().set_permissions(old.permissions())?;
-            }
-            tmp.write_all(text.as_bytes())?;
-            tmp.as_file().sync_all()?;
+            let tmp = match staged.remove(name) {
+                Some(tmp) => tmp,
+                None => prepare(&path, text)?,
+            };
             tmp.persist(path)?;
         } else {
             fs::remove_file(path)?;
@@ -283,6 +336,7 @@ pub fn recover(db: &Database, root: &Path) -> Result<bool> {
             root,
             &serde_json::from_str(&patch)?,
             &serde_json::from_str(&prior)?,
+            Staged::new(),
         )?;
         db.execute("DELETE FROM recovery WHERE id='local'", [])?;
         return Ok(true);
@@ -519,7 +573,6 @@ impl Workspace {
                 ensure!(read(dir, name)? == *old, "external change in {name}");
             }
         }
-        let mut db = lock(&self.db)?;
         let prior = if self.pool {
             String::new()
         } else {
@@ -530,39 +583,58 @@ impl Workspace {
             for (name, old) in &self.prior {
                 ensure!(read(root, name)? == *old, "external change in {name}");
             }
-            db.execute(
-                "INSERT INTO recovery VALUES(?,?,?)",
-                params![self.id, prior, patch],
-            )?;
         }
-        let mut commit = || -> Result<()> {
-            if disk {
-                write(root, &self.prior, &changes)?;
+        let staged = if disk {
+            Some(std::thread::scope(|scope| -> Result<_> {
+                let job =
+                    std::thread::Builder::new().spawn_scoped(scope, || stage(root, &changes))?;
+                transaction(&self.db, |db| {
+                    ensure!(
+                        head(db, &self.id)? == self.saved,
+                        "workspace changed in another process"
+                    );
+                    db.execute(
+                        "INSERT INTO recovery VALUES(?,?,?)",
+                        params![self.id, prior, patch],
+                    )?;
+                    Ok(())
+                })?;
+                Ok(job
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("source staging failed"))
+                    .and_then(|r| r))
+            })?)
+        } else {
+            None
+        };
+        let commit = || -> Result<()> {
+            if let Some(files) = staged {
+                write(root, &self.prior, &changes, files?)?;
             }
             if let Some((dir, before, after)) = &mirror {
-                write(dir, before, after)?;
+                write(dir, before, after, Staged::new())?;
             }
-            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            ensure!(
-                head(&tx, &self.id)? == self.saved,
-                "workspace changed in another process"
-            );
-            tx.prepare_cached("INSERT INTO versions VALUES(?,?,?,?)")?
-                .execute(params![self.id, revision, patch, prior])?;
-            if disk {
-                tx.execute("DELETE FROM recovery WHERE id=?", [&self.id])?;
-            }
-            tx.commit()?;
-            Ok(())
+            transaction(&self.db, |tx| {
+                ensure!(
+                    head(tx, &self.id)? == self.saved,
+                    "workspace changed in another process"
+                );
+                tx.prepare_cached("INSERT INTO versions VALUES(?,?,?,?)")?
+                    .execute(params![self.id, revision, patch, prior])?;
+                if disk {
+                    tx.execute("DELETE FROM recovery WHERE id=?", [&self.id])?;
+                }
+                Ok(())
+            })
         };
 
         if let Err(error) = commit() {
             if disk {
-                write(root, &changes, &self.prior)?;
-                db.execute("DELETE FROM recovery WHERE id=?", [&self.id])?;
+                write(root, &changes, &self.prior, Staged::new())?;
+                lock(&self.db)?.execute("DELETE FROM recovery WHERE id=?", [&self.id])?;
             }
             if let Some((dir, before, after)) = &mirror {
-                write(dir, after, before)?;
+                write(dir, after, before, Staged::new())?;
             }
             return Err(error);
         }
@@ -586,6 +658,44 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn interrupted_first_batch_rolls_back_on_reopen() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let path = root.join("project.sqlite");
+        let journal = || {
+            Arc::new(Journal {
+                path: path.clone(),
+                pool: false,
+                connection: Default::default(),
+            })
+        };
+        let db = journal();
+        transaction(&db, |conn| {
+            assert_eq!(
+                conn.query_row("PRAGMA synchronous", [], |r| r.get::<_, i64>(0))?,
+                2
+            );
+            conn.execute(
+                "INSERT INTO recovery VALUES('local',?,?)",
+                params![
+                    r#"{"a.ts":"before","b.ts":null}"#,
+                    r#"{"a.ts":"after","b.ts":"new"}"#
+                ],
+            )?;
+            Ok(())
+        })?;
+        fs::write(root.join("a.ts"), "after")?;
+        drop(db);
+        let reopened = journal();
+        drop(lock(&reopened)?);
+        assert!(recover(&reopened, root)?);
+        assert_eq!(fs::read_to_string(root.join("a.ts"))?, "before");
+        assert!(!root.join("b.ts").exists());
+        assert!(!recover(&reopened, root)?);
+        Ok(())
+    }
+
     #[test]
     fn spans_round_trip_utf8() -> Result<()> {
         let old = "header long enough for a span 你好 rest of the module";
