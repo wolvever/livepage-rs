@@ -14,7 +14,7 @@ export async function checkpoint(cwd){
       if(e.code!=='ENOENT')throw e;
     });
     if(session){
-      const response=await fetch(session.url+'v1/state',{headers:{authorization:'Bearer '+session.token},signal});
+      const response=await fetch(session.url+'v2/preview',{method:'POST',body:'{}',headers:{authorization:'Bearer '+session.token,'content-type':'application/json'},signal});
       assert.equal(response.status,200);
       const state=await response.json();
       assert.equal(state.error,null);

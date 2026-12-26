@@ -1,63 +1,45 @@
 # Livepage CLI
 
-Run `livepage` or `livepage dev` in a trusted project. Open the printed URL. Use ordinary file writes or the edit command. All commands use the project directory by default.
+Run `livepage` or `livepage dev` in a trusted project. Open the printed URL and edit files directly. The [migration guide](migration.md) covers removed commands.
 
 ## One process, several projects
 
 ```sh
 mkdir -p scratch
-livepage daemon ./shop ./scratch
+livepage dev -d ./shop ./scratch
 livepage -C shop preview
-livepage -C shop state
-livepage -C shop page h1
-livepage -C shop screenshot home.png
-livepage -C shop lint src/App.tsx --ignore TS6133
-livepage -C shop build
-livepage stop shop
+printf '%s\n' '<h1>Start</h1>' > scratch/index.html
+livepage -C scratch preview h1 --expect Start
+livepage -C scratch preview h1 --screenshot heading.png
+livepage -C scratch build --zip site.zip
 livepage stop scratch
+livepage stop shop
 ```
 
-`dev` runs in the foreground. `daemon` detaches. Both prepare the requested projects in parallel and print one line per folder. Each project has its own port, edit credentials, watcher and cache. Stopping one leaves its siblings running. The process exits after the last project stops. Use `--port 4100` for a single project. By default the OS selects a free loopback port.
+Each folder gets a loopback port, watcher and warm cache. The default foreground process stops on Ctrl+C. `-d` leaves the process running. Use `--port N` with one folder, or `--entry src/main.tsx` for an explicit entry. A blank folder waits for the first supported file. Existing dev sessions can be reused by path. Protect `.livepage/session.json` and keep it out of version control.
 
-```text
-/work/shop     http://127.0.0.1:50102/?preview=…  src/main.tsx
-/work/scratch  http://127.0.0.1:50103/?preview=…  waiting for entry
-```
-
-Keep the URLs private. They include read access for the preview. The client reads edit credentials from `.livepage/session.json`. Keep the entire `.livepage` folder out of version control. An explicit `-C` selects a local project even when `LIVEPAGE_URL` points at a pool. The CLI uses top-level verbs. Remove the old `agent` prefix from scripts and add `--json` if they parse responses.
-
-Livepage detects common React entries, HTML, Vue components and DOM scripts. For unusual layouts use `livepage dev --entry src/Start.tsx`. For an entry under `src/`, keep edited modules there. A project with dependencies needs its normal installation. An empty folder can start with `index.html`, `App.tsx` or `App.vue`. Running `npm ci` in the Livepage checkout prepares shared React and Vue runtimes for bare folders. The first Vue component initializes an embedded compiler when the binary was built after dependency preparation.
-
-Use `livepage serve ROOT` for a private, machine-readable control session. It returns the API credentials directly. It supports an empty folder without registering a local CLI session. In an interactive shell, use `daemon` for automatic CLI discovery. A foreground `dev` on Unix can print the browser URL before its first session file is written. The CLI waits briefly for that file if the project directory is locked.
-
-Use `livepage pair --json` to invite a user's Chrome tab. Use `livepage unpair VIEWER_ID` to end its session. See [v1 API and pairing](api.md).
+`-C DIR` selects a local project and makes output paths relative to that directory. Without it, `LIVEPAGE_URL` and `LIVEPAGE_TOKEN` select a service workspace for remote requests. See [the reference](reference.md#cli) for all seven commands.
 
 ## Short results and visual checks
 
-Run these in the empty project after starting the daemon.
-
 ```sh
-printf '%s\n' 'export default () => <h1>Start</h1>' | livepage edit App.tsx
-livepage edit App.tsx Start Hello
-livepage page h1
-livepage screenshot heading.png --selector h1
-livepage edit App.tsx Start Goodbye
+livepage preview
+livepage preview h1 --expect Welcome --wait 2000
+livepage preview main --route / --json
+livepage preview --screenshot page.png
+livepage lint src/App.tsx --ignore TS6133
+livepage build
 ```
+
+Typical output for a status request, a matching heading and a failed assertion follows.
 
 ```text
-r1 saved
-r2 saved
-r2 /  Hello
-heading.png  r2
-error: no match in App.tsx
+http://127.0.0.1:5178/?preview=…  r1 saved
+r1 /  Welcome
+error: Expected text missing
 ```
 
-- `edit FILE OLD NEW` requires exactly one match. Piping source replaces the whole file. Use `livepage edit '{"path":"App.tsx","old":"Hello","new":"Welcome","replace_all":true}'` to replace all matches. Use [the same JSON](api.md#exact-source-edits) for multiple changes or a SHA-256 check. An invalid edit leaves the last working preview on screen.
-- Use your editor, filesystem tools and Git for local files. For remote or unsaved state, use `inspect`, `files` and `diff` over HTTP or MCP.
-- `page` reads visible text, controls and errors. It can use the open browser, including the user's current route. With no viewer it starts a temporary browser. Use `page h1 --json` for bounds and styles. Use `preview --json` for viewer IDs and the last receipt.
-- `screenshot` launches fresh Chrome at the entry URL, hides the toolbar and writes `preview.png` by default. It does not copy an open tab's form or navigation state. Give the PNG to a vision model or use the MCP `screenshot` tool, which returns the image directly. Use [verify](workspaces.md) for interactions with an open viewer.
-- `lint` reads project rules for TypeScript, ESLint, Biome and ast-grep. Use `--tool`, `--config tool=path`, `--ignore` or `--limit` to narrow the result. [Filter syntax and tool selection](inspection.md#check-source-code).
-- Failures exit nonzero. Use `--json` for machine output. After a direct file write, wait for the new saved revision before exporting. A watcher runs asynchronously. A successful non-draft `edit` acknowledges the save before returning.
+A plain preview uses the current session. Add a selector to inspect the first match, `--viewer ID` to select one open tab, or `--expect TEXT` to wait for a substring. Use `--wait MS` up to 5,000 ms. A screenshot always uses a fresh Chrome session. It may differ from a user's signed-in tab. Use `--json` for structured results. Failed checks exit with a nonzero status.
 
 ## Files, ZIPs and Vite
 
@@ -66,7 +48,7 @@ livepage build
 livepage build --outDir release --base /shop/
 livepage build --zip site.zip --base https://cdn.example/shop/
 livepage build --vite --outDir dist
-livepage preview --outDir dist
+livepage preview --dist dist
 ```
 
 The first command writes `dist/`. A live session supplies a snapshot of the saved revision. Without a session the CLI builds from disk. A draft blocks a live export. The native component build reuses compiled modules, CSS and npm code. It writes hashed JS and CSS, supported public assets and finally `index.html`. It skips identical files and leaves other files in place. Reserve custom output folders for builds. Livepage records these folders under `.livepage/outputs` so their contents stay out of source scans. Use a fresh directory or a ZIP for an exact file set. No command uploads files.
@@ -80,11 +62,13 @@ dist  891878 B  0 changed  memory
 
 Use `--vite` for the installed project's Vite configuration. The first compile reads the current source snapshot and asks Vite for in-memory output. Repeating the same build reuses the last result for that revision and base. A changed revision requires a new Vite build. Restart after changing configuration, dependencies, environment or binary assets. The adapter inlines imported assets and omits source maps. It does not reproduce every custom build script.
 
-`preview` prints the live URL when available. Otherwise it serves `dist/`. Pass `--outDir` to always serve files, including output from `vite build`. The Rust server supports local static files and extensionless SPA routes. Use the project's Vite server when it needs custom middleware or proxies. Livepage does not install a `vite` alias, change npm scripts or reserve Vite's ports.
+`preview` requires a live session. Use `preview --dist DIR` to serve files, including output from `vite build`. The Rust server supports local static files and extensionless SPA routes. Use the project's Vite server when it needs custom middleware or proxies. Livepage does not install a `vite` alias, change npm scripts or reserve Vite's ports.
 
 For a coding assistant, add this instruction to the project workflow if desired.
 
-> Use `livepage dev` for previews. Edit files directly, then run `livepage page` and `livepage lint`. Use `livepage screenshot` for layout. Use `livepage build --vite` when deployment needs the project's Vite configuration.
+> Use `livepage dev` for previews. Edit files directly, then run `livepage preview body` and `livepage lint`. Use `livepage preview --screenshot page.png` for layout. Use `livepage build --vite` when deployment needs the project's Vite configuration.
+
+Use `build ROOT --entry ENTRY --outDir OUT --mode MODE` for a [local output mode](workspaces.md#build-and-review). Use `--target browser` for a [browser-only editor](../README.md#browser-only-editing).
 
 ## Production web builds
 

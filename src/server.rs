@@ -1,5 +1,6 @@
 use crate::store::{Origin, Session, Storage};
 mod access;
+mod control;
 pub mod dev;
 mod downloads;
 mod edit;
@@ -114,6 +115,8 @@ struct App {
     assets: Arc<crate::project::Site>,
     entry: String,
     bearer: String,
+    agent_token: String,
+    source_token: String,
     viewer: String,
     host: String,
     template: Option<Arc<Template>>,
@@ -122,6 +125,14 @@ struct App {
 }
 
 type Shared = Arc<App>;
+
+#[derive(PartialEq)]
+enum EditorOp {
+    Locate,
+    Apply,
+    Save,
+    Restore,
+}
 
 impl App {
     fn new(
@@ -150,6 +161,8 @@ impl App {
                 ..Status::default()
             }),
             bearer: format!("Bearer {secret}"),
+            agent_token: token()?,
+            source_token: token()?,
             viewer: token()?,
             host,
             template,
@@ -171,8 +184,20 @@ impl App {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn publish(&self, w: &mut Workspace, save: Option<Origin>) -> Result<Value> {
+    fn publish(&self, w: &mut Workspace, mode: edit::Mode) -> Result<Value> {
+        use edit::Mode;
         let result = w.render_checked();
+        let save = match mode {
+            Mode::Source => {
+                // A source-only caller has no way to discard or finish an editor draft.
+                let frame = result.as_ref().map_err(|e| anyhow!("{e}"))?;
+                anyhow::ensure!(!frame.incomplete, "incomplete edit");
+                Some(Origin::Agent)
+            }
+            Mode::Save => Some(Origin::Agent),
+            Mode::Watcher => Some(Origin::Watcher),
+            Mode::DryRun | Mode::Draft => None,
+        };
         if let Ok(frame) = &result {
             // A local watcher has already read the new bytes from disk. Show
             // them while checkpointing. API and pool saves still commit first.
@@ -221,15 +246,18 @@ impl App {
                 let status = self.status();
                 let ready = status.clients > 0
                     && status.error.is_none()
-                    && status.displayed == Some(status.revision)
-                    && status.heading.is_some();
+                    && !status.waiting
+                    && status.displayed == Some(status.revision);
                 if ready || status.error.is_some() || tokio::time::Instant::now() >= deadline {
                     let viewers: Vec<_> = self
                         .viewers
                         .lock()
                         .map(|v| v.keys().cloned().collect())
                         .unwrap_or_default();
+                    let frame = self.latest.borrow();
+                    let entry = frame.as_ref().map_or(&self.entry, |f| &f.entry);
                     return json!({"url":self.preview_url(),"viewers":viewers,
+                        "savedRevision":status.saved,"waiting":status.waiting,"entry":entry,"pid":std::process::id(),
                         "ready":ready,"revision":status.revision,"displayed":status.displayed,
                         "clients":status.clients,"heading":status.heading,"error":status.error});
                 }
@@ -241,7 +269,7 @@ impl App {
         }
     }
 
-    fn change(&self, route: &str, mut body: Value) -> Result<Value> {
+    fn change(&self, op: EditorOp, mut body: Value) -> Result<Value> {
         let mut w = self
             .project
             .lock()
@@ -250,18 +278,14 @@ impl App {
             .as_u64()
             .ok_or_else(|| anyhow!("missing base"))?;
         anyhow::ensure!(base == w.project.graph.draft.revision, "revision conflict");
-        match route {
-            "/save" => {
-                w.save(Origin::Agent)?;
-                let mut status = self.status();
-                status.saved = w.saved;
-                return Ok(json!(*status));
-            }
-            "/diff" => return w.changes(base),
-            _ => {}
+        if op == EditorOp::Save {
+            w.save(Origin::Agent)?;
+            let mut status = self.status();
+            status.saved = w.saved;
+            return Ok(json!(*status));
         }
         let mode = edit::Mode::take(&mut body)?;
-        let edit = if route == "/locate" || body.get("target").is_some() {
+        let edit = if op == EditorOp::Locate || body.get("target").is_some() {
             let path = body["target"]["path"]
                 .as_str()
                 .or_else(|| body["path"].as_str())
@@ -277,7 +301,7 @@ impl App {
                 .tools
                 .run(json!({"select":{"query":body,"path":path,"source":source}}))?;
             let result: Value = serde_json::from_str(&result)?;
-            if route == "/locate" {
+            if op == EditorOp::Locate {
                 return Ok(result);
             }
             let text = result["updated"]
@@ -287,12 +311,12 @@ impl App {
                 base,
                 changes: BTreeMap::from([(path.to_owned(), Some(Change::Set(text.to_owned())))]),
             }
-        } else if route == "/restore" {
+        } else if op == EditorOp::Restore {
             w.restore(body["revision"].as_u64().unwrap_or(w.saved))?
         } else {
             serde_json::from_value(body)?
         };
-        if edit.changes.is_empty() && route == "/restore" {
+        if edit.changes.is_empty() && op == EditorOp::Restore {
             return Ok(json!(*self.status()));
         }
         self.apply_edit(&mut w, edit, mode)
@@ -303,6 +327,10 @@ impl App {
             .project
             .lock()
             .map_err(|_| anyhow!("project unavailable"))?;
+        anyhow::ensure!(
+            mode != edit::Mode::Source || w.latest(),
+            "finish or discard the current draft first"
+        );
         let (edit, meta) = request.prepare(&w.project.graph.draft)?;
         let mut result = self.apply_edit(&mut w, edit, mode)?;
         if let (Value::Object(status), Value::Object(fields)) = (&mut result, meta) {
@@ -330,10 +358,7 @@ impl App {
             status["applied"] = json!(false);
             return Ok(status);
         }
-        let result = self.publish(
-            &mut candidate,
-            (mode == edit::Mode::Save).then_some(Origin::Agent),
-        )?;
+        let result = self.publish(&mut candidate, mode)?;
         *w = candidate;
         Ok(result)
     }
@@ -434,7 +459,14 @@ impl App {
             }
             candidate.apply(&edit)?;
             candidate.disk_pending = from_disk;
-            self.publish(&mut candidate, from_disk.then_some(Origin::Watcher))?;
+            self.publish(
+                &mut candidate,
+                if from_disk {
+                    edit::Mode::Watcher
+                } else {
+                    edit::Mode::Draft
+                },
+            )?;
             *workspace = candidate;
         }
         Ok(())
@@ -592,31 +624,11 @@ async fn events(
             let mut status = app.status();
             status.clients -= 1;
             if status.clients == 0 {
+                status.displayed = None;
                 status.heading = None;
             }
             app.changed.notify_waiters();
         })
-}
-
-#[derive(Deserialize)]
-struct Preview {
-    #[serde(default, rename = "waitMs")]
-    wait_ms: u64,
-}
-
-#[derive(Deserialize)]
-struct Inspect {
-    path: Option<String>,
-    #[serde(default)]
-    offset: usize,
-}
-
-#[derive(Deserialize)]
-struct Build {
-    mode: Option<String>,
-    base: u64,
-    #[serde(default)]
-    known: BTreeMap<String, String>,
 }
 
 fn authorized(headers: &HeaderMap, bearer: &str) -> bool {
@@ -624,376 +636,6 @@ fn authorized(headers: &HeaderMap, bearer: &str) -> bool {
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         == Some(bearer)
-}
-
-async fn api(
-    Extension(app): Extension<Shared>,
-    uri: Uri,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    let path = uri.path().strip_prefix("/v1/").unwrap_or_default();
-    if path == "state" {
-        return Json(&*app.status()).into_response();
-    }
-    if !headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|h| h.to_str().ok())
-        .is_some_and(|s| s.split(';').next() == Some("application/json"))
-    {
-        return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
-    }
-    if path == "pair" {
-        if body.len() > 1024 || !serde_json::from_slice::<Value>(&body).is_ok_and(|v| v.is_object())
-        {
-            return StatusCode::BAD_REQUEST.into_response();
-        }
-        return access::pair(&app).into_response();
-    }
-    if path == "unpair" {
-        return access::unpair(&app, &body).into_response();
-    }
-    let operation = match path {
-        "build" => "/release",
-        "bundle" => "/bundle",
-        "edit" => "/edit",
-        "inspect" => "/inspect",
-        "page" => "/page",
-        "check" => "/check",
-        "preview" => "/preview",
-        "locate" => "/locate",
-        "verify" => "/verify",
-        "save" => "/save",
-        "restore" => "/restore",
-        "diff" => "/diff",
-        "source" => "/source",
-        "files" => "/files",
-        "comments" => "/comments",
-        _ => return StatusCode::NOT_FOUND.into_response(),
-    };
-    let bad =
-        |message: &str| (StatusCode::BAD_REQUEST, Json(json!({"error":message}))).into_response();
-    if matches!(
-        path,
-        "verify"
-            | "locate"
-            | "save"
-            | "restore"
-            | "diff"
-            | "source"
-            | "comments"
-            | "bundle"
-            | "build"
-    ) && !serde_json::from_slice::<Value>(&body).is_ok_and(|v| v["base"].is_u64())
-    {
-        return bad("missing base revision");
-    }
-    agent(Extension(app), Uri::from_static(operation), headers, body).await
-}
-
-async fn agent(
-    Extension(app): Extension<Shared>,
-    uri: Uri,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    if !authorized(&headers, &app.bearer) {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
-    if uri.path() == "/bundle" {
-        let Ok(options) = serde_json::from_slice::<Value>(&body) else {
-            return StatusCode::BAD_REQUEST.into_response();
-        };
-        let result = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
-            let mut project = {
-                let w = app
-                    .project
-                    .lock()
-                    .map_err(|_| anyhow!("project unavailable"))?;
-                if let Some(error) = &app.status().error {
-                    anyhow::bail!("{error}")
-                }
-                anyhow::ensure!(
-                    w.latest()
-                        && !w.project.waiting
-                        && options.get("base").is_none_or(|v| v == w.saved),
-                    "save a complete entry before building"
-                );
-                w.project.clone()
-            };
-            crate::bundle::archive(&mut project, &options)
-        })
-        .await;
-        return match result {
-            Ok(Ok(bytes)) => ([(header::CONTENT_TYPE, "application/zip")], bytes).into_response(),
-            Ok(Err(e)) => (StatusCode::CONFLICT, e.to_string()).into_response(),
-            Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-        };
-    }
-    if uri.path() == "/source.zip" {
-        let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
-            let w = app
-                .project
-                .lock()
-                .map_err(|_| anyhow!("project unavailable"))?;
-            anyhow::ensure!(w.saved == w.project.graph.draft.revision, "unsaved draft");
-            Release::new(w.project.sources(), None).archive()
-        })
-        .await;
-        return match bytes {
-            Ok(Ok(bytes)) => (
-                [
-                    (header::CONTENT_TYPE, "application/zip"),
-                    (
-                        header::CONTENT_DISPOSITION,
-                        "attachment; filename=source.zip",
-                    ),
-                    (header::CACHE_CONTROL, "no-store"),
-                ],
-                bytes,
-            )
-                .into_response(),
-            _ => StatusCode::CONFLICT.into_response(),
-        };
-    }
-    if uri.path() == "/state" {
-        return Json(json!(*app.status())).into_response();
-    }
-    if matches!(uri.path(), "/check" | "/page") {
-        let Ok(mut query) = serde_json::from_slice::<Value>(&body) else {
-            return StatusCode::BAD_REQUEST.into_response();
-        };
-        if !query.is_object() {
-            return StatusCode::BAD_REQUEST.into_response();
-        }
-        let (revision, saved, error) = {
-            let status = app.status();
-            if status.waiting {
-                return Json(json!({"ok":false,"error":"waiting for index.html, App.tsx or App.vue","revision":status.revision})).into_response();
-            }
-            (status.revision, status.saved, status.error.clone())
-        };
-        if query.get("base").is_some_and(|base| base != revision) {
-            return StatusCode::CONFLICT.into_response();
-        }
-        if let Some(error) = error {
-            return Json(
-                json!({"ok":false,"error":error,"revision":revision,"savedRevision":saved}),
-            )
-            .into_response();
-        }
-        query["base"] = json!(revision);
-        let result = if uri.path() == "/page" {
-            let live = app.viewers.lock().is_ok_and(|v| !v.is_empty());
-            if query["screenshot"] != true && (live || query.get("viewer").is_some()) {
-                query["action"] = json!("page");
-                verify(&app, query).await
-            } else {
-                let url = app.preview_url();
-                tokio::task::spawn_blocking(move || {
-                    crate::diagnostics::page(&json!({"url":url,"query":query}))
-                })
-                .await
-                .map_err(anyhow::Error::from)
-                .and_then(|r| r)
-            }
-        } else {
-            let handle = Arc::clone(&app);
-            tokio::task::spawn_blocking(move || {
-                let (root, overlay) = {
-                    let w = handle
-                        .project
-                        .lock()
-                        .map_err(|_| anyhow!("project unavailable"))?;
-                    anyhow::ensure!(
-                        w.latest() && w.saved == revision,
-                        "save a complete revision before linting"
-                    );
-                    (
-                        w.project.root.to_owned(),
-                        (w.pool && w.saved != 0).then(|| w.project.clone()),
-                    )
-                };
-                crate::diagnostics::check(&root, overlay.as_ref(), &query)
-            })
-            .await
-            .map_err(anyhow::Error::from)
-            .and_then(|r| r)
-        };
-        return match result {
-            Ok(mut value)
-                if app.status().revision == revision
-                    && value.get("revision").is_none_or(|v| v == revision) =>
-            {
-                value["revision"] = json!(revision);
-                value["savedRevision"] = json!(saved);
-                Json(value).into_response()
-            }
-            Ok(_) => (StatusCode::CONFLICT, "revision changed during inspection").into_response(),
-            Err(e) => (StatusCode::CONFLICT, e.to_string()).into_response(),
-        };
-    }
-    if uri.path() == "/verify" {
-        let Ok(query) = serde_json::from_slice::<Value>(&body) else {
-            return StatusCode::BAD_REQUEST.into_response();
-        };
-        return match verify(&app, query).await {
-            Ok(result) => Json(result).into_response(),
-            Err(e) => (StatusCode::CONFLICT, Json(json!({"error":e.to_string()}))).into_response(),
-        };
-    }
-    if uri.path() == "/preview" {
-        let Ok(request) = serde_json::from_slice::<Preview>(&body) else {
-            return StatusCode::BAD_REQUEST.into_response();
-        };
-        return Json(
-            app.preview(Duration::from_millis(request.wait_ms.min(5000)))
-                .await,
-        )
-        .into_response();
-    }
-    let work = if uri.path() == "/files" {
-        #[derive(Deserialize)]
-        struct Files {
-            paths: Vec<String>,
-        }
-        tokio::task::spawn_blocking(move || {
-            app.files(&serde_json::from_slice::<Files>(&body)?.paths)
-        })
-    } else if uri.path() == "/comments" || uri.path() == "/source" {
-        tokio::task::spawn_blocking(move || {
-            let input: Value = serde_json::from_slice(&body)?;
-            let workspace = app
-                .project
-                .lock()
-                .map_err(|_| anyhow!("project unavailable"))?;
-            let rev = input["base"]
-                .as_u64()
-                .ok_or_else(|| anyhow!("missing base"))?;
-            if uri.path() == "/source" {
-                anyhow::ensure!(
-                    workspace.saved == rev && workspace.project.graph.draft.revision == rev,
-                    "save a complete revision first"
-                );
-                return Ok(json!({"revision":rev,"files":workspace.project.sources()}));
-            }
-            let conn = store::lock(&workspace.db)?;
-            let id = &workspace.id;
-            anyhow::ensure!(
-                conn.prepare("SELECT 1 FROM pins WHERE id=? AND rev=?")?
-                    .exists(rusqlite::params![id, rev])?,
-                "build a review first"
-            );
-            if let Some(comment) = input.get("comment") {
-                anyhow::ensure!(
-                    comment["text"]
-                        .as_str()
-                        .is_some_and(|text| !text.trim().is_empty())
-                        && comment.to_string().len() <= 1 << 20,
-                    "invalid comment"
-                );
-                conn.execute(
-                    "INSERT INTO notes VALUES(?,?,?)",
-                    rusqlite::params![id, rev, comment.to_string()],
-                )?;
-            }
-            let mut stmt =
-                conn.prepare("SELECT body FROM notes WHERE id=? AND rev=? ORDER BY rowid")?;
-            let mut notes = Vec::new();
-            for row in stmt.query_map(rusqlite::params![id, rev], |r| r.get::<_, String>(0))? {
-                notes.push(serde_json::from_str::<Value>(&row?)?);
-            }
-            Ok(json!({"revision":rev,"comments":notes}))
-        })
-    } else if uri.path() == "/inspect" {
-        let Ok(query) = serde_json::from_slice::<Inspect>(&body) else {
-            return StatusCode::BAD_REQUEST.into_response();
-        };
-        tokio::task::spawn_blocking(move || {
-            app.project
-                .lock()
-                .map_err(|_| anyhow!("project unavailable"))?
-                .project
-                .inspect(query.path.as_deref(), query.offset)
-        })
-    } else if matches!(uri.path(), "/build" | "/release") {
-        let Ok(build) = serde_json::from_slice::<Build>(&body) else {
-            return StatusCode::BAD_REQUEST.into_response();
-        };
-        tokio::task::spawn_blocking(move || {
-            let mode = build.mode.as_deref().unwrap_or("client");
-            let (mut project, db, id) = {
-                let w = app
-                    .project
-                    .lock()
-                    .map_err(|_| anyhow!("project unavailable"))?;
-                anyhow::ensure!(
-                    build.base == w.project.graph.draft.revision,
-                    "revision conflict"
-                );
-                anyhow::ensure!(w.latest(), "save the draft before releasing it");
-                (w.project.clone(), Arc::clone(&w.db), w.id.clone())
-            };
-            let release = project.output(build.base, mode)?;
-            let changed = release.delta(&build.known);
-            if uri.path() == "/build" {
-                return Ok(json!(changed));
-            }
-            release.pin(&db, &id, build.base, mode)?;
-            let rev = build.base;
-            let host = &app.host;
-            let key = &app.viewer;
-            let suffix = if mode == "client" {
-                String::new()
-            } else {
-                format!("?mode={mode}")
-            };
-            let manifest = release.manifest();
-            let removed: Vec<_> = build
-                .known
-                .keys()
-                .filter(|k| manifest.get(k.as_str()).is_none())
-                .collect();
-            Ok(
-                json!({"revision":rev,"mode":mode,"files":manifest,"changed":changed.keys().collect::<Vec<_>>(),"removed":removed,
-                "previewUrl":app.preview_url(),"reviewUrl":format!("http://{host}/review/{key}/{rev}/{mode}/index.html"),
-                "downloadUrl":format!("http://{host}/download/{key}/{rev}{suffix}")}),
-            )
-        })
-    } else {
-        let bad = |message: &str| {
-            (StatusCode::BAD_REQUEST, Json(json!({"error":message}))).into_response()
-        };
-        let Ok(edit) = serde_json::from_slice::<Value>(&body) else {
-            return bad("invalid JSON");
-        };
-        if uri.path() == "/edit" {
-            let visual = edit.get("target").is_some();
-            if !visual && edit.get("path").is_some() {
-                let (request, mode) = match edit::Request::parse(edit) {
-                    Ok(req) => req,
-                    Err(err) => return bad(&err.to_string()),
-                };
-                return answer(
-                    tokio::task::spawn_blocking(move || app.edit_file(request, mode)).await,
-                );
-            }
-            let allowed = |key: &str| {
-                matches!(key, "base" | "draft" | "dryRun" | "changes")
-                    || (visual && matches!(key, "target" | "path" | "field" | "value" | "scope"))
-            };
-            if !edit["base"].is_u64()
-                || visual == edit.get("changes").is_some()
-                || edit
-                    .as_object()
-                    .is_some_and(|fields| fields.keys().any(|key| !allowed(key)))
-            {
-                return bad("expected path with old/new or edits, or base with changes or target");
-            }
-        }
-        tokio::task::spawn_blocking(move || app.change(uri.path(), edit))
-    };
-    answer(work.await)
 }
 
 fn answer(work: std::result::Result<Result<Value>, tokio::task::JoinError>) -> Response {
@@ -1059,24 +701,23 @@ async fn document(app: &App) -> Html<Bytes> {
     )
 }
 
-fn preview() -> Router {
+fn preview(router: Router) -> Router {
     const JS: [(header::HeaderName, &str); 2] = [
         (header::CONTENT_TYPE, "text/javascript"),
         (header::CACHE_CONTROL, "no-store"),
     ];
-    Router::new()
+    router
         .route(
             "/connect",
             get(|| async { Html(include_str!("../web/connect.html")) }),
         )
         .route(
-            "/v1/connect",
+            "/v2/connect",
             post(access::connect)
                 .delete(access::disconnect)
                 .layer(DefaultBodyLimit::max(128)),
         )
-        .route("/v1/state", get(api))
-        .route("/v1/{operation}", post(api))
+        .merge(control::routes())
         .route(
             "/",
             get(|Extension(app): Extension<Shared>| async move {
@@ -1125,26 +766,8 @@ fn preview() -> Router {
         .route("/site/{*name}", get(site_file))
         .route("/actions/{key}/{id}", get(actions))
         .route("/mapped/{key}/{rev}", get(mapped))
-        .route("/check", post(agent))
-        .route("/page", post(agent))
-        .route("/verify", post(agent))
-        .route("/locate", post(agent))
-        .route("/preview", post(agent))
-        .route("/inspect", post(agent))
-        .route("/files", post(agent))
-        .route("/edit", post(agent))
-        .route("/save", post(agent))
-        .route("/restore", post(agent))
-        .route("/diff", post(agent))
-        .route("/release", post(agent))
-        .route("/comments", post(agent))
-        .route("/source", post(agent))
-        .route("/source.zip", get(agent))
         .route("/review/{key}/{rev}/{mode}/{*name}", get(review))
         .route("/download/{key}/{base}", get(download))
-        .route("/bundle", post(agent))
-        .route("/build", post(agent))
-        .route("/state", get(agent))
         .fallback(get(
             |Extension(app): Extension<Shared>, uri: Uri| async move {
                 asset(&app, uri.path().trim_start_matches('/'))
@@ -1174,11 +797,14 @@ fn listen(start: impl FnOnce(String, String) -> Result<(Router, Option<Shared>)>
         .max_blocking_threads(8)
         .enable_all()
         .build()?;
-    println!(
-        "{}",
-        json!({"url":format!("http://{host}/"),"token":token,
-        "previewUrl":app.as_ref().map(|a|a.preview_url()),"error":app.as_ref().and_then(|a|a.status().error.clone())})
-    );
+    let mut credentials = json!({"url":format!("http://{host}/"),"token":token});
+    if let Some(app) = app {
+        credentials["agentToken"] = json!(app.agent_token);
+        credentials["sourceToken"] = json!(app.source_token);
+        credentials["previewUrl"] = json!(app.preview_url());
+        credentials["error"] = json!(app.status().error);
+    }
+    println!("{credentials}");
     runtime.block_on(async move {
         axum::serve(tokio::net::TcpListener::from_std(listener)?, router).await
     })?;
@@ -1203,7 +829,10 @@ pub fn serve(project: Project, storage: Storage) -> Result<()> {
     let (workspace, error) = local(project, storage)?;
     listen(|host, token| {
         let app = App::new(workspace, host, &token, None, error)?;
-        Ok((preview().layer(Extension(Arc::clone(&app))), Some(app)))
+        Ok((
+            preview(Router::new()).layer(Extension(Arc::clone(&app))),
+            Some(app),
+        ))
     })
 }
 
@@ -1299,6 +928,7 @@ async fn create(
         Value::Null
     };
     let preview_url = app.preview_url();
+    let credentials = json!({"id":id,"directory":directory,"url":format!("http://{host}/"),"token":secret,"previewUrl":preview_url,"agentToken":app.agent_token,"sourceToken":app.source_token});
     {
         let mut sessions = pool.sessions.lock().map_err(|_| unavailable)?;
         if sessions.contains_key(&id) {
@@ -1319,9 +949,7 @@ async fn create(
             eprintln!("workspace: {err}");
         }
     });
-    Ok(Json(
-        json!({"id":id,"directory":directory,"url":format!("http://{host}/"),"token":secret,"previewUrl":preview_url}),
-    ))
+    Ok(Json(credentials))
 }
 
 async fn remove(
@@ -1358,14 +986,12 @@ pub fn pool(template: Project) -> Result<()> {
             bearer: format!("Bearer {token}"),
             template,
             payload,
-            router: preview(),
+            router: preview(Router::new()),
             sessions: Mutex::default(),
         });
         let router = Router::new()
-            .route("/v1/workspaces", post(create))
-            .route("/v1/workspaces/{id}", delete(remove))
-            .route("/workspaces", post(create))
-            .route("/workspaces/{id}", delete(remove))
+            .route("/v2/workspaces", post(create))
+            .route("/v2/workspaces/{id}", delete(remove))
             .with_state(pool);
         Ok((router, None))
     })

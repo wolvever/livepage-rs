@@ -162,6 +162,17 @@ impl Release {
         Ok(())
     }
 
+    pub fn index(db: &Database, id: &str, rev: u64, mode: &str) -> Result<Index> {
+        let manifest: String = lock(db)?
+            .query_row(
+                "SELECT manifest FROM pins WHERE id=? AND rev=? AND mode=?",
+                params![id, rev, mode],
+                |r| r.get(0),
+            )
+            .map_err(|_| anyhow::anyhow!("unknown build ID"))?;
+        Ok(serde_json::from_str(&manifest)?)
+    }
+
     pub fn pinned(
         db: &Database,
         id: &str,

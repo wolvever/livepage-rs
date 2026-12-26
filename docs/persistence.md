@@ -80,7 +80,7 @@ node scripts/bench-cold.mjs 5
 node scripts/bench-start.mjs . - - react --api
 node scripts/bench-start.mjs . - - react --immediate
 export LIVEPAGE_BROWSER=chrome
-livepage warm "$APP" src/main.tsx
+livepage serve "$APP" --entry src/main.tsx --prepare --json
 node scripts/bench-pool.mjs "$APP" src/main.tsx "$MODULE" "$HEADING" 1000
 node scripts/bench-pool.mjs "$APP" src/main.tsx "$MODULE" "$HEADING" 1000 --files
 ```

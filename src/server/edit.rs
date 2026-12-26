@@ -31,6 +31,8 @@ pub(super) struct Request {
 
 #[derive(PartialEq)]
 pub(super) enum Mode {
+    Source,
+    Watcher,
     Save,
     Draft,
     DryRun,

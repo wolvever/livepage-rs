@@ -1,3 +1,4 @@
+import {request,rpc,asset} from './http.mjs';
 import {test} from 'node:test';
 import {once} from 'node:events';
 import {spawn} from 'node:child_process';
@@ -21,54 +22,50 @@ async function fixture(t,entry='main.ts',source=original){
   const path=join(root,entry);
   await writeFile(path,source);
   const start=async(mode='serve',overrides={})=>{
-    const child=spawn(bin,[mode,root,entry],{stdio:['ignore','pipe','inherit'],env:{...process.env,...overrides,LIVEPAGE_STORE:join(dir,'store')}});
+    const child=spawn(bin,['serve',root,'--entry',entry,...(mode==='pool'?['--template']:[])],{stdio:['ignore','pipe','inherit'],env:{...process.env,...overrides,LIVEPAGE_STORE:join(dir,'store')}});
     const stop=async signal=>{if(child.exitCode==null&&!child.killed){child.kill(signal);await once(child,'exit')}};
     stops.push(stop);
     return {...JSON.parse((await once(child.stdout,'data',{signal:AbortSignal.timeout(15000)}))[0]),stop};
   };
   return {root,path,start};
 }
-async function rpc(w,name,input) {
-  const r=await fetch(w.url+name,{method:input?'POST':'GET',headers:{authorization:'Bearer '+w.token},body:input&&JSON.stringify(input)});
-  const body=await r.text();
-  if(!r.ok) throw Error(r.status+' '+body);
-  return JSON.parse(body);
-}
-const replace=(w,base,find,replace)=>rpc(w,'edit',{base,changes:{'main.ts':{find,replace}}});
+const replace=(w,base,find,replace)=>rpc(w,'editor/draft',{base,changes:{'main.ts':{find,replace}}});
 for(const mode of ['serve','pool'])test(mode+' persists complete changes only and restores checkpoints',async t=>{
   const {start,path}=await fixture(t);
   const first=await start(mode);
   const a=mode==='pool'?await rpc(first,'workspaces',{id:'one'}):first;
   const edit={path:'main.ts',old:'template',new:'saved'};
-  const result=await rpc(a,'edit',edit);
+  const result=await rpc(a,'PATCH source',edit);
   assert.equal(result.savedRevision,1);
   const disk=await readFile(path,'utf8');
   assert.equal(disk,mode==='pool'?original:original.replace('template','saved'));
-  const draft=await rpc(a,'edit',{base:1,changes:{'main.ts':{append:'/*temp',tail:'*/'}}});
+  const draft=await rpc(a,'editor/draft',{base:1,changes:{'main.ts':{append:'/*temp',tail:'*/'}}});
   assert.equal(draft.savedRevision,1);
-  await assert.rejects(rpc(a,'edit',{...edit,old:'saved',new:'wrong'}),/open tail/);
+  const pending={...edit,old:'saved',new:'wrong'};
+  await assert.rejects(rpc(a,'PATCH source',pending),/finish or discard the current draft/);
+  await assert.rejects(rpc(a,'editor/draft',pending),/open tail/);
   assert.equal(await readFile(path,'utf8'),disk);
   await first.stop();
   const second=await start(mode);
   const b=mode==='pool'?await rpc(second,'workspaces',{id:'one'}):second;
-  assert.equal((await rpc(b,'inspect',{path:'main.ts'})).source,original.replace('template','saved'));
-  assert.equal((await rpc(b,'state')).revision,1);
+  assert.equal((await rpc(b,'GET source',{path:'main.ts'})).source,original.replace('template','saved'));
+  assert.equal((await rpc(b,'preview')).revision,1);
   if(mode==='pool'){
     const c=await rpc(second,'workspaces',{});
-    assert.equal((await rpc(c,'inspect',{path:'main.ts'})).source,original);
+    assert.equal((await rpc(c,'GET source',{path:'main.ts'})).source,original);
     await assert.rejects(rpc(second,'workspaces',{id:'one'}),/409/);
   }
-  assert.equal((await rpc(b,'restore',{base:1,revision:0})).savedRevision,2);
-  assert.equal((await rpc(b,'inspect',{path:'main.ts'})).source,original);
-  await rpc(b,'restore',{base:2,revision:1});
-  assert.equal((await rpc(b,'inspect',{path:'main.ts'})).source,original.replace('template','saved'));
-  const broken=await rpc(b,'edit',{base:3,changes:{'main.ts':'export default ('}});
+  assert.equal((await rpc(b,'DELETE editor/draft',{base:1,revision:0})).savedRevision,2);
+  assert.equal((await rpc(b,'GET source',{path:'main.ts'})).source,original);
+  await rpc(b,'DELETE editor/draft',{base:2,revision:1});
+  assert.equal((await rpc(b,'GET source',{path:'main.ts'})).source,original.replace('template','saved'));
+  const broken=await rpc(b,'editor/draft',{base:3,changes:{'main.ts':'export default ('}});
   assert(broken.error);
   assert.equal(broken.savedRevision,3);
-  const temp=await rpc(b,'edit',{base:4,draft:true,changes:{'main.ts':original}});
+  const temp=await rpc(b,'editor/draft',{base:4,draft:true,changes:{'main.ts':original}});
   assert.equal(temp.savedRevision,3);
-  assert.equal((await rpc(b,'diff',{base:5})).changes['main.ts'],original);
-  assert.equal((await rpc(b,'save',{base:5})).savedRevision,5);
+  assert.equal((await rpc(b,'GET editor/draft')).changes['main.ts'],original);
+  assert.equal((await rpc(b,'PUT editor/draft',{base:5})).savedRevision,5);
 });
 
 for(const [entry,source] of [
@@ -84,23 +81,23 @@ for(const [entry,source] of [
   await page.goto(app.previewUrl);
   await page.getByText('B',{exact:true}).waitFor({timeout:5000});
   const selector='main button:nth-child(2)';
-  const located=await rpc(app,'verify',{base:0,action:'locate',selector});
+  const located=await rpc(app,'editor/actions',{base:0,action:'locate',selector});
   assert.equal(located.error,undefined);
   assert.equal(located.target.path,entry);
   const change={base:0,target:located.target,field:'text',value:'Updated'};
-  const diff=await rpc(app,'edit',{...change,dryRun:true});
+  const diff=await rpc(app,'editor/draft',{...change,dryRun:true});
   assert.equal(diff.changes[entry],source.replace('>B<','>Updated<'));
   assert.equal(await readFile(path,'utf8'),source);
-  const saved=await rpc(app,'edit',change);
+  const saved=await rpc(app,'editor/draft',change);
   assert.equal(saved.savedRevision,1);
-  await assert.rejects(rpc(app,'edit',{...change,base:1}),/409/);
+  await assert.rejects(rpc(app,'editor/draft',{...change,base:1}),/409/);
   await page.getByText('Updated',{exact:true}).waitFor({timeout:5000});
-  assert.equal((await rpc(app,'verify',{base:1,selector,expect:'Updated'})).text,'Updated');
-  assert.equal((await rpc(app,'source',{base:1})).files[entry],diff.changes[entry]);
+  assert.equal((await rpc(app,'editor/actions',{base:1,selector,expect:'Updated'})).text,'Updated');
+  assert.equal((await rpc(app,'GET source',{path:entry})).source,diff.changes[entry]);
   const errors=[];
   page.on('pageerror',e=>errors.push(e.message));
   for(const mode of ['static','hydrate','chunks']){
-    const build=await rpc(app,'release',{base:1,mode});
+    const build=await rpc(app,'build',{base:1,mode});
     const text=await (await fetch(build.reviewUrl)).text();
     if(mode!=='chunks')assert.match(text,/Updated/);
     if(mode==='static')assert.doesNotMatch(text,/<script/);
@@ -113,11 +110,11 @@ for(const [entry,source] of [
 test('conditional attributes and repeated elements require explicit scope',async t=>{
   const {start}=await fixture(t,'App.tsx','export default function App(){return <main>{[true,false].map(a=><button className={a?"yes":"no"}>Test</button>)}</main>}');
   const app=await start();
-  const {target}=await rpc(app,'locate',{base:0,path:'App.tsx',tag:'button'});
+  const {target}=await rpc(app,'editor/targets',{base:0,path:'App.tsx',tag:'button'});
   const change={base:0,target,field:'text',value:'Hello'};
-  await assert.rejects(rpc(app,'edit',change),/Shared element/);
-  await assert.rejects(rpc(app,'edit',{...change,scope:'all',field:'class'}),/Dynamic/);
-  assert.equal((await rpc(app,'state')).revision,0);
+  await assert.rejects(rpc(app,'editor/draft',change),/Shared element/);
+  await assert.rejects(rpc(app,'editor/draft',{...change,scope:'all',field:'class'}),/Dynamic/);
+  assert.equal((await rpc(app,'preview')).revision,0);
 });
 
 test('HTML directory, nested text and linked scripts',async t=>{
@@ -134,26 +131,26 @@ test('HTML directory, nested text and linked scripts',async t=>{
   const frame=page.frameLocator('iframe');
   await frame.getByText('A',{exact:true}).waitFor({timeout:5000});
   const selector='main button:nth-child(2)';
-  const {target,error}=await rpc(app,'verify',{base:0,action:'locate',selector});
+  const {target,error}=await rpc(app,'editor/actions',{base:0,action:'locate',selector});
   assert.equal(error,undefined);
-  const saved=await rpc(app,'edit',{base:0,target,field:'text',value:'Revised'});
+  const saved=await rpc(app,'editor/draft',{base:0,target,field:'text',value:'Revised'});
   assert.equal(saved.savedRevision,1);
   await frame.locator('button').filter({hasText:'iconRevised'}).waitFor({timeout:5000});
   assert.equal(await readFile(path,'utf8'),source.replace('>B<','>Revised<'));
   assert.equal(await frame.locator('body').evaluate(el=>el.ownerDocument.defaultView.runs),1);
   const changed = 'window.runs=sessionStorage.runs=Number(sessionStorage.runs??0)+1;document.body.dataset.updated="yes"';
-  const updated=await rpc(app,'edit',{base:1,changes:{'page.js':changed}});
+  const updated=await rpc(app,'editor/draft',{base:1,changes:{'page.js':changed}});
   assert.equal(updated.savedRevision,2);
   await frame.locator('body[data-updated]').waitFor({timeout:5000});
   assert.equal(await frame.locator('body').evaluate(el=>el.ownerDocument.defaultView.runs),2);
-  const empty=await rpc(app,'edit',{base:2,changes:{'index.html':''}});
+  const empty=await rpc(app,'editor/draft',{base:2,changes:{'index.html':''}});
   assert.equal(empty.savedRevision,2);
   assert.match(empty.error,/empty HTML/);
   assert.equal(await readFile(path,'utf8'),source.replace('>B<','>Revised<'));
-  const restored=await rpc(app,'restore',{base:3});
+  const restored=await rpc(app,'DELETE editor/draft',{base:3});
   await frame.locator('a').click();
   await frame.getByText('Second').waitFor({timeout:5000});
-  const build=await rpc(app,'release',{base:restored.savedRevision});
+  const build=await rpc(app,'build',{base:restored.savedRevision,manifest:true});
   assert.deepEqual(Object.keys(build.files).sort(),['index.html','page.js','two.html']);
 });
 
@@ -177,11 +174,11 @@ test('verify viewer isolation, click, and hydration for React and Vue',async t=>
       await new Promise(resolve=>setTimeout(resolve,20));
     }
     assert.equal(viewers.length,2);
-    await assert.rejects(rpc(app,'verify',{base:0,selector:'button'}),/select one viewer/);
-    const first=await rpc(app,'verify',{base:0,viewer:viewers[0],selector:'button',action:'click',expect:'1'});
+    await assert.rejects(rpc(app,'editor/actions',{base:0,selector:'button'}),/select one viewer/);
+    const first=await rpc(app,'editor/actions',{base:0,viewer:viewers[0],selector:'button',action:'click',expect:'1'});
     assert.equal(first.text,'1');
-    assert.equal((await rpc(app,'verify',{base:0,viewer:viewers[1],selector:'button'})).text,'0');
-    const {reviewUrl}=await rpc(app,'release',{base:0,mode:'hydrate'});
+    assert.equal((await rpc(app,'editor/actions',{base:0,viewer:viewers[1],selector:'button'})).text,'0');
+    const {reviewUrl}=await rpc(app,'build',{base:0,mode:'hydrate'});
     const errors=[];
     page.on('console',m=>{if(/hydration|mismatch/i.test(m.text()))errors.push(m.text())});
     page.on('pageerror',e=>errors.push(e.message));
@@ -199,15 +196,15 @@ test('pool restores additions and tombstones without template files in storage',
   const admin=await start('pool');
   const w=await rpc(admin,'workspaces',{});
   const changes={'old.ts':null,'new.ts':'export const value=42'};
-  await rpc(w,'edit',{base:0,changes});
+  await rpc(w,'editor/draft',{base:0,changes});
   await admin.stop();
   const resumed=await rpc(await start('pool'),'workspaces',{id:w.id});
-  assert.deepEqual((await rpc(resumed,'inspect',{})).files.sort(),['main.ts','new.ts']);
-  const source=await rpc(resumed,'source',{base:1});
-  assert.equal(source.files['new.ts'],changes['new.ts']);
+  assert.deepEqual((await rpc(resumed,'GET source',{})).files.sort(),['main.ts','new.ts']);
+  const source=await rpc(resumed,'GET source',{path:'new.ts'});
+  assert.equal(source.source,changes['new.ts']);
   assert.equal(await readFile(join(root,'old.ts'),'utf8'),'export const removeMe=1');
-  await rpc(resumed,'restore',{base:1,revision:0});
-  assert.deepEqual((await rpc(resumed,'inspect',{})).files.sort(),['main.ts','old.ts']);
+  await rpc(resumed,'DELETE editor/draft',{base:1,revision:0});
+  assert.deepEqual((await rpc(resumed,'GET source',{})).files.sort(),['main.ts','old.ts']);
 });
 
 for(const direct of [false,true])test('first '+(direct?'direct':'API')+' checkpoint survives SIGKILL and supports undo',async t=>{
@@ -216,21 +213,21 @@ for(const direct of [false,true])test('first '+(direct?'direct':'API')+' checkpo
   const app=await start();
   if(direct){
     await writeFile(path,changed);
-    await until(async()=> (await rpc(app,'state')).savedRevision>0);
+    await until(async()=> (await rpc(app,'preview')).savedRevision>0);
   }else{
-    const draft=await rpc(app,'edit',{base:0,draft:true,changes:{'main.ts':changed,'sub/new.ts':'export const n=1'}});
+    const draft=await rpc(app,'editor/draft',{base:0,draft:true,changes:{'main.ts':changed,'sub/new.ts':'export const n=1'}});
     assert.equal(draft.savedRevision,0);
     assert.equal(await readFile(path,'utf8'),original);
-    assert.equal((await rpc(app,'save',{base:draft.revision})).savedRevision,1);
+    assert.equal((await rpc(app,'PUT editor/draft',{base:draft.revision})).savedRevision,1);
   }
   await app.stop('SIGKILL');
   const next=await start();
-  const {revision,savedRevision}=await rpc(next,'state');
+  const {revision,savedRevision}=await rpc(next,'preview');
   assert(revision>0);
   assert.equal(savedRevision,revision);
   assert.equal(await readFile(path,'utf8'),changed);
   if(!direct)assert.equal(await readFile(join(root,'sub/new.ts'),'utf8'),'export const n=1');
-  await rpc(next,'restore',{base:revision,revision:0});
+  await rpc(next,'DELETE editor/draft',{base:revision,revision:0});
   assert.equal(await readFile(path,'utf8'),original);
   if(!direct)await assert.rejects(readFile(join(root,'sub/new.ts')),{code:'ENOENT'});
 });
@@ -240,14 +237,14 @@ test('no partial writes, no symlink writes and no persisted invalid drafts',asyn
   await symlink(path,join(root,'other.ts'));
   const app=await start();
   const changes={'main.ts':original.replace('template','unsafe'),'other.ts':'export const x=1'};
-  await assert.rejects(rpc(app,'edit',{base:0,changes}),/symlink/);
-  assert.equal((await rpc(app,'state')).revision,0);
+  await assert.rejects(rpc(app,'editor/draft',{base:0,changes}),/symlink/);
+  assert.equal((await rpc(app,'preview')).revision,0);
   assert.equal(await readFile(path,'utf8'),original);
-  assert.equal((await rpc(app,'edit',{base:0,changes:{'main.ts':original}})).revision,0);
-  const temp=await rpc(app,'edit',{base:0,draft:true,changes:{'main.ts':original.replace('template','testing')}});
+  assert.equal((await rpc(app,'editor/draft',{base:0,changes:{'main.ts':original}})).revision,0);
+  const temp=await rpc(app,'editor/draft',{base:0,draft:true,changes:{'main.ts':original.replace('template','testing')}});
   assert.equal(temp.savedRevision,0);
-  await assert.rejects(rpc(app,'release',{base:1}),/409/);
-  const restored=await rpc(app,'restore',{base:1});
+  await assert.rejects(rpc(app,'build',{base:1}),/409/);
+  const restored=await rpc(app,'DELETE editor/draft',{base:1});
   assert.equal(restored.revision,restored.savedRevision);
   assert.equal(await readFile(path,'utf8'),original);
 });
@@ -259,13 +256,13 @@ test('source download requires the owner and binary public assets survive a pinn
   await writeFile(join(root,'public','icon.png'),bytes);
   await writeFile(join(root,'.env'),'PRIVATE=test');
   const app=await start();
-  assert.equal((await fetch(app.url+'source.zip')).status,401);
-  const download=await fetch(app.url+'source.zip',{headers:{authorization:'Bearer '+app.token}});
+  assert.equal((await fetch(app.url+'v2/editor/source.zip')).status,401);
+  const download=await fetch(app.url+'v2/editor/source.zip',{headers:{authorization:'Bearer '+app.token}});
   assert(download.ok);
   const zip=Buffer.from(await download.arrayBuffer());
   assert(zip.includes('main.ts'));
   assert(!zip.includes('.env'));
-  const build=await rpc(app,'release',{base:0});
+  const build=await rpc(app,'build',{base:0,manifest:true});
   assert.equal(build.files['icon.png'].bytes,bytes.length);
   assert.deepEqual(Buffer.from(await (await fetch(new URL('icon.png',build.reviewUrl))).arrayBuffer()),bytes);
 });
@@ -275,23 +272,22 @@ test('incremental chunks keep unchanged module and dependency hashes',async t=>{
   await writeFile(join(root,'label.ts'),'export const label="Here"');
   const w=await start('pool');
   const app=await rpc(w,'workspaces',{});
-  const build=await rpc(app,'release',{base:0,mode:'chunks'});
-  await rpc(app,'edit',{base:0,changes:{'label.ts':{find:'Here',replace:'There'}}});
-  const known=Object.fromEntries(Object.entries(build.files).map(([key,v])=>[key,v.hash]));
-  const diff=await rpc(app,'build',{base:1,mode:'chunks',known});
-  assert.equal(Object.keys(diff).length,1);
-  assert.match(Object.values(diff)[0],/There/);
+  const build=await rpc(app,'build',{base:0,mode:'chunks'});
+  await rpc(app,'editor/draft',{base:0,changes:{'label.ts':{find:'Here',replace:'There'}}});
+  const diff=await rpc(app,'build',{base:1,mode:'chunks',since:build.id});
+  assert.equal(diff.changed.length,1);
+  assert.match(await asset(diff,diff.changed[0]),/There/);
 });
 
 test('invalid unused modules stay drafts until the batch is complete',async t=>{
   const {start,path}=await fixture(t);
   const app=await start();
   const changed=original.replace('template','new');
-  const draft=await rpc(app,'edit',{base:0,changes:{'main.ts':changed,'InProgress.tsx':'export default () => <div>'}});
+  const draft=await rpc(app,'editor/draft',{base:0,changes:{'main.ts':changed,'InProgress.tsx':'export default () => <div>'}});
   assert(draft.error);
   assert.equal(draft.savedRevision,0);
   assert.equal(await readFile(path,'utf8'),original);
-  const done=await rpc(app,'edit',{base:draft.revision,changes:{'InProgress.tsx':{append:'ok</div>'}}});
+  const done=await rpc(app,'editor/draft',{base:draft.revision,changes:{'InProgress.tsx':{append:'ok</div>'}}});
   assert.equal(done.savedRevision,2);
   assert.equal(await readFile(path,'utf8'),changed);
 });
@@ -299,32 +295,32 @@ test('invalid unused modules stay drafts until the batch is complete',async t=>{
 test('stream discard does not write placeholder bytes and save survives a second restart',async t=>{
   const {start,path}=await fixture(t);
   const a=await start();
-  const draft=await rpc(a,'edit',{base:0,changes:{'main.ts':{append:'/*open',tail:'*/'}}});
-  await assert.rejects(rpc(a,'save',{base:draft.revision}),/incomplete/);
+  const draft=await rpc(a,'editor/draft',{base:0,changes:{'main.ts':{append:'/*open',tail:'*/'}}});
+  await assert.rejects(rpc(a,'PUT editor/draft',{base:draft.revision}),/incomplete/);
   assert.equal(await readFile(path,'utf8'),original);
   await a.stop();
   const b=await start();
-  assert.equal((await rpc(b,'state')).revision,0);
+  assert.equal((await rpc(b,'preview')).revision,0);
   assert.equal((await replace(b,0,'template','final')).savedRevision,1);
   await b.stop();
   const c=await start();
-  assert.equal((await rpc(c,'state')).savedRevision,1);
-  assert.equal((await rpc(c,'inspect',{path:'main.ts'})).source,original.replace('template','final'));
+  assert.equal((await rpc(c,'preview')).savedRevision,1);
+  assert.equal((await rpc(c,'GET source',{path:'main.ts'})).source,original.replace('template','final'));
 });
 
 test('review comments and pinned bytes survive closing and reopening a workspace',async t=>{
   const {start}=await fixture(t);
   const admin=await start('pool');
   const a=await rpc(admin,'workspaces',{});
-  const built=await rpc(a,'release',{base:0});
+  const built=await rpc(a,'build',{base:0});
   const archive=Buffer.from(await (await fetch(built.downloadUrl)).arrayBuffer());
   const comment={text:'Keep the first version',route:'/',viewport:{width:800,height:600}};
-  await rpc(a,'comments',{base:0,comment});
+  await rpc(a,'editor/comments',{base:0,comment});
   await replace(a,0,'template','later');
   await admin.stop();
   const b=await rpc(await start('pool'),'workspaces',{id:a.id});
-  assert.equal((await rpc(b,'state')).savedRevision,1);
-  assert.deepEqual((await rpc(b,'comments',{base:0})).comments,[comment]);
+  assert.equal((await rpc(b,'preview')).savedRevision,1);
+  assert.deepEqual((await rpc(b,'editor/comments',{base:0})).comments,[comment]);
   const key=new URL(b.previewUrl).searchParams.get('preview');
   const reopened=await fetch(b.url+'download/'+key+'/0');
   assert.equal(reopened.status,200);
@@ -347,17 +343,17 @@ for(const mode of ['pool','serve'])test(mode+' watches direct writes, recovers f
   const file=join(dir,'main.ts');
   assert.equal(await readFile(file,'utf8'),original);
   await writeFile(file,'export default (');
-  await until(async()=>!!(await rpc(w,'state')).error);
+  await until(async()=>!!(await rpc(w,'preview')).error);
   await writeFile(file,original.replace('template','disk'));
-  await until(async()=> (await rpc(w,'state')).savedRevision===2);
-  assert.match((await rpc(w,'inspect',{path:'main.ts'})).source,/disk/);
+  await until(async()=> (await rpc(w,'preview')).savedRevision===2);
+  assert.match((await rpc(w,'GET source',{path:'main.ts'})).source,/disk/);
   await replace(w,2,'disk','api');
   assert.match(await readFile(file,'utf8'),/api/);
   await new Promise(resolve=>setTimeout(resolve,250));
-  assert.equal((await rpc(w,'state')).revision,3);
+  assert.equal((await rpc(w,'preview')).revision,3);
   if(mode==='pool'){
     assert.equal(await readFile(path,'utf8'),original);
-    await assert.rejects(rpc(w,'files',{paths:['../escape.ts']}),/409/);
+    await assert.rejects(rpc(w,'PUT editor/files',{paths:['../escape.ts']}),/409/);
     const second=await rpc(host,'workspaces',{files:['main.ts']});
     assert.equal(await readFile(join(second.directory,'main.ts'),'utf8'),original);
   }
@@ -369,11 +365,11 @@ test('page reports asynchronous errors and inspects the active viewer without lo
     setTimeout(()=>console.error('late error'),10);
   }`);
   const w=await rpc(await start('pool'),'workspaces',{});
-  const inspected=await rpc(w,'page',{selector:'h1',expect:'Viewer'});
+  const inspected=await rpc(w,'preview',{selector:'h1',expect:'Viewer'});
   assert.equal(inspected.text,'Viewer');
   assert.equal(inspected.ok,false);
   assert(inspected.issues.includes('late error'));
-  await until(async()=>(await rpc(w,'state')).clients===0);
+  await until(async()=>(await rpc(w,'preview')).clients===0);
   const {chromium}=await import('playwright-core');
   const browser=await chromium.launch({channel:'chrome'});
   t.after(()=>browser.close());
@@ -383,11 +379,11 @@ test('page reports asynchronous errors and inspects the active viewer without lo
   await page.goto(w.previewUrl);
   await page.getByText('Viewer',{exact:true}).waitFor();
   assert(!requests.includes('/template.json'));
-  const view=await rpc(w,'page',{base:0,waitMs:60});
+  const view=await rpc(w,'preview',{selector:'body',base:0,waitMs:60});
   assert.equal(view.controls[0].label,'Increment');
   assert(view.viewer);
   assert(view.issues.includes('late error'));
-  await assert.rejects(rpc(w,'page',{base:1}),/409/);
+  await assert.rejects(rpc(w,'preview',{base:1}),/409/);
 });
 
 test('checker uses the saved overlay, filters rules and keeps tool failures visible',async t=>{
@@ -406,62 +402,59 @@ process.exitCode=1;`);
   const host=await start('pool',{PATH:tools+':'+process.env.PATH});
   const w=await rpc(host,'workspaces',{});
   await replace(w,0,'template','changed');
-  const result=await rpc(w,'check',{base:1,ignore:['one']});
+  const result=await rpc(w,'lint',{base:1,ignore:['one']});
   assert.equal(result.summary.filtered,1);
   assert.equal(result.issues[0].rule,'two');
   assert.equal(result.issues[0].column,2);
   assert.match(result.issues[0].excerpt,/changed/);
   assert.equal(result.ok,false);
-  assert((await rpc(w,'check',{ignore:['one','two']})).ok);
+  assert((await rpc(w,'lint',{ignore:['one','two']})).ok);
   await mkdir(join(root,'config'));
   await writeFile(join(root,'config','rule.yml'),'id: one');
-  const custom=await rpc(w,'check',{config:{'ast-grep':'config/rule.yml'}});
+  const custom=await rpc(w,'lint',{config:{'ast-grep':'config/rule.yml'}});
   assert.equal(custom.run[0]?.config,'config/rule.yml');
-  assert.equal((await rpc(w,'check',{config:{missing:'config/rule.yml'}})).failures[0].tool,'missing');
-  const failed=await rpc(w,'check',{tools:['eslint'],config:{eslint:'absent.js'}});
+  assert.equal((await rpc(w,'lint',{config:{missing:'config/rule.yml'}})).failures[0].tool,'missing');
+  const failed=await rpc(w,'lint',{tools:['eslint'],config:{eslint:'absent.js'}});
   assert.equal(failed.ok,false);
   assert.equal(failed.failures.length,1);
-  await rpc(w,'edit',{base:1,draft:true,changes:{'main.ts':original}});
-  await assert.rejects(rpc(w,'check',{}),/save a complete/);
+  await rpc(w,'editor/draft',{base:1,draft:true,changes:{'main.ts':original}});
+  await assert.rejects(rpc(w,'lint',{}),/save a complete/);
 });
 
 test('Chrome page inspection starts clean and reports missing application resources',async t=>{
   const {start}=await fixture(t);
   const w=await start('serve',{LIVEPAGE_BROWSER:'chrome'});
-  const first=await rpc(w,'page',{expect:'template',waitMs:250});
+  const first=await rpc(w,'preview',{expect:'template',waitMs:250});
   assert.deepEqual(first.issues,[]);
   assert.equal(first.ok,true);
-  await rpc(w,'edit',{base:0,changes:{'main.ts':original+";fetch('/missing.json')"}});
-  const next=await rpc(w,'page',{base:1,waitMs:250});
+  await rpc(w,'editor/draft',{base:0,changes:{'main.ts':original+";fetch('/missing.json')"}});
+  const next=await rpc(w,'preview',{selector:'body',base:1,waitMs:250});
   assert.equal(next.ok,false);
   assert(next.issues.includes('404 /missing.json'));
 });
 
-test('v1 separates pool, workspace and browser credentials and pins exports to a revision',async t=>{
+test('v2 separates pool, workspace and browser credentials and pins exports to a revision',async t=>{
   const {start}=await fixture(t);
   const admin=await start('pool');
-  const call=(app,name,body,token=app.token)=>fetch(app.url+'v1/'+name,{
-    method:body?'POST':'GET',headers:{authorization:'Bearer '+token,'content-type':'application/json'},
-    body:body?JSON.stringify(body):undefined,
-  });
+  const call=(app,name,body,token=app.token)=>request({...app,token},name,body??{});
   const a=await (await call(admin,'workspaces',{})).json();
   const b=await (await call(admin,'workspaces',{})).json();
-  const invitation=await (await call(a,'pair',{})).json();
+  const invitation=await (await call(a,'viewers',{})).json();
   for(const key of [admin.token,b.token,invitation.viewer,new URL(invitation.url).hash.slice(1)]){
-    assert.equal((await call(a,'state',null,key)).status,401);
+    assert.equal((await call(a,'preview',null,key)).status,401);
   }
   assert.equal((await call(admin,'workspaces',{},a.token)).status,401);
-  const draft=await (await call(a,'edit',{base:0,draft:true,changes:{'main.ts':original.replace('template','updated')}})).json();
+  const draft=await (await call(a,'editor/draft',{base:0,draft:true,changes:{'main.ts':original.replace('template','updated')}})).json();
   assert.equal(draft.savedRevision,0);
-  assert.equal((await call(a,'bundle',{base:1})).status,409);
-  assert.equal((await (await call(a,'save',{base:1})).json()).savedRevision,1);
+  assert.equal((await call(a,'build',{base:1})).status,409);
+  assert.equal((await (await call(a,'PUT editor/draft',{base:1})).json()).savedRevision,1);
   const release=await (await call(a,'build',{base:1})).json();
   assert.equal(release.revision,1);
-  assert.equal((await call(a,'bundle',{base:0})).status,409);
-  const output=await call(a,'bundle',{base:1});
+  assert.equal((await call(a,'build',{base:0})).status,409);
+  const output=await request(a,'build',{base:1},{accept:'application/zip'});
   assert.equal(output.headers.get('content-type'),'application/zip');
   assert(Buffer.from(await output.arrayBuffer()).includes('updated'));
-  assert.equal((await (await call(b,'state')).json()).revision,0);
+  assert.equal((await (await call(b,'preview')).json()).revision,0);
 });
 
 test('cached previews mount without waiting for the first socket response',async t=>{
@@ -491,5 +484,5 @@ test('one browser inspects a batch with a fresh context for each preview',async 
   assert.equal((await closed)[0],0);
   const rows=text.trim().split('\n').map(JSON.parse);
   assert.deepEqual(rows.map(r=>r.text),['fresh','fresh']);
-  await until(async()=>(await rpc(w,'state')).clients===0);
+  await until(async()=>(await rpc(w,'preview')).clients===0);
 });

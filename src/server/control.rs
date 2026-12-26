@@ -1,0 +1,538 @@
+use super::*;
+use crate::interface::{Build, Lint, Preview, Read};
+use axum::{http::Method, routing::put};
+use tokio::{task::spawn_blocking, time::Instant};
+
+pub(super) fn routes() -> Router {
+    Router::new()
+        .route("/v2/preview", post(preview))
+        .route("/v2/lint", post(lint))
+        .route("/v2/build", post(build))
+        .route("/v2/source", get(read).patch(replace))
+        .route(
+            "/v2/viewers",
+            post(
+                |Extension(app): Extension<Shared>, Json(_): Json<Value>| async move {
+                    access::pair(&app)
+                },
+            ),
+        )
+        .route("/v2/viewers/{id}", delete(access::unpair))
+        .route(
+            "/v2/editor/draft",
+            post(editor).put(editor).delete(editor).get(diff),
+        )
+        .route("/v2/editor/targets", post(editor))
+        .route("/v2/editor/actions", post(editor))
+        .route("/v2/editor/files", put(editor))
+        .route("/v2/editor/comments", post(editor))
+        .route("/v2/editor/source.zip", get(source_archive))
+}
+
+fn bad(msg: &str) -> Response {
+    (StatusCode::BAD_REQUEST, Json(json!({"error":msg}))).into_response()
+}
+fn conflict(msg: &str) -> Response {
+    (StatusCode::CONFLICT, Json(json!({"error":msg}))).into_response()
+}
+fn stale(app: &App, base: u64) -> Response {
+    let s = app.status();
+    (StatusCode::CONFLICT,Json(json!({"code":"stale_revision","error":format!("Expected r{base}, found r{}. Run livepage preview.",s.revision),
+        "base":base,"revision":s.revision,"savedRevision":s.saved}))).into_response()
+}
+
+async fn read(Extension(app): Extension<Shared>, uri: Uri) -> Response {
+    let mut input = json!({});
+    for (key, value) in form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes()) {
+        if input.get(key.as_ref()).is_some() {
+            return bad("duplicate source parameter");
+        }
+        input[key.as_ref()] = if key == "offset" {
+            let Ok(offset) = value.parse::<usize>() else {
+                return bad("invalid offset");
+            };
+            json!(offset)
+        } else {
+            json!(value)
+        };
+    }
+    let Ok(q) = serde_json::from_value::<Read>(input) else {
+        return bad("expected path and optional offset");
+    };
+    answer(
+        spawn_blocking(move || {
+            app.project
+                .lock()
+                .map_err(|_| anyhow!("project unavailable"))?
+                .project
+                .inspect(q.path.as_deref(), q.offset.unwrap_or_default())
+        })
+        .await,
+    )
+}
+
+async fn replace(Extension(app): Extension<Shared>, Json(input): Json<Value>) -> Response {
+    if input.get("draft").is_some() || input.get("dryRun").is_some() {
+        return bad("use the editor for drafts");
+    }
+    let (req, _) = match edit::Request::parse(input) {
+        Ok(v) => v,
+        Err(e) => return bad(&e.to_string()),
+    };
+    answer(spawn_blocking(move || app.edit_file(req, edit::Mode::Source)).await)
+}
+
+async fn preview(Extension(app): Extension<Shared>, Json(input): Json<Value>) -> Response {
+    let Ok(q) = Preview::deserialize(&input) else {
+        return bad("invalid preview parameters");
+    };
+    let shot = q.screenshot == Some(true);
+    if shot && q.viewer.is_some() {
+        return bad("screenshots require fresh Chrome. Omit viewer");
+    }
+    let inspect = shot
+        || q.selector.is_some()
+        || q.viewer.is_some()
+        || q.expect.is_some()
+        || q.route.is_some();
+    let wait = q
+        .wait_ms
+        .unwrap_or(if q.after.is_some() || q.expect.is_some() {
+            2000
+        } else {
+            0
+        });
+    if wait > 5000 {
+        return bad("waitMs exceeds 5000");
+    }
+    let deadline = Instant::now() + Duration::from_millis(wait);
+    let mut base = q.base;
+    if let Some(after) = &q.after {
+        if !valid_name(&after.path)
+            || after.sha256.len() != 64
+            || !after.sha256.bytes().all(|c| c.is_ascii_hexdigit())
+        {
+            return bad("after requires a source path and SHA-256");
+        }
+        // Subscribe before reading. Recheck only on a new revision, even with many viewers.
+        let mut seen = None;
+        loop {
+            let changed = app.changed.notified();
+            let rev = app.status().revision;
+            if seen != Some(rev) {
+                let handle = Arc::clone(&app);
+                let path = after.path.clone();
+                let snapshot = spawn_blocking(move || {
+                    let (revision, source) = {
+                        let w = handle.project.lock().ok()?;
+                        let d = &w.project.graph.draft;
+                        (d.revision, d.shared_text(&path)?)
+                    };
+                    Some((revision, crate::project::sha256(&source)))
+                })
+                .await;
+                if let Ok(Some((revision, hash))) = snapshot
+                    && hash.eq_ignore_ascii_case(&after.sha256)
+                {
+                    if let Some(expected) = base
+                        && revision != expected
+                    {
+                        return stale(&app, expected);
+                    }
+                    base = Some(revision);
+                    break;
+                }
+                seen = Some(rev);
+            }
+            if tokio::time::timeout_at(deadline, changed).await.is_err() {
+                return conflict("file hash did not reach the preview before the deadline");
+            }
+        }
+    }
+    // An empty project can receive its first file while the assertion is pending.
+    if q.expect.is_some() && base.is_none() {
+        loop {
+            let changed = app.changed.notified();
+            if !app.status().waiting || tokio::time::timeout_at(deadline, changed).await.is_err() {
+                break;
+            }
+        }
+    }
+    let mut query = input;
+    loop {
+        let live = app.status().clients > 0;
+        let receipt = if (!inspect && q.after.is_none())
+            || (live && !shot && (q.after.is_some() || q.expect.is_some()))
+        {
+            deadline.saturating_duration_since(Instant::now())
+        } else {
+            Duration::ZERO
+        };
+        let summary = app.preview(receipt).await;
+        if let Some(base) = base
+            && summary["revision"] != base
+        {
+            return stale(&app, base);
+        }
+        if !inspect {
+            return Json(summary).into_response();
+        }
+        let revision = summary["revision"].as_u64().unwrap_or_default();
+        query["base"] = json!(revision);
+        if q.expect.is_some() {
+            query["waitMs"] = json!(
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+            );
+        }
+        if base.is_some() || q.expect.is_none() {
+            return examine(app, query, Some(summary)).await;
+        }
+        // An unpinned assertion follows edits that arrived while the tab was waiting.
+        let result = examine(Arc::clone(&app), query, Some(summary)).await;
+        if app.status().revision == revision || Instant::now() >= deadline {
+            return result;
+        }
+        query = json!(q);
+    }
+}
+
+async fn lint(Extension(app): Extension<Shared>, Json(input): Json<Value>) -> Response {
+    let Ok(q) = Lint::deserialize(&input) else {
+        return bad("invalid lint parameters");
+    };
+    if q.severity
+        .as_deref()
+        .is_some_and(|s| !matches!(s, "all" | "warning" | "error"))
+    {
+        return bad("invalid lint severity");
+    }
+    examine(app, json!(q), None).await
+}
+async fn examine(app: Shared, mut query: Value, summary: Option<Value>) -> Response {
+    let (revision, saved, error) = {
+        let status = app.status();
+        if status.waiting {
+            return Json(json!({"ok":false,"error":"waiting for index.html, App.tsx or App.vue","revision":status.revision})).into_response();
+        }
+        (status.revision, status.saved, status.error.clone())
+    };
+    if let Some(base) = query["base"].as_u64()
+        && base != revision
+    {
+        return stale(&app, base);
+    }
+    if let Some(error) = error {
+        return Json(json!({"ok":false,"error":error,"revision":revision,"savedRevision":saved}))
+            .into_response();
+    }
+    query["base"] = json!(revision);
+    let result = if summary.is_some() {
+        let live = app.viewers.lock().is_ok_and(|v| !v.is_empty());
+        if query["screenshot"] != true && (live || query.get("viewer").is_some()) {
+            query["action"] = json!("page");
+            verify(&app, query).await
+        } else {
+            let url = app.preview_url();
+            tokio::task::spawn_blocking(move || {
+                crate::diagnostics::page(&json!({"url":url,"query":query}))
+            })
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|r| r)
+        }
+    } else {
+        let handle = Arc::clone(&app);
+        tokio::task::spawn_blocking(move || {
+            let (root, overlay) = {
+                let w = handle
+                    .project
+                    .lock()
+                    .map_err(|_| anyhow!("project unavailable"))?;
+                anyhow::ensure!(
+                    w.latest() && w.saved == revision,
+                    "save a complete revision before linting"
+                );
+                (
+                    w.project.root.to_owned(),
+                    (w.pool && w.saved != 0).then(|| w.project.clone()),
+                )
+            };
+            crate::diagnostics::check(&root, overlay.as_ref(), &query)
+        })
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|r| r)
+    };
+    match result {
+        Ok(mut value)
+            if app.status().revision == revision
+                && value.get("revision").is_none_or(|v| v == revision) =>
+        {
+            value["revision"] = json!(revision);
+            value["savedRevision"] = json!(saved);
+            if let Some(mut summary) = summary {
+                for key in ["url", "ready", "clients", "viewers", "heading"] {
+                    value[key] = summary[key].take();
+                }
+                if value["png"].is_string() {
+                    value["browserSession"] = json!("fresh");
+                }
+            }
+            Json(value).into_response()
+        }
+        Ok(_) => stale(&app, revision),
+        Err(e) => conflict(&e.to_string()),
+    }
+}
+
+async fn build(
+    Extension(app): Extension<Shared>,
+    headers: HeaderMap,
+    Json(input): Json<Value>,
+) -> Response {
+    let zip = headers
+        .get(header::ACCEPT)
+        .is_some_and(|s| s == "application/zip");
+    if zip {
+        if !input.as_object().is_some_and(|o| {
+            o.keys()
+                .all(|k| matches!(k.as_str(), "base" | "baseUrl" | "vite" | "web"))
+        }) || input.get("base").is_some_and(|b| !b.is_u64())
+            || input
+                .get("baseUrl")
+                .is_some_and(|v| !(v.is_null() || v.is_string()))
+            || ["web", "vite"]
+                .iter()
+                .any(|k| input.get(*k).is_some_and(|v| !v.is_boolean()))
+        {
+            return bad("invalid archive options");
+        }
+        let work = spawn_blocking(move || -> Result<Vec<u8>> {
+            let mut project = {
+                let w = app
+                    .project
+                    .lock()
+                    .map_err(|_| anyhow!("project unavailable"))?;
+                if let Some(error) = &app.status().error {
+                    anyhow::bail!("{error}")
+                }
+                anyhow::ensure!(
+                    w.latest()
+                        && !w.project.waiting
+                        && input.get("base").is_none_or(|v| v == w.saved),
+                    "save a complete entry before building"
+                );
+                w.project.clone()
+            };
+            crate::bundle::archive(&mut project, &input)
+        })
+        .await;
+        return match work {
+            Ok(Ok(bytes)) => ([(header::CONTENT_TYPE, "application/zip")], bytes).into_response(),
+            Ok(Err(e)) => conflict(&e.to_string()),
+            Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        };
+    }
+    let Ok(q) = Build::deserialize(&input) else {
+        return bad("expected optional base, mode and since");
+    };
+    let rev = app.status().revision;
+    if let Some(base) = q.base
+        && base != rev
+    {
+        return stale(&app, base);
+    }
+    answer(spawn_blocking(move || build_manifest(&app, q, rev)).await)
+}
+
+fn build_manifest(app: &App, q: Build, rev: u64) -> Result<Value> {
+    let mode = q.mode.as_deref().unwrap_or("client");
+    anyhow::ensure!(
+        matches!(
+            mode,
+            "client" | "static" | "hydrate" | "chunks" | "web" | "vite"
+        ),
+        "unknown build mode"
+    );
+    let (mut project, db, id) = {
+        let w = app
+            .project
+            .lock()
+            .map_err(|_| anyhow!("project unavailable"))?;
+        anyhow::ensure!(rev == w.project.graph.draft.revision, "revision conflict");
+        anyhow::ensure!(
+            w.latest() && !w.project.waiting,
+            "save a complete entry before building"
+        );
+        (w.project.clone(), Arc::clone(&w.db), w.id.clone())
+    };
+    // A receipt belongs to one workspace session and output mode. Read only its hashes.
+    let key = &app.viewer;
+    let prefix = format!("{}-{mode}-", &blake3::hash(key.as_bytes()).to_hex()[..16]);
+    let known = if let Some(since) = q.since {
+        let previous = since
+            .strip_prefix(&prefix)
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| anyhow!("unknown build ID for this session and mode"))?;
+        Release::index(&db, &id, previous, mode)?
+    } else {
+        BTreeMap::new()
+    };
+    let release = project.output(rev, mode)?;
+    release.pin(&db, &id, rev, mode)?;
+    let changed = release.delta(&known);
+    let removed: Vec<_> = known.keys().filter(|k| release.hash(k).is_err()).collect();
+    let host = &app.host;
+    let suffix = if mode == "client" {
+        String::new()
+    } else {
+        format!("?mode={mode}")
+    };
+    let mut value = json!({"revision":rev,"mode":mode,"id":format!("{prefix}{rev}"),
+            "changed":changed.keys().collect::<Vec<_>>(),"removed":removed,
+            "previewUrl":app.preview_url(),"reviewUrl":format!("http://{host}/review/{key}/{rev}/{mode}/index.html"),
+            "downloadUrl":format!("http://{host}/download/{key}/{rev}{suffix}")});
+    if q.manifest == Some(true) {
+        value["files"] = release.manifest();
+    }
+    Ok(value)
+}
+
+async fn diff(Extension(app): Extension<Shared>) -> Response {
+    answer(
+        spawn_blocking(move || {
+            let w = app
+                .project
+                .lock()
+                .map_err(|_| anyhow!("project unavailable"))?;
+            w.changes(w.project.graph.draft.revision)
+        })
+        .await,
+    )
+}
+
+async fn editor(
+    Extension(app): Extension<Shared>,
+    method: Method,
+    uri: Uri,
+    Json(input): Json<Value>,
+) -> Response {
+    let route = uri.path();
+    if route == "/v2/editor/files" {
+        #[derive(Deserialize)]
+        struct Files {
+            paths: Vec<String>,
+        }
+        let Ok(files) = serde_json::from_value::<Files>(input) else {
+            return bad("expected paths");
+        };
+        return answer(spawn_blocking(move || app.files(&files.paths)).await);
+    }
+    if route == "/v2/editor/draft"
+        && method == Method::POST
+        && input.get("target").is_none()
+        && input.get("path").is_some()
+    {
+        let (req, mode) = match edit::Request::parse(input) {
+            Ok(v) => v,
+            Err(e) => return bad(&e.to_string()),
+        };
+        return answer(spawn_blocking(move || app.edit_file(req, mode)).await);
+    }
+    if !input["base"].is_u64() {
+        return bad("missing base revision");
+    }
+    if route == "/v2/editor/actions" {
+        return match verify(&app, input).await {
+            Ok(value) => Json(value).into_response(),
+            Err(e) => conflict(&e.to_string()),
+        };
+    }
+    if route == "/v2/editor/comments" {
+        return answer(spawn_blocking(move || comments(&app, input)).await);
+    }
+    let op = match (route, method) {
+        ("/v2/editor/targets", _) => EditorOp::Locate,
+        (_, Method::PUT) => EditorOp::Save,
+        (_, Method::DELETE) => EditorOp::Restore,
+        _ => {
+            let visual = input.get("target").is_some();
+            let allowed = |key: &str| {
+                matches!(key, "base" | "draft" | "dryRun" | "changes")
+                    || (visual && matches!(key, "target" | "path" | "field" | "value" | "scope"))
+            };
+            if visual == input.get("changes").is_some()
+                || input
+                    .as_object()
+                    .is_some_and(|o| o.keys().any(|k| !allowed(k)))
+            {
+                return bad("expected base with changes or target");
+            }
+            EditorOp::Apply
+        }
+    };
+    answer(spawn_blocking(move || app.change(op, input)).await)
+}
+fn comments(app: &App, input: Value) -> Result<Value> {
+    let rev = input["base"]
+        .as_u64()
+        .ok_or_else(|| anyhow!("missing base"))?;
+    let workspace = app
+        .project
+        .lock()
+        .map_err(|_| anyhow!("project unavailable"))?;
+    let conn = store::lock(&workspace.db)?;
+    let id = &workspace.id;
+    anyhow::ensure!(
+        conn.prepare("SELECT 1 FROM pins WHERE id=? AND rev=?")?
+            .exists(rusqlite::params![id, rev])?,
+        "build a review first"
+    );
+    if let Some(comment) = input.get("comment") {
+        anyhow::ensure!(
+            comment["text"]
+                .as_str()
+                .is_some_and(|text| !text.trim().is_empty())
+                && comment.to_string().len() <= 1 << 20,
+            "invalid comment"
+        );
+        conn.execute(
+            "INSERT INTO notes VALUES(?,?,?)",
+            rusqlite::params![id, rev, comment.to_string()],
+        )?;
+    }
+    let mut stmt = conn.prepare("SELECT body FROM notes WHERE id=? AND rev=? ORDER BY rowid")?;
+    let mut notes = Vec::new();
+    for row in stmt.query_map(rusqlite::params![id, rev], |r| r.get::<_, String>(0))? {
+        notes.push(serde_json::from_str::<Value>(&row?)?);
+    }
+    Ok(json!({"revision":rev,"comments":notes}))
+}
+async fn source_archive(Extension(app): Extension<Shared>) -> Response {
+    let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+        let w = app
+            .project
+            .lock()
+            .map_err(|_| anyhow!("project unavailable"))?;
+        anyhow::ensure!(w.saved == w.project.graph.draft.revision, "unsaved draft");
+        Release::new(w.project.sources(), None).archive()
+    })
+    .await;
+    match bytes {
+        Ok(Ok(bytes)) => (
+            [
+                (header::CONTENT_TYPE, "application/zip"),
+                (
+                    header::CONTENT_DISPOSITION,
+                    "attachment; filename=source.zip",
+                ),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        _ => StatusCode::CONFLICT.into_response(),
+    }
+}

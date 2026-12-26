@@ -9,11 +9,11 @@ import {resolve} from 'node:path';
 
 const bin = resolve(process.env.CARGO_TARGET_DIR ?? 'target', 'release/livepage');
 const fixture=await exampleCopy('examples/react');
-const server = spawn(bin,['serve',fixture.root,'App.tsx'], {stdio:['ignore','pipe','inherit']});
+const server = spawn(bin,['serve',fixture.root,'--entry','App.tsx'], {stdio:['ignore','pipe','inherit']});
 let agent, browser;
 try {
-  const {url, token} = JSON.parse((await once(server.stdout,'data'))[0]);
-  agent = spawn(bin,['mcp'],{env:{LIVEPAGE_URL:url,LIVEPAGE_TOKEN:token},stdio:['pipe','pipe','inherit']});
+  const {url, sourceToken} = JSON.parse((await once(server.stdout,'data'))[0]);
+  agent = spawn(bin,['mcp','--source'],{env:{LIVEPAGE_URL:url,LIVEPAGE_TOKEN:sourceToken},stdio:['pipe','pipe','inherit']});
   const lines = createInterface({input:agent.stdout})[Symbol.asyncIterator]();
   let seq = 0;
   async function rpc(method,params) {
@@ -39,9 +39,9 @@ try {
     times.sort((a,b)=>a-b);
     console.log(JSON.stringify({name,n:times.length,p50Ms:+times[24].toFixed(3),p95Ms:+times[47].toFixed(3)}));
   }
-  const {entry} = await call('inspect');
-  await measure('inspect', async () => assert((await call('inspect',{path:entry})).source.includes('React preview')));
-  let {revision:base, sha256} = await call('inspect',{path:entry});
+  const {entry} = await call('read');
+  await measure('read', async () => assert((await call('read',{path:entry})).source.includes('React preview')));
+  let {revision:base, sha256} = await call('read',{path:entry});
   let find = 'React preview';
   async function edit(replace) {
     const state = await call('edit',{path:entry, old:find, new:replace, if_sha256:sha256});
@@ -61,23 +61,22 @@ try {
     const receipt = await call('preview',{waitMs:2000});
     assert(receipt.ready && receipt.heading === find);
   });
-  const built = await call('build',{base});
+  const built = await call('build',{base,manifest:true});
   assert.equal(Object.keys(built.files).length,4);
   await measure('downloadZip', async () => {
     const response = await fetch(built.downloadUrl);
     assert.equal(response.status,200);
     assert((await response.arrayBuffer()).byteLength > built.files['vendor.js'].bytes);
   });
-  const hashes = files => Object.fromEntries(Object.entries(files).map(([name,a]) => [name,a.hash]));
-  let known = hashes(built.files);
+  let since=built.id;
   await measure('unchangedBuild',async () => {
-    assert.deepEqual((await call('build',{base,known})).changed, []);
+    assert.deepEqual((await call('build',{base,since})).changed, []);
   });
   await measure('editAndBuild',async i => {
     await edit('Build ' + i);
-    const result = await call('build',{base,known});
+    const result = await call('build',{base,since,manifest:true});
     assert.deepEqual(result.changed, ['app.js']);
-    known = hashes(result.files);
+    since = result.id;
     if (i === 49) {
       const sizes = Object.values(result.files).map(f=>f.bytes);
       console.log(JSON.stringify({staticBytes:sizes.reduce((a,b)=>a+b,0),changedBytes:result.files['app.js'].bytes}));

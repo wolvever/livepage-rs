@@ -5,35 +5,35 @@ Use a trusted project with its dependencies installed. The examples assume the r
 ## Prepare the template
 
 ```sh
-livepage warm /path/to/starter src/main.tsx
-livepage pool /path/to/starter src/main.tsx
+livepage serve /path/to/starter --entry src/main.tsx --prepare --json
+livepage serve /path/to/starter --entry src/main.tsx --template
 ```
 
-Run `warm` when you receive a template. It compiles reachable source files and prepares the dependency bundle and CSS. Use the same entry for each run. Pin dependencies with a lockfile. A second `warm` reports the modules reused and the status of each asset. Make the template read-only after preparation. A pool can also start without a snapshot. In that case it builds shared output in memory once.
+Run `serve --prepare` when you receive a template. It compiles reachable source files and prepares the dependency bundle and CSS. Use the same entry for each run. Pin dependencies with a lockfile. A second `serve --prepare` reports the modules reused and the status of each asset. Make the template read-only after preparation. A pool can also start without a snapshot. In that case it builds shared output in memory once.
 
-The first Tailwind 3 pass records CSS rules and their positions in the cascade. Rust can insert common spacing, text and layout utilities, including supported whole pixel values such as `text-[37px]`. This works after the Node worker has exited. Each workspace starts with the template CSS. Removing a class can leave its original template rule in the stylesheet. Private additions stay local to the workspace. Unsupported candidates, changed stylesheets and configurations that use a prefix or global `important` still use the installed compiler. Use `warm ROOT ENTRY --refresh` and restart the service when a configuration depends on files or environment values outside the tracked inputs.
+The first Tailwind 3 pass records CSS rules and their positions in the cascade. Rust can insert common spacing, text and layout utilities, including supported whole pixel values such as `text-[37px]`. This works after the Node worker has exited. Each workspace starts with the template CSS. Removing a class can leave its original template rule in the stylesheet. Private additions stay local to the workspace. Unsupported candidates, changed stylesheets and configurations that use a prefix or global `important` still use the installed compiler. Use `serve ROOT --entry ENTRY --prepare --refresh` and restart the service when a configuration depends on files or environment values outside the tracked inputs.
 
 ## Edit files with any local editor
 
 For a normal checkout, start `livepage dev ROOT` and write files in the source tree. No edit request is needed. For an entry under `src/`, keep editable sources there. Save a complete file in one rename when possible. A watcher can see intermediate writes.
 
-In a pool, request a writable directory when creating the workspace. This example uses the administrator URL and token printed by `pool`.
+In a pool, request a writable directory when creating the workspace. This example uses the administrator URL and token printed by `serve --template`.
 
 ```sh
 workspace=$(curl -fsS -H "Authorization: Bearer $ADMIN_TOKEN" \
-  -d '{"files":["src/App.tsx"]}' "${ADMIN_URL}workspaces")
+  -d '{"files":["src/App.tsx"]}' "${ADMIN_URL}v2/workspaces")
 export LIVEPAGE_URL=$(echo "$workspace" | jq -r .url)
-export LIVEPAGE_TOKEN=$(echo "$workspace" | jq -r .token)
+export LIVEPAGE_TOKEN=$(echo "$workspace" | jq -r .agentToken)
 dir=$(echo "$workspace" | jq -r .directory)
 "$EDITOR" "$dir/src/App.tsx"
-livepage state --json
+livepage preview --json
 ```
 
-The directory holds only the files requested and files you create. Imports still resolve against the shared template. To expose another existing file, send `{"paths":["src/Card.tsx"]}` to `POST /v1/files` or the MCP `files` tool. For an existing pool session, this also works if you omitted `files` at creation. An empty list requests an empty directory for new files.
+The directory holds only the files requested and files you create. Imports still resolve against the shared template. To expose another existing file, send `{"paths":["src/Card.tsx"]}` to `PUT /v2/editor/files` with the workspace owner token. For an existing pool session, this also works if you omitted `files` at creation. An empty list requests an empty directory for new files.
 
 A successful compile saves the workspace overlay. In a local checkout the browser can display a disk edit while Livepage writes the history. Check that `savedRevision` has advanced before relying on that checkpoint. The pool commits a completed edit before sending the patch. During a syntax error the invalid bytes are still in the editor's file and the previous page stays visible. Correct the file to resume. Normal workspace closure removes its private directory. Reopen by ID and request paths again to recreate the files from saved state. Abrupt termination can leave temporary directories in the store.
 
-For atomic batches, concurrent clients or an incomplete stream, use the [revisioned edit API](../README.md#agent-api). Complete API edits also update exposed files. Finish or discard a streaming draft before changing its files on disk. Use `draft:true` or a temporary tail to keep intermediate edits in memory.
+For atomic batches, concurrent clients or an incomplete stream, use the [revisioned edit API](api.md#editor). Complete API edits also update exposed files. Finish or discard a streaming draft before changing its files on disk. Use `draft:true` or a temporary tail to keep intermediate edits in memory.
 
 ## Check source code
 
@@ -41,8 +41,8 @@ For atomic batches, concurrent clients or an incomplete stream, use the [revisio
 livepage lint /path/to/starter
 livepage lint /path/to/starter --tool eslint --config eslint=eslint.config.mjs \
   --path src/App.tsx --ignore eslint:no-console --severity error --limit 20
-livepage lint '{"tools":["biome","typescript"],"path":"src/App.tsx","ignore":["TS6133"]}'
-livepage lint '{"tools":["ast-grep"],"config":{"ast-grep":".rules/example.yml"}}'
+livepage lint src/App.tsx --tool biome --tool typescript --ignore TS6133
+livepage lint --tool ast-grep --config ast-grep=.rules/example.yml
 ```
 
 Use `lint ROOT` for a project. It checks disk files when no session is running. Add `--json` for full diagnostics. The command exits with a failure if errors remain or a tool failed. The workspace tool checks the saved revision. A changed pool workspace uses a temporary source tree for the duration of the check and shares the installed dependencies. This work runs on demand. Run it after completing a change.
@@ -63,16 +63,15 @@ Binaries come from the project's `node_modules/.bin` first, then `PATH`. Install
 ## Inspect the rendered page
 
 ```sh
-livepage page
-livepage page '{"selector":"h1","expect":"Dashboard","waitMs":250}'
+livepage preview body
+livepage preview h1 --expect Dashboard --wait 250
 livepage preview --json
-livepage screenshot heading.png --selector h1
-livepage verify '{"base":1,"action":"click","selector":"#open","after":"h2","expect":"Details"}'
+livepage preview h1 --screenshot heading.png
 ```
 
-`page` reuses an open `previewUrl` viewer. When multiple viewers are open, select a `viewer` from `preview`. With no viewer the server starts a temporary browser at the preview URL and closes it after inspection. `verify` actions require an open viewer. Pass `base` to check a specific revision. A concurrent revision change returns HTTP 409.
+A DOM query reuses an open `previewUrl` viewer. When several viewers are open, select a viewer ID from `preview --json` with `--viewer ID`. With no viewer the server opens a temporary browser and closes it after inspection. Interactive actions require the [owner API](api.md#editor) and a connected viewer. Include `base` for a specific revision. A concurrent revision change can return HTTP 409.
 
-The report includes the route, title, matching count, first match's text, bounds, visibility and computed styles, up to 40 controls, and recent errors. Text is limited to 4,096 characters. `expect` tests for a substring in this text. `route` checks the current pathname. The temporary browser also records HTTP error responses. `waitMs` adds up to two seconds for asynchronous work. Inspect `ok` in the JSON from `livepage page --json`. The MCP response marks failures with `isError`.
+The report includes the route, title, matching count, first match's text, bounds, visibility and computed styles, up to 40 controls, and recent errors. Text is limited to 4,096 characters. `expect` tests for a substring in this text. `route` checks the current pathname. The temporary browser also records HTTP error responses. `waitMs` allows up to five seconds for asynchronous work. Inspect `ok` in the JSON from `livepage preview body --json`. The MCP response marks failures with `isError`.
 
 Install the smaller Chromium shell from the checkout to use it for DOM inspections.
 
@@ -80,7 +79,7 @@ Install the smaller Chromium shell from the checkout to use it for DOM inspectio
 node node_modules/playwright-core/cli.js install chromium --only-shell
 ```
 
-If the shell is missing, the default uses installed Google Chrome. Set `LIVEPAGE_BROWSER=chrome` on the **service** for animation or frame-dependent checks. Use `LIVEPAGE_BROWSER=shell` to require the smaller browser. An existing viewer uses no additional browser process. The HTTP calls are authenticated POST requests to `/files`, `/check` and `/page` with the same JSON as the CLI and MCP tools.
+If the shell is missing, the default uses installed Google Chrome. Set `LIVEPAGE_BROWSER=chrome` on the **service** for animation or frame-dependent checks. Use `LIVEPAGE_BROWSER=shell` to require the smaller browser. An existing viewer uses no additional browser process. See [HTTP calls and MCP inputs](api.md#three-operations).
 
 ## v1 CPU and memory with 1,000 workspaces
 
@@ -111,7 +110,7 @@ CPU measures cumulative process time between connecting the clients and finishin
 
 All 12,000 saved edits across the 12 trials survived restart. All unfinished drafts disappeared. Direct writes exposed 62 intermediate revisions across 3,000 saves. Each first valid patch contained the intended heading. A temporary file followed by an atomic rename avoids exposing a partial write.
 
-Reproduce with [the pool commands](../README.md#checks). The script uses v1 by default. Pass `--legacy` as the final argument to measure the earlier binary. Verify the warm command reports 40 reused modules plus CSS and npm cache hits for this fixture.
+Use the [pool commands](../README.md#checks) for v2. Use the matching historical client to reproduce the v1 measurements.
 
 ## CPU and memory with 1,000 workspaces
 

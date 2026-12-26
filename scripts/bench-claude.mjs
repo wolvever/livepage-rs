@@ -22,20 +22,20 @@ const tasks = [
   ['edit','react','App.tsx','Change only the heading to "Green meadow" with a targeted edit.'],
   ['preview','vue','App.vue','Change only the heading to "Ocean view". Wait for the browser receipt and report the rendered heading.'],
   ['download','dom','main.ts','Build the current revision. Return the preview and ZIP download URLs.'],
-  ['incremental','react','App.tsx','Build, then change only the heading to "Final version". Build again with the previous filename-to-hash map as known. List the changed files.'],
+  ['incremental','react','App.tsx','Build, then change only the heading to "Final version". Build again with the previous build ID as since. List the changed files.'],
 ];
-const config = {command:bin,args:['mcp'],type:'stdio',env:{ANTHROPIC_API_KEY:'',ANTHROPIC_AUTH_TOKEN:''}};
+const config = {command:bin,args:['mcp','--source'],type:'stdio',env:{ANTHROPIC_API_KEY:'',ANTHROPIC_AUTH_TOKEN:''}};
 
 async function benchmark([name,example,entry,task], browser) {
   const dir = await mkdtemp(join(tmpdir(),'livepage-claude-'));
   const local = {HOME:dir, CLAUDE_CONFIG_DIR:join(dir,'.claude'), PATH:process.env.PATH, TMPDIR:dir,
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC:'1', DISABLE_AUTOUPDATER:'1'};
   const fixture=await exampleCopy('examples/'+example);
-  const server = spawn(bin,['serve',fixture.root,entry],{env:local,stdio:['ignore','pipe','inherit']});
+  const server = spawn(bin,['serve',fixture.root,'--entry',entry],{env:local,stdio:['ignore','pipe','inherit']});
   let page;
   try {
     const [data] = await once(server.stdout,'data',{signal:AbortSignal.timeout(60000)});
-    const {token,url,previewUrl,error} = JSON.parse(data);
+    const {sourceToken:token,url,previewUrl,error} = JSON.parse(data);
     assert.equal(error,null);
     const env = {...local,LIVEPAGE_TOKEN:token,LIVEPAGE_URL:url};
     const options = {cwd:dir, env,timeout:120000,maxBuffer:8<<20};
@@ -52,7 +52,7 @@ async function benchmark([name,example,entry,task], browser) {
     const file = join(dir,'mcp.json');
     await writeFile(file,JSON.stringify({mcpServers:{livepage:config}}),{mode:0o600});
     const api = async (path,body) => {
-      const res = await fetch(url+path,{method:body?'POST':'GET',body:body && JSON.stringify(body),
+      const res = await fetch(url+'v2/'+path,{method:body?'POST':'GET',body:body && JSON.stringify(body),
         headers:{authorization:'Bearer '+token,'content-type':'application/json'}});
       assert(res.ok);
       return res.json();
@@ -61,7 +61,7 @@ async function benchmark([name,example,entry,task], browser) {
     await page.route('**/*',r=>new URL(r.request().url()).origin===new URL(url).origin?r.continue():r.abort());
     await page.goto(previewUrl);
     await page.locator('h1').waitFor();
-    const before = await api('release',{base:0});
+    const before = await api('build',{base:0});
     const start = performance.now();
     const {stdout} = await run('claude',['-p','Use only the livepage MCP tools. '+task,'--bare',
       '--strict-mcp-config','--mcp-config',file,'--tools','','--allowedTools','mcp__livepage__*',
@@ -75,7 +75,7 @@ async function benchmark([name,example,entry,task], browser) {
     const state = await api('preview',{waitMs:3000});
     assert(state.ready);
     if (name==='inspect') {
-      assert(tools.includes('inspect') && result.result.includes(entry) && result.result.includes('React preview'));
+      assert(tools.includes('read') && result.result.includes(entry) && result.result.includes('React preview'));
       assert.equal(state.revision,0);
     } else if (name==='download') {
       assert(tools.includes('build') && result.result.includes(before.downloadUrl) && result.result.includes(previewUrl));
@@ -87,9 +87,8 @@ async function benchmark([name,example,entry,task], browser) {
       if (name==='preview') assert(tools.includes('preview'));
       if (name==='incremental') {
         assert(tools.filter(t=>t==='build').length>=2);
-        const known = Object.fromEntries(Object.entries(before.files).map(([f,v])=>[f,v.hash]));
-        assert.deepEqual(calls.findLast(c=>c.name.endsWith('__build')).input.known,known);
-        assert.deepEqual(Object.keys(await api('build',{base:state.revision,known})),['app.js']);
+        assert.equal(calls.findLast(c=>c.name.endsWith('__build')).input.since,before.id);
+        assert.deepEqual((await api('build',{base:state.revision,since:before.id})).changed,['app.js']);
       }
     }
     return {name,elapsedMs,modelApiMs:result.duration_api_ms,turns:result.num_turns,

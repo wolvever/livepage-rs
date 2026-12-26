@@ -28,7 +28,7 @@ assert(!api||empty);
 assert(!parallel||empty&&immediate);
 let control,saved;
 async function post(path,data){
-  const req=request(control.url+'v1/'+path,{method:'POST',headers:{authorization:'Bearer '+control.token,'content-type':'application/json'}});
+  const req=request(control.url+'v2/editor/draft',{method:path==='save'?'PUT':'POST',headers:{authorization:'Bearer '+control.token,'content-type':'application/json'}});
   const pending=once(req,'response');
   req.end(JSON.stringify(data));
   const [response]=await pending;
@@ -96,7 +96,7 @@ const cli=args=>JSON.parse(execFileSync(bin,[...args,'--json'],{cwd,encoding:'ut
 const start=parallel?browserStart:now();
 const service=spawn(vite?join(cwd,'node_modules/.bin/vite'):bin,vite?
   [...(built?['preview','--outDir',outDir]:['dev']),'--host','127.0.0.1','--port','0']:
-  api?['serve','.']:[...(built?['preview','--outDir',outDir]:['dev']),'--json'],
+  api?['serve','.']:[...(built?['preview','--dist',outDir]:['dev']),'--json'],
   {cwd,stdio:['ignore','pipe','inherit'],env:{...process.env,NO_COLOR:'1'}});
 async function measure(label,change){
   const done=new Promise(finish=>{active={label,start:now(),finish}});

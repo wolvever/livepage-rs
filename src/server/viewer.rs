@@ -96,7 +96,7 @@ pub(super) async fn verify(app: &Shared, query: Value) -> Result<Value> {
     if let Some(anchor) = result.get("anchor").cloned() {
         let handle = Arc::clone(app);
         let located = tokio::task::spawn_blocking(move || {
-            handle.change("/locate", json!({"base":revision,"target":anchor}))
+            handle.change(EditorOp::Locate, json!({"base":revision,"target":anchor}))
         })
         .await??;
         result["target"] = located["target"].clone();

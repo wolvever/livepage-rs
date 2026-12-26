@@ -2,24 +2,19 @@
 
 Edit a React, Vue, DOM or HTML page as a stream of source changes. Completed agent edits save automatically. Incomplete drafts stay in memory. Use the same Rust module graph to preview it, export a saved revision, or run the editor entirely in a browser.
 
-| Mode | Where edits compile | Output |
-| --- | --- | --- |
-| `warm` | Local Rust process | Prepare a reusable snapshot for one template entry |
-| `dev`, `daemon` | One Rust process | Live URLs for one or more folders, automatic preparation and file watching |
-| `preview` | Rust | Current URL or a local server for built files |
-| `lint` | Project lint and type tools | Short findings or JSON with source lines and rule filters |
-| `pool` | Shared Rust process | Independent agent workspaces on one read-only template |
-| `serve` | Local Rust process | File watcher, agent HTTP API and one WebSocket per viewer |
-| `browser` | Rust compiled to WebAssembly | Static folder with an in-page editor API. The compiler loads on the first edit |
-| `build` | Local Rust process | Static site without the editor, WebAssembly or a live connection |
+Use ordinary file writes in a checkout. Agents need three operations.
+
+| CLI | MCP | HTTP | Result |
+| --- | --- | --- | --- |
+| `livepage preview [CSS]` | `preview` | POST `/v2/preview` | URL, revision and errors. Add a selector for DOM details or request a screenshot |
+| `livepage lint [FILE]` | `lint` | POST `/v2/lint` | Project diagnostics with rule filters |
+| `livepage build` | `build` | POST `/v2/build` | Local files from the CLI. Pinned review and download links from the API |
+
+Run `livepage dev` to start watching and warming a project. Use `dev -d` for background work and `stop` to release a project. The two integration commands are `serve` and `mcp`. **v2 removes the old commands and control routes.** See the [migration guide](docs/migration.md).
 
 **Use trusted code only.** This runs the app in its own top-level page. It provides no execution isolation. Use a separate origin and an isolated process or VM for untrusted projects. Dependency resolution and Tailwind configuration run local code. The editor needs dynamic JavaScript evaluation. Browser exports include source files.
 
 See the [complete API, CLI and framework reference](docs/reference.md) for supported builds, previews and visual edits. See [large checkouts and FULL sync](docs/scale.md) for build, preview, memory and recovery results.
-
-## Attach a browser
-
-Use [the v1 control API](docs/api.md) inside the sandbox. Run `livepage serve ROOT` for an API workspace with automatic entry detection, including an empty folder. For local CLI work, run `livepage daemon .` then `livepage pair --json`. A one-use link connects a Chrome tab to the workspace. Select that tab with `livepage page '{"viewer":"ID","selector":"h1"}'`. The user can disconnect at any time. See [routing a sandbox preview](docs/api.md#across-the-sandbox-boundary) for the HTTPS proxy settings.
 
 ## Try it
 
@@ -38,10 +33,10 @@ To keep the terminal free, start a background process with one or more folders. 
 
 ```sh
 mkdir -p demo
-"$bin" daemon examples/vue demo
-printf '%s\n' '<h1>Welcome</h1>' | "$bin" -C demo edit index.html
-"$bin" -C demo page h1
-"$bin" -C demo screenshot home.png
+"$bin" dev -d examples/vue demo
+printf '%s\n' '<h1>Welcome</h1>' > demo/index.html
+"$bin" -C demo preview h1 --expect Welcome
+"$bin" -C demo preview --screenshot home.png
 "$bin" -C demo build --zip site.zip
 "$bin" stop demo
 "$bin" stop examples/vue
@@ -54,61 +49,47 @@ See [CLI examples, preview timings and Vite support](docs/cli.md) and [file edit
 Install the template dependencies from its lockfile. Warm the same entry you will serve or build. For example, run these commands on a React app.
 
 ```sh
-"$bin" warm /path/to/starter src/main.tsx
-"$bin" serve /path/to/starter src/main.tsx
+"$bin" serve /path/to/starter --entry src/main.tsx --prepare --json
+"$bin" serve /path/to/starter --entry src/main.tsx
 ```
 
-Use the Vue component path, such as `src/App.vue`, for a Vue starter. The first successful `serve`, `build` or `browser` also warms the cache. Run `warm` again to see the reuse counts. A React template with 200 components, an entry and a stylesheet can report
+Use the Vue component path, such as `src/App.vue`, for a Vue starter. The first successful `dev`, `serve` or `build` also warms the cache. Run `serve --prepare --json` again to see the reuse counts. A React template with 200 components, an entry and a stylesheet can report
 
 ```json
 {"compiled":0,"reused":202,"vendor":"hit","tailwind":"hit"}
 ```
 
-Use `pool` below to share one template across workspaces. For a separate standalone installation, include the hidden `.livepage-cache/` directory in the trusted template archive. A normal Git clone omits it. Keep the same relative source paths, tool versions, dependency manifests and lockfile. The cache contains executable project and dependency code. Keep it private to the project. Do not accept snapshots from untrusted sources.
+Use `serve --template` below to share one template across workspaces. For a separate standalone installation, include the hidden `.livepage-cache/` directory in the trusted template archive. A normal Git clone omits it. Keep the same relative source paths, tool versions, dependency manifests and lockfile. The cache contains executable project and dependency code. Keep it private to the project. Do not accept snapshots from untrusted sources.
 
 - Each entry has one snapshot of its reachable modules. Native disk builds and warmup read the entry and follow its imports. They check file contents and resolve imports again. Unrelated source files stay on disk. HTML and editable sessions still scan their source tree. Changed files compile individually. New imports load on demand. Counts include stylesheets.
 - Reuse of the npm bundle requires the same imported symbols and a frozen install. Without a lockfile, only source transforms persist. After editing installed packages or linked dependencies outside the lockfile, delete `.livepage-cache/` and restart.
 - A prepared template includes CSS and a rule index from the installed Tailwind 3 compiler. JSX text edits reuse CSS. Common utilities and supported pixel lengths can update in Rust. Other changes use Tailwind. See [what the cache covers](docs/inspection.md#prepare-the-template).
-- The cache stores the initial disk revision. The server saves completed edits separately. A restart checks saved files. A failed compile leaves the previous snapshot intact. On a missing or damaged snapshot the next successful build replaces it atomically. Normal previews and builds can run without a writable cache. Explicit `warm` reports write errors. Snapshots are limited to 32 MiB per entry.
+- The cache stores the initial disk revision. The server saves completed edits separately. A restart checks saved files. A failed compile leaves the previous snapshot intact. On a missing or damaged snapshot the next successful build replaces it atomically. Normal previews and builds can run without a writable cache. Explicit `serve --prepare` reports write errors. Snapshots are limited to 32 MiB per entry.
 
 ## Share a template across agent workspaces
 
-Use one trusted, immutable directory with installed dependencies. Run `warm` once while the directory is writable. You can then mount it read-only. Start one pool for each template version and entry.
+Start `livepage serve /path/to/starter --template --entry src/main.tsx`. Read the first JSON line privately. Use its `url` and `token` as `ADMIN_URL` and `ADMIN_TOKEN`. Create an independent workspace for each agent.
 
 ```sh
-"$bin" warm /path/to/starter src/main.tsx
-"$bin" pool /path/to/starter src/main.tsx
+curl -fsS -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H 'Content-Type: application/json' -d '{"id":"demo","files":["src/pages/Home.tsx"]}' \
+  "${ADMIN_URL}v2/workspaces"
 ```
 
-The pool prints an administrator URL and token. Use them to create workspaces. Each response contains an `id`, a plain `url`, a `previewUrl` with controls and a separate agent `token`. The examples use jq.
+Use the returned `directory` for direct edits and `previewUrl` to view the result. Omit `files` if the client needs no disk copy. The workspace has its own `url` and credentials. Give a client only the credential it needs. Close the workspace with the pool credential.
 
 ```sh
-workspace=$(curl -fsS -X POST -H "Authorization: Bearer $ADMIN_TOKEN" "${ADMIN_URL}workspaces")
-URL=$(echo "$workspace" | jq -r .url)
-TOKEN=$(echo "$workspace" | jq -r .token)
-ID=$(echo "$workspace" | jq -r .id)
-curl -fsS -H "Authorization: Bearer $TOKEN" "${URL}state"
+curl -fsS -X DELETE -H "Authorization: Bearer $ADMIN_TOKEN" "${ADMIN_URL}v2/workspaces/demo"
 ```
 
-Open the workspace URL to preview it. Use its token for the agent API below. The following request closes the listener and viewers. It drops unfinished drafts and retains saved checkpoints.
-
-```sh
-curl -fsS -X DELETE -H "Authorization: Bearer $ADMIN_TOKEN" "${ADMIN_URL}workspaces/$ID"
-```
-
-Reopen the same workspace after closing it or restarting the pool. Supply the previous ID to the new administrator URL. This returns new credentials and URLs. A new name creates a workspace. An ID already open in the same pool returns 409.
-
-```sh
-curl -fsS -X POST -H "Authorization: Bearer $ADMIN_TOKEN" \
-  -d "$(jq -nc --arg id "$ID" '{id:$id}')" "${ADMIN_URL}workspaces"
-```
+Use the same ID to reopen saved content with fresh credentials. An already open ID returns 409.
 
 The default database is in `.livepage-workspaces` beside the template directory. Set `LIVEPAGE_STORE` to a writable directory if the parent is also read-only. Keep the path, entry and template source fixed to reopen the same history. Changes to the template source select a different database. See [workspace storage and recovery](docs/workspaces.md).
 
 - The pool reads sources and validates the snapshot once at startup. It builds missing output once in memory. It never writes the cache. Each new workspace starts at revision zero and shares the initial sources, compiled modules, npm bundle, CSS and first preview frame. Edits and deletions stay in that workspace. New imports can compile additional files.
 - Each pool uses one embedded SQLite database with WAL and FULL synchronization. See [why SQLite](docs/workspaces.md#why-sqlite).
-- By default a workspace needs no private directory. Supply `files` at creation or call the `files` tool to edit selected files directly. One watcher serves all these directories. All workspaces share the same public `VITE_*` values and one on-demand Node helper. Restart the pool to change the template. Restarting drops unsaved drafts.
-- Startup checks the Tailwind config, lockfile, source and stylesheet inputs. This applies to pools, local previews and exports. If the config reads other files or environment values, run `warm ROOT ENTRY --refresh` when they change. Restart the server after refreshing.
+- By default a workspace needs no private directory. Supply `files` at creation or use `PUT /v2/editor/files` to edit selected files directly. One watcher serves all these directories. All workspaces share the same public `VITE_*` values and one on-demand Node helper. Restart the pool to change the template. Restarting drops unsaved drafts.
+- Startup checks the Tailwind config, lockfile, source and stylesheet inputs. This applies to pools, local previews and exports. If the config reads other files or environment values, run `serve ROOT --entry ENTRY --prepare --refresh` when they change. Restart the server after refreshing.
 - Each workspace uses a loopback port so browser routes can start at `/`. Allow enough file descriptors for one listener per workspace plus live connections. The preview URL and assets are readable by local clients. Tokens protect administration and agent operations. Use one trust boundary per pool.
 
 ## Preview and download
@@ -117,82 +98,15 @@ Open `previewUrl` from `serve` or the workspace creation response. The same page
 
 The default component ZIP contains `index.html`, `app.js`, `vendor.js`, `style.css` and supported public assets. Extract it and open `index.html`, or serve the directory at the site root. Apps with client routes or network services may require an HTTP host. The download link targets one revision. A build or download pins the bytes for that revision. Links remain usable during the session after later edits. An invalid or incomplete draft cannot produce a release. A compile error keeps the last working page on screen.
 
-## CLI and MCP
+## Agents and browsers
 
-Use a project running under `dev` or `daemon`. Run commands from that folder or select it with `-C`. For `serve` or a pool workspace, export its `url` as `LIVEPAGE_URL` and `token` as `LIVEPAGE_TOKEN`. Only IPv4 loopback URLs are accepted. The commands below assume a fresh copy of the React example.
+Run `livepage mcp` in a project with an active dev session. For a private service, set `LIVEPAGE_URL` to the workspace `url` and `LIVEPAGE_TOKEN` to `agentToken`. Keep these values on the control process. Use `sourceToken` and `mcp --source` only when the client needs remote `read` and `edit`. Those tools support exact replacements in existing files. Use your normal file tools to create files.
 
-```sh
-livepage state
-livepage edit App.tsx 'React preview' Hello
-livepage preview '{"waitMs":2000}' --json
-livepage build --outDir dist
-```
+1. Write a file. Call `preview` with `{"selector":"h1","expect":"Welcome"}` to wait for visible text. For an exact disk write, include `after` with its `path` and `sha256`. An empty request reads status without starting a browser.
+2. Run `lint` with `{"ignore":["TS6133"]}` to omit a known rule from the report.
+3. Call `build`. Keep the returned `id`. Send it as `since` on the next build to get changed and removed paths. Request `manifest:true` for hashes and sizes. Use `downloadUrl` to fetch the ZIP.
 
-Use `--json` for complete results. Tools that take JSON also accept `-` for standard input. Start `livepage mcp` from the same folder or use the same workspace environment. With Claude Code, a temporary session can use the absolute path to the binary.
-
-```sh
-claude --strict-mcp-config --mcp-config '{"mcpServers":{"livepage":{"command":"/absolute/path/to/livepage","args":["mcp"]}}}'
-```
-
-See [editing, review and browser checks](docs/workspaces.md) for complete examples. Each MCP server operates on one workspace. Use local file tools and Git for a checkout. MCP and HTTP retain `inspect`, `files` and `diff` to read drafts, expose pool files and compare pending changes without a checkout. Use `check` for lint and `screenshot` for an image. The MCP client can use the workspace credentials without project files.
-
-| Tool | HTTP endpoint | Result |
-| --- | --- | --- |
-| `state` | `GET /state` | Draft and saved revisions, last receipt, error and viewer count |
-| `files` | `POST /files` | Request selected source files in a writable directory for a local editor. |
-| `check` | `POST /check` | Check a saved revision using the project rule files. Return errors, warnings and tool failures. |
-| `page` | `POST /page` | Read rendered text, controls, bounds, styles and runtime errors. Reuse a viewer or start a temporary browser. |
-| `screenshot` | `POST /page` with `screenshot: true` | Fresh Chrome capture. CLI writes a PNG. MCP returns an image. |
-| `build --zip` | `POST /bundle` | ZIP of the current saved revision. Accepts `baseUrl` and `vite`. |
-| `inspect` | `POST /inspect` | Entry, sources and npm packages. With `path`, returns the draft text, full SHA-256 and resolved local imports. Pass `next` back as `offset` for another 16,000 characters. Imports describe `compiledRevision`. |
-| `edit` | `POST /edit` | Use [exact source edits](docs/api.md#exact-source-edits) with `path`, `old`, `new` and optional `if_sha256`. Use `base` for streaming or visual edits. |
-| `preview` | `POST /preview` | Local URL, mounted heading, error and readiness. Optional `waitMs` waits up to 5 seconds for a browser receipt. A client must open the URL. |
-| `build` | `POST /release` | Revision, preview and download URLs, file sizes, BLAKE3 hashes and changed names. A browser is optional. |
-| `locate` | `POST /locate` | Resolve a source path, element tag and index into a precise target. |
-| `verify` | `POST /verify` | Read, select or click an element in a connected preview. |
-| `diff` | `POST /diff` | Compare pending source with the saved checkpoint. |
-| `save` | `POST /save` | Persist an explicit draft after successful compilation. |
-| `restore` | `POST /restore` | Discard a draft or restore a checkpoint. |
-| `source` | `POST /source` | Read editable sources at a saved revision. An authenticated `GET /source.zip` downloads them. |
-| `comments` | `POST /comments` | Read or add feedback at a pinned revision. |
-
-### Incremental output
-
-Builds use the current compiled graph and reuse the release for repeated requests at the same revision. Workspaces share the initial release. ZIPs are generated on demand. The default build emits one `app.js`. Set `mode` to `chunks` for individual modules, `static` for populated HTML with no app script, `hydrate` for interactive prerendering or `vite` to use the installed project bundler.
-
-Keep the hashes of the files you actually have. Pass them as `known` to the build tool to see changed names. To fetch just the changed contents use `POST /build`. For example, after saving the first build and making another edit, set `BASE` to the new revision. This example uses jq.
-
-```sh
-known=$(jq -c '.files | map_values(.hash)' previous-release.json)
-body=$(jq -nc --argjson base "$BASE" --argjson known "$known" '{base:$base,known:$known}')
-curl -fsS -H "Authorization: Bearer $LIVEPAGE_TOKEN" -H 'Content-Type: application/json' \
-  -d "$body" "${LIVEPAGE_URL}build"
-```
-
-The response maps changed filenames to their full contents. Identical files produce no entries. Omit `known` to fetch all files. The user-facing ZIP always contains all files.
-
-## Agent API
-
-For new integrations use [v1](docs/api.md). The following unversioned routes serve earlier Livepage clients. In v1, `POST /v1/build` returns the manifest and download link. `POST /v1/bundle` returns a ZIP.
-
-Use the workspace URL and token returned by the pool, or the pair printed by `serve`. Each request uses an Authorization header of the form `Bearer TOKEN`. The URL ends in a slash.
-
-```sh
-curl -H "Authorization: Bearer $TOKEN" "${URL}state"
-curl -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d '{"base":0,"changes":{"App.tsx":"export default () => <main>"}}' "${URL}edit"
-curl -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d '{"base":1,"changes":{"App.tsx":{"append":"Hello","tail":"</main>"}}}' "${URL}edit"
-curl -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d '{"base":2,"changes":{"App.tsx":{"append":" world</main>"}}}' "${URL}edit"
-curl -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d '{"base":3}' "${URL}build" > release.json
-```
-
-- `GET /state` returns the draft revision, last saved checkpoint (`savedRevision`), last successful viewer receipt (`displayed`), active client count and latest error. A receipt means a synchronous mount completed. It does not measure display hardware or later network activity.
-- `POST /edit` accepts a batch of replacements, deletions (`null`) or appends. The temporary `tail` completes unfinished syntax for a preview. The next append discards the old tail. A conflict returns HTTP 409 without changing the draft. A syntax error advances the draft and leaves the prior page visible. Inspect `error` and use the returned revision for the next edit.
-- `POST /build` returns a JSON map of static files for the requested revision. It rejects stale revisions, syntax errors and unfinished tails. It does not wait for a viewer or check runtime behavior. Check the viewer receipt first if you need visual confirmation.
-- Completed edits update disk in `serve` and a private overlay in `pool`. Set `draft:true` to defer a valid intermediate edit. Use a temporary tail while streaming incomplete syntax. The CLI build reads disk. The limit is 4,096 files and 4 MiB of source per editable snapshot or active native build graph. Send one batch per revision and await the response.
+The host can [connect a user's Chrome tab](docs/api.md#connect-the-users-chrome-tab). A selector reads that tab when selected. Screenshots use a separate Chrome session. [The owner API](docs/api.md#editor) supports visual edits, temporary drafts, undo and review comments.
 
 ## Browser-only editing
 
@@ -200,7 +114,7 @@ curl -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
 rustup target add wasm32-unknown-unknown
 cargo install wasm-bindgen-cli --version 0.2.126 --locked
 npm run wasm
-"$bin" browser examples/react App.tsx dist/editor
+"$bin" build examples/react --target browser --entry App.tsx --outDir "$PWD/dist/editor"
 python3 -m http.server 8080 --bind 127.0.0.1 --directory dist/editor
 ```
 
@@ -225,7 +139,7 @@ Run `npm ci` before the release build to embed the Vue single-file component com
 
 Supported entries include a default React component, a React 18 entry that calls `createRoot(...).render(...)`, a default Vue 3 component with an inline template and plain styles, and a default DOM function that receives the root element. DOM functions can return a cleanup function.
 
-The native compiler expects static imports and a single entry. For a fixed production build use `livepage build --web`. See [build modes and SDK commands](docs/cli.md#production-web-builds). For a configured Vite app use `index.html` with a typed module script, or the explicit Vite build mode. Prerendering needs a default React or Vue component that can run on the server. Use `check` to run the installed type checker on demand. Install dependencies and deploy separately. Module-level effects and asynchronous browser failures cannot be rolled back. Restart after changing dependencies or configuration.
+The native compiler expects static imports and a single entry. For a fixed production build use `livepage build --web`. See [build modes and SDK commands](docs/cli.md#production-web-builds). For a configured Vite app use `index.html` with a typed module script, or the explicit Vite build mode. Prerendering needs a default React or Vue component that can run on the server. Use `lint` to run the installed type checker on demand. Install dependencies and deploy separately. Module-level effects and asynchronous browser failures cannot be rolled back. Restart after changing dependencies or configuration.
 
 ## Checks
 
@@ -250,7 +164,7 @@ Use `agent` for HTTP edits or `browser` for in-page edits. The harness starts fr
 To benchmark a pool, use Node 24 and Chrome. Choose a module with a unique, literal heading in its JSX. The harness saves one private heading per workspace and then streams an unfinished draft. It leaves the template and cache untouched.
 
 ```sh
-"$bin" warm /path/to/starter src/main.tsx
+"$bin" serve /path/to/starter --entry src/main.tsx --prepare --json
 LIVEPAGE_BROWSER=chrome node scripts/bench-pool.mjs /path/to/starter src/main.tsx src/pages/Home.tsx 'Page title' 1000
 LIVEPAGE_BROWSER=chrome node scripts/bench-pool.mjs /path/to/starter src/main.tsx src/pages/Home.tsx 'Page title' 1000 --files
 LIVEPAGE_BROWSER=shell node scripts/bench-pool.mjs /path/to/starter src/main.tsx src/pages/Home.tsx 'Page title' 1000
@@ -260,7 +174,7 @@ The JSON report separates process startup, workspace creation, HTTP verification
 
 ### Measurements with 1,000 workspaces
 
-See the [CPU and physical memory measurements](docs/inspection.md#v1-cpu-and-memory-with-1000-workspaces), [empty-folder startup](docs/cli.md#fresh-chrome-and-an-empty-folder) and [earlier Tailwind measurements](docs/inspection.md#benchmark).
+See [the v2 shared workspace test](docs/agents.md#v2-shared-workspaces), the [earlier CPU and physical memory measurements](docs/inspection.md#v1-cpu-and-memory-with-1000-workspaces), [empty-folder startup](docs/cli.md#fresh-chrome-and-an-empty-folder) and [earlier Tailwind measurements](docs/inspection.md#benchmark).
 
 #### Earlier cache comparison at `c8b5691`
 

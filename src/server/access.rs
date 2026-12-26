@@ -110,14 +110,10 @@ pub(super) fn pair(app: &App) -> Result<Json<Value>, StatusCode> {
     ))
 }
 
-pub(super) fn unpair(app: &App, body: &[u8]) -> Result<Json<Value>, StatusCode> {
-    #[derive(Deserialize)]
-    struct Revoke {
-        viewer: String,
-    }
-    let id = serde_json::from_slice::<Revoke>(body)
-        .map_err(|_| StatusCode::BAD_REQUEST)?
-        .viewer;
+pub(super) async fn unpair(
+    Extension(app): Extension<Shared>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, StatusCode> {
     // Removing the sender also interrupts both WebSocket tasks.
     let grant = app.access.grants.lock().map_err(|_| BUSY)?.remove(&id);
     Ok(Json(json!({"revoked":grant.is_some()})))
@@ -211,12 +207,25 @@ pub(super) async fn guard(
             return DENIED.into_response();
         }
     }
-    let control = path.starts_with("/v1/") && path != "/v1/connect";
+    let control = path.starts_with("/v2/") && path != "/v2/connect";
     if control && (!local || req.headers().contains_key(header::ORIGIN)) {
         return DENIED.into_response();
     }
     if control && !authorized(req.headers(), &app.bearer) {
-        return StatusCode::UNAUTHORIZED.into_response();
+        let supplied = req
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|s| s.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer "));
+        let source = supplied == Some(app.source_token.as_str());
+        if !source && supplied != Some(app.agent_token.as_str()) {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        if !(matches!(path, "/v2/preview" | "/v2/lint" | "/v2/build")
+            || source && path == "/v2/source")
+        {
+            return DENIED.into_response();
+        }
     }
     let requested = path
         .strip_prefix("/actions/")
@@ -226,13 +235,11 @@ pub(super) async fn guard(
         .filter(|s| s.starts_with('p'));
     let query = req.uri().query().unwrap_or_default();
     let viewer = requested.or_else(|| query.split('&').find_map(|s| s.strip_prefix("paired=")));
-    if (!local || viewer.is_some()) && !matches!(path, "/connect" | "/v1/connect") {
+    if (!local || viewer.is_some()) && !matches!(path, "/connect" | "/v2/connect") {
         if !matches!(
             *req.method(),
             axum::http::Method::GET | axum::http::Method::HEAD
         ) || path.starts_with("/review/")
-            || path == "/source.zip"
-            || path == "/state"
             || (path.starts_with("/download/") && !query.is_empty())
         {
             return DENIED.into_response();

@@ -91,7 +91,7 @@ if(viewer){
     const disconnect=document.createElement('button');
     disconnect.textContent='Disconnect agent';
     disconnect.onclick=async()=>{
-      const response=await fetch('/v1/connect',{method:'DELETE',body:paired});
+      const response=await fetch('/v2/connect',{method:'DELETE',body:paired});
       if(response.ok){disconnect.remove();actions.close();socket.close()}
     };
     button.after(disconnect);
@@ -164,8 +164,14 @@ if(viewer){
     const send=result=>actions.send(JSON.stringify({viewer:id,revision:mounted,route:route(),issues,...result}));
     try{
       if(q.action==='page'){
-        if(q.waitMs)await new Promise(resolve=>setTimeout(resolve,Math.min(2000,q.waitMs)));
-        return send(globalThis.livepageInspect(q));
+        const stop=performance.now()+(q.waitMs??0);
+        if(q.expect==null&&q.waitMs)await new Promise(resolve=>setTimeout(resolve,q.waitMs));
+        let result=globalThis.livepageInspect(q);
+        while(q.expect!=null&&result.error&&performance.now()<stop){
+          await new Promise(resolve=>setTimeout(resolve,16));
+          result=globalThis.livepageInspect(q);
+        }
+        return send(result);
       }
       if(mounted!==q.base||q.route&&q.route!==route())throw Error('Wrong viewer revision or route');
       if(q.action==='selection'){

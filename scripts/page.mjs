@@ -14,7 +14,10 @@ async function inspect(page,{url,query}){
   page.on('response',r=>{if(r.status()>=400)record(r.status()+' '+new URL(r.url()).pathname)});
   await page.goto(url,{waitUntil:'domcontentloaded',timeout:12000});
   await page.waitForFunction(()=>window.livepageInspect?.().revision!=null,null,{timeout:10000,polling:25});
-  await page.waitForTimeout(Math.min(2000,Math.max(0,query.waitMs??100)));
+  if(query.expect!=null&&query.waitMs>0){
+    await page.waitForFunction(q=>!window.livepageInspect(q).error,query,{timeout:query.waitMs,polling:25})
+      .catch(e=>{if(e.name!=='TimeoutError')throw e});
+  }else await page.waitForTimeout(Math.min(5000,Math.max(0,query.waitMs??100)));
   const data=await page.evaluate(q=>window.livepageInspect(q),query);
   if(query.screenshot&&!data.error){
     await page.evaluate(async()=>{await document.fonts.ready});

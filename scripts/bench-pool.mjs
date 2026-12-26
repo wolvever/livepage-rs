@@ -13,7 +13,6 @@ import {memory, physical} from './memory.mjs';
 
 const [root, entry, path, heading, count = '1000', mode] = process.argv.slice(2);
 const direct=mode==='--files';
-const v1=!process.argv.includes('--legacy');
 const n = Number(count);
 const concurrency = Math.min(n, 16);
 const source = await readFile(resolve(root, path), 'utf8');
@@ -21,7 +20,7 @@ assert.equal(source.split(heading).length, 2);
 const bin = resolve(process.env.CARGO_TARGET_DIR ?? 'target', 'release/livepage');
 const now = () => performance.now();
 const round = value => Math.round(value * 1000) / 1000;
-const report = {v1,direct,n, sync:'full', concurrency, node:process.version, sourceBytes:Buffer.byteLength(source)};
+const report = {api:2,direct,n, sync:'full', concurrency, node:process.version, sourceBytes:Buffer.byteLength(source)};
 // Same phase boundaries for wall time and process CPU. The load generator
 // is measured separately, including HTTP and WebSocket verification.
 function checkpoint(pool,browser){
@@ -65,7 +64,7 @@ async function api(workspace, route, method = 'GET', body) {
     authorization:'Bearer ' + workspace.token, 'content-type':'application/json',
   };
   // Reuse the control connection. Avoid retaining an HTTP pool for each origin.
-  const req = request(workspace.url + (v1 && route!=='template.json'?'v1/':'') + route, {method, headers, agent:workspace.id ? false : undefined});
+  const req = request(workspace.url + (route!=='template.json'?'v2/':'') + route, {method, headers, agent:workspace.id ? false : undefined});
   const reply = once(req, 'response');
   req.end(body && JSON.stringify(body));
   const [res] = await reply;
@@ -99,7 +98,7 @@ async function edit(i) {
   if(direct) {
     await writeFile(resolve(workspaces[i].directory,path),text);
   }else{
-    const response=await api(workspaces[i],'edit','POST',{base:0,changes:{[path]:text}});
+    const response=await api(workspaces[i],'editor/draft','POST',{base:0,changes:{[path]:text}});
     assert.equal(response.error,null);
     assert.equal(response.savedRevision,1);
   }
@@ -117,7 +116,7 @@ async function edit(i) {
 
 report.cache = await snapshot();
 const store=await mkdtemp(resolve(tmpdir(),'livepage-pool-'));
-const launch=()=>spawn(bin,['pool',root,entry],{env:{...process.env,LIVEPAGE_STORE:store},stdio:['ignore','pipe','inherit']});
+const launch=()=>spawn(bin,['serve',root,'--template','--entry',entry],{env:{...process.env,LIVEPAGE_STORE:store},stdio:['ignore','pipe','inherit']});
 const start = now();
 let pool=launch();
 let browser;
@@ -134,7 +133,7 @@ try {
   report.spawnToAllCreatedMs = round(now() - start);
   assert.equal(new Set(workspaces.map(w => w.url)).size, n);
   report.verify = await batch(async i => {
-    const state = await api(workspaces[i], 'state');
+    const state = await api(workspaces[i], 'preview','POST',{});
     if(direct)assert.equal(await readFile(resolve(workspaces[i].directory,path),'utf8'),source);
     assert.equal(state.revision, 0);
     assert.equal(state.error, null);
@@ -176,7 +175,7 @@ try {
   report.editToPatch = await batch(edit);
   await page.waitForFunction(h => document.querySelector('h1').textContent.trim() === h, label(0), {polling:20});
   await batch(async i => {
-    const state = await api(workspaces[i], 'state');
+    const state = await api(workspaces[i], 'preview','POST',{});
     assert.equal(state.savedRevision,saved[i]);
     assert.equal(state.revision,saved[i]);
     assert.equal(state.clients, i === 0 ? 2 : 1);
@@ -196,7 +195,7 @@ try {
   const beforeDraft = await journal();
   report.draftToPatch=await batch(async i=>{
     const next=receive(sockets[i]);
-    const result=await api(workspaces[i],'edit','POST',{
+    const result=await api(workspaces[i],'editor/draft','POST',{
       base:saved[i],changes:{[path]:{append:'\n/* transient',tail:' */'}}
     });
     assert.equal(result.revision,saved[i]+1);
@@ -235,7 +234,7 @@ try {
   });
   report.restartToAllReopenedMs=round(now()-resumeStart);
   report.recoveredCheck=await batch(async i=>{
-    const inspected=await api(workspaces[i],'inspect','POST',{path});
+    const inspected=await api(workspaces[i],'source?'+new URLSearchParams({path}));
     assert.equal(inspected.compiledRevision,saved[i]);
     assert.equal(inspected.source,source.replace(heading,label(i)));
   });

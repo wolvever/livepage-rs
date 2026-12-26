@@ -61,7 +61,7 @@ fn open(
     let file = state.join("session.json");
     if file.exists()
         && crate::agent::Client::local(&root)
-            .and_then(|c| c.call("state", &json!({})))
+            .and_then(|c| c.call("preview", &json!({})))
             .is_ok()
     {
         anyhow::bail!("already running, use livepage preview or livepage stop")
@@ -119,10 +119,7 @@ fn open(
     Ok((listener, app, watcher, session, info))
 }
 
-async fn stop(Extension(app): Extension<Shared>, headers: HeaderMap) -> Response {
-    if !authorized(&headers, &app.bearer) {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
+async fn stop(Extension(app): Extension<Shared>) -> Response {
     app.closed.send_replace(true);
     Json(json!({"stopped":true})).into_response()
 }
@@ -144,21 +141,39 @@ pub fn run(
         .build()?
         .block_on(async move {
             let mut jobs = Vec::new();
-            for root in roots {
+            let mut list = vec![Value::Null; roots.len()];
+            for (index, root) in roots.into_iter().enumerate() {
+                if entry.is_none() && port == 0 && root.join(".livepage/session.json").is_file() {
+                    let dir = root.clone();
+                    let existing = tokio::task::spawn_blocking(move || {
+                        crate::agent::Client::local(&dir)
+                            .and_then(|client| client.call("preview", &json!({})))
+                    })
+                    .await?;
+                    if let Ok(mut info) = existing
+                        && info["url"].is_string()
+                    {
+                        info["root"] = json!(root);
+                        list[index] = info;
+                        continue;
+                    }
+                }
                 let entry = entry.clone();
-                jobs.push(tokio::task::spawn_blocking(move || {
-                    let name = root.display().to_string();
-                    open(root, entry, port).with_context(|| name)
-                }));
+                jobs.push((
+                    index,
+                    tokio::task::spawn_blocking(move || {
+                        let name = root.display().to_string();
+                        open(root, entry, port).with_context(|| name)
+                    }),
+                ));
             }
             let mut servers = tokio::task::JoinSet::new();
-            let mut list = Vec::new();
-            for job in jobs {
+
+            for (index, job) in jobs {
                 let (socket, app, watcher, session, info) = job.await??;
-                list.push(info);
+                list[index] = info;
                 let listener = tokio::net::TcpListener::from_std(socket)?;
-                let router = preview()
-                    .route("/stop", post(stop))
+                let router = preview(Router::new().route("/v2/session", delete(stop)))
                     .layer(Extension(Arc::clone(&app)));
                 servers.spawn(async move {
                     let _resources = (watcher, session);

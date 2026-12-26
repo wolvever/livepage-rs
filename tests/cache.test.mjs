@@ -1,3 +1,4 @@
+import {request,asset,rpc} from './http.mjs';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {execFileSync, spawn} from 'node:child_process';
@@ -20,7 +21,12 @@ async function project(t) {
 }
 
 function warm(root, entry, env = process.env) {
-  return JSON.parse(execFileSync(bin, ['warm', root, entry], {env, encoding: 'utf8', stdio: 'pipe'}));
+  try {
+    return JSON.parse(execFileSync(bin, ['serve',root,'--prepare','--entry',entry,'--json'], {env, encoding: 'utf8', stdio: 'pipe'}));
+  } catch (err) {
+    if (err.stdout) throw Error(JSON.parse(err.stdout).error);
+    throw err;
+  }
 }
 
 test('a copied Vue template can start without Node and compile only one edited module', async (t) => {
@@ -35,15 +41,15 @@ test('a copied Vue template can start without Node and compile only one edited m
   assert.deepEqual(warm(copy, entry, noNode), {compiled: 0, reused: 2, vendor: 'hit', tailwind: 'none'});
   const before = join(dir, 'before');
   const after = join(dir, 'after');
-  execFileSync(bin, ['build', root, entry, before]);
-  execFileSync(bin, ['build', copy, entry, after], {env: noNode});
+  execFileSync(bin, ['build',root,'--entry',entry,'--mode','client','--outDir',before]);
+  execFileSync(bin, ['build',copy,'--entry',entry,'--mode','client','--outDir',after], {env: noNode});
   for (const file of await readdir(before)) {
     assert.deepEqual(await readFile(join(before, file)), await readFile(join(after, file)));
   }
   await writeFile(join(copy, 'src/Item.vue'), '<template><h1>Other</h1></template>');
   assert.deepEqual(warm(copy, entry), {compiled: 1, reused: 1, vendor: 'hit', tailwind: 'none'});
   const out = join(dir, 'changed');
-  execFileSync(bin, ['build', copy, entry, out], {env: noNode});
+  execFileSync(bin, ['build',copy,'--entry',entry,'--mode','client','--outDir',out], {env: noNode});
   assert.match(await readFile(join(out, 'app.js'), 'utf8'), /Other/);
   assert.equal(await readFile(join(out, 'style.css'), 'utf8'), '');
 });
@@ -91,7 +97,7 @@ test('a large starter retains only reachable transforms and resolves new or dele
   await writeFile(join(root, 'src/page1.ts'), 'export const x=1;');
   assert.equal(warm(root, entry, noNode).reused, 1001);
   const output = join(dir, 'built');
-  execFileSync(bin, ['build', root, entry, output], {env: noNode});
+  execFileSync(bin, ['build',root,'--entry',entry,'--mode','client','--outDir',output], {env: noNode});
   assert.match(await readFile(join(output, 'app.js'), 'utf8'), /page0\.tsx/);
 });
 
@@ -112,7 +118,7 @@ test('corruption is a miss and cache write failures do not block a normal build'
   assert.equal(warm(root, entry).reused, 1);
   await rm(cache, {recursive: true});
   await writeFile(cache, 'occupied');
-  execFileSync(bin, ['build', root, entry, join(dir, 'result')], {stdio: 'pipe'});
+  execFileSync(bin, ['build',root,'--entry',entry,'--mode','client','--outDir',join(dir, 'result')], {stdio: 'pipe'});
   assert.equal(await readFile(cache, 'utf8'), 'occupied');
   assert.match(await readFile(join(dir, 'result/app.js'), 'utf8'), /starter/);
 });
@@ -125,11 +131,11 @@ test('a cached preview keeps agent drafts and public environment values out of t
     'export default function App(){return <h1>{import.meta.env.VITE_TITLE}</h1>}',
   );
   warm(root, entry, {...process.env, VITE_TITLE: 'first-app'});
-  const server = spawn(bin, ['serve', root, entry], {env: noNode, stdio: ['ignore', 'pipe', 'inherit']});
+  const server = spawn(bin, ['serve',root,'--entry',entry], {env: noNode, stdio: ['ignore', 'pipe', 'inherit']});
   t.after(() => server.kill());
   const {url, token, error} = JSON.parse((await once(server.stdout, 'data'))[0].toString());
   assert.equal(error, null);
-  const reply = await fetch(url + 'edit', {
+  const reply = await fetch(url + 'v2/editor/draft', {
     method: 'POST',
     headers: {authorization: 'Bearer ' + token, 'content-type': 'application/json'},
     body: JSON.stringify({
@@ -141,7 +147,7 @@ test('a cached preview keeps agent drafts and public environment values out of t
   assert.equal(reply.status, 200);
   assert.equal((await reply.json()).error, null);
   const out = join(dir, 'browser');
-  execFileSync(bin, ['browser', root, entry, out], {env: {...noNode, VITE_TITLE: 'second-app'}});
+  execFileSync(bin, ['build',root,'--entry',entry,'--target','browser','--outDir',out], {env: {...noNode, VITE_TITLE: 'second-app'}});
   const js = await readFile(join(out, 'app.js'), 'utf8');
   assert.match(js, /second-app/);
   assert.doesNotMatch(js, /first-app|draft-only/);
@@ -149,20 +155,13 @@ test('a cached preview keeps agent drafts and public environment values out of t
 });
 
 async function pool(t, root, entry, env = process.env) {
-  const child = spawn(bin, ['pool', root, entry], {env, stdio: ['ignore', 'pipe', 'inherit']});
+  const child = spawn(bin, ['serve',root,'--template','--entry',entry], {env, stdio: ['ignore', 'pipe', 'inherit']});
   t.after(() => child.kill());
   const [line] = await Promise.race([
     once(child.stdout, 'data'),
     once(child, 'exit').then(([code]) => assert.fail('pool exited with code ' + code)),
   ]);
   return JSON.parse(line.toString());
-}
-
-async function request({url, token}, path, body, method = body ? 'POST' : 'GET') {
-  return fetch(url + path, {
-    method, headers: {authorization: 'Bearer ' + token, 'content-type': 'application/json'},
-    body: JSON.stringify(body),
-  });
 }
 
 test('one read-only Vue snapshot serves independent workspaces without Node', async (t) => {
@@ -178,21 +177,21 @@ test('one read-only Vue snapshot serves independent workspaces without Node', as
   await writeFile(join(root, 'src/x.ts'), 'export const x="updated";');
   const admin = await pool(t, root, entry, noNode);
   const create = async () => (await request(admin, 'workspaces', {})).json();
-  assert.equal((await fetch(admin.url + 'workspaces', {method:'POST'})).status, 401);
+  assert.equal((await fetch(admin.url + 'v2/workspaces', {method:'POST'})).status, 401);
   const a = await create(), b = await create();
   assert.notEqual(a.url, b.url);
-  assert.equal((await request({...a, token:b.token}, 'state')).status, 401);
-  assert.equal((await request(a, 'edit', {base:0, changes:{'src/x.ts':'export const x="only-a";'}})).status, 200);
-  const build = async (w, base) => (await (await request(w, 'build', {base})).json())['app.js'];
+  assert.equal((await request({...a, token:b.token}, 'preview')).status, 401);
+  assert.equal((await request(a, 'editor/draft', {base:0, changes:{'src/x.ts':'export const x="only-a";'}})).status, 200);
+  const build = async (w, base) => await asset(await rpc(w,'build',{base}),'app.js');
   assert.match(await build(a, 1), /only-a/);
   assert.match(await build(b, 0), /updated/);
-  assert.equal((await request(a, 'edit', {base:1, changes:{'src/x.ts':null}})).status, 200);
-  assert.match((await (await request(a, 'state')).json()).error, /cannot resolve/);
+  assert.equal((await request(a, 'editor/draft', {base:1, changes:{'src/x.ts':null}})).status, 200);
+  assert.match((await (await request(a, 'preview')).json()).error, /cannot resolve/);
   assert.match(await build(await create(), 0), /updated/);
   const path = 'workspaces/' + a.id;
-  assert.equal((await request({...admin, token:a.token}, path, undefined, 'DELETE')).status, 401);
-  assert.equal((await request(admin, path, undefined, 'DELETE')).status, 204);
-  assert.equal((await request(admin, path, undefined, 'DELETE')).status, 404);
+  assert.equal((await request({...admin, token:a.token}, 'DELETE '+path)).status, 401);
+  assert.equal((await request(admin, 'DELETE '+path)).status, 204);
+  assert.equal((await request(admin, 'DELETE '+path)).status, 404);
   assert.match(await build(b, 0), /updated/);
   assert.deepEqual(await readFile(file), before);
 });
@@ -206,9 +205,9 @@ test('pooled React edits keep Tailwind candidates private and leave no cache on 
   const admin = await pool(t, root, entry);
   for (const size of [37, 41]) {
     const workspace = await (await request(admin, 'workspaces', {})).json();
-    const edit = await (await request(workspace, 'edit', {base:0,changes:{[entry]:code(size)}})).json();
+    const edit = await (await request(workspace, 'editor/draft', {base:0,changes:{[entry]:code(size)}})).json();
     assert.equal(edit.error, null);
-    const css = (await (await request(workspace, 'build', {base:1})).json())['style.css'];
+    const css = await asset(await rpc(workspace,'build',{base:1}),'style.css');
     assert.match(css, new RegExp(size + 'px'));
     if (size === 41) assert.doesNotMatch(css, /37px/);
   }
@@ -228,7 +227,7 @@ test('an explicit warm freezes custom Tailwind CSS for the pool and checks confi
   const css = async env => {
     const admin = await pool(t, root, entry, env);
     const workspace = await (await request(admin, 'workspaces', {})).json();
-    return (await (await request(workspace, 'build', {base:0})).json())['style.css'];
+    return await asset(await rpc(workspace,'build',{base:0}),'style.css');
   };
   assert.match(await css(noNode), /39px/);
   await config(43);
@@ -246,9 +245,9 @@ test('prepared styles handle fresh sizes and static utilities after Node exits',
   const admin=await pool(t,root,entry,noNode);
   const w=await (await request(admin,'workspaces',{})).json();
   for(const [base,cls] of ['text-[43px] p-8','text-[29px] gap-6','text-xl'].entries()){
-    const res=await (await request(w,'edit',{base,changes:{[entry]:code(cls)}})).json();
+    const res=await (await request(w,'editor/draft',{base,changes:{[entry]:code(cls)}})).json();
     assert.equal(res.error,null);
-    const css=(await (await request(w,'build',{base:base+1})).json())['style.css'];
+    const css=await asset(await rpc(w,'build',{base:base+1}),'style.css');
     if(base===0)assert.match(css,/font-size: 43px/);
     if(base===0)assert.match(css,/padding: 47px/);
     if(base===1)assert.match(css,/gap: 1.5rem/);
@@ -266,7 +265,7 @@ test('importing a new local component does not start Tailwind',async t=>{
   warm(root,entry);
   const admin=await pool(t,root,entry,noNode);
   const w=await (await request(admin,'workspaces',{})).json();
-  const result=await (await request(w,'edit',{base:0,changes:{
+  const result=await (await request(w,'editor/draft',{base:0,changes:{
     [entry]:'import Title from "./Title";'+code.replace('>Title<','><Title/><'),
     'src/Title.tsx':'export default () => <span>New title</span>'
   }})).json();
@@ -286,7 +285,7 @@ test('disk builds read only reachable sources and refresh import resolution',asy
   const stats=warm(root,entry,noNode);
   assert.equal(stats.compiled,1);
   assert.equal(stats.reused,1);
-  execFileSync(bin,['build',root,entry,output],{env:noNode});
+  execFileSync(bin,['build',root,'--entry',entry,'--mode','client','--outDir',output],{env:noNode});
   assert.match(await readFile(join(output,'app.js'),'utf8'),/new-ts/);
   await rm(join(root,'src/part.ts'));
   await rm(join(root,'src/part.js'));

@@ -58,8 +58,8 @@ async function trial([mode,name,source],open){
       await delay(150);
     }
     const post=async(path,input)=>{
-      const r=await fetch(control.url+'v1/'+path,{
-        method:'POST',headers:{authorization:'Bearer '+control.token,'content-type':'application/json'},
+      const r=await fetch(control.url+'v2/editor/draft',{
+        method:path==='save'?'PUT':'POST',headers:{authorization:'Bearer '+control.token,'content-type':'application/json'},
         body:JSON.stringify(input),signal:AbortSignal.timeout(10000),
       });
       assert.equal(r.status,200);

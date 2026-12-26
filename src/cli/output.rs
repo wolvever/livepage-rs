@@ -24,28 +24,26 @@ pub fn show(name: &str, v: &Value, machine: super::Format) -> Result<bool> {
         return Ok(false);
     }
     match name {
-        "pair" | "preview" => println!("{}", text(&v["url"])),
-        "unpair" => println!("revoked {}", v["revoked"]),
         "stop" => println!("stopped"),
-        "state" if v["waiting"] == true => println!("waiting for entry"),
-        "edit" | "state" | "save" | "restore"
-            if !rev.is_null() && v["savedRevision"].is_number() =>
-        {
-            let state = if v["savedRevision"] == *rev {
+        "preview" if v["output"].is_string() => println!("{}  r{rev}", text(&v["output"])),
+        "preview" if !v["text"].is_string() => {
+            let state = if v["waiting"] == true {
+                "waiting for entry"
+            } else if v["savedRevision"] == *rev {
                 "saved"
             } else {
                 "draft"
             };
-            println!("r{rev} {state}");
+            println!("{}  r{rev} {state}", text(&v["url"]));
         }
-        "warm" => println!(
+        "prepare" => println!(
             "{} compiled, {} reused, CSS {}, npm {}",
             v["compiled"],
             v["reused"],
             text(&v["tailwind"]),
             text(&v["vendor"])
         ),
-        "page" => {
+        "preview" => {
             println!("r{rev} {}  {}", text(&v["route"]), short(text(&v["text"])));
             if let Some(controls) = v["controls"].as_array().filter(|c| !c.is_empty()) {
                 println!(
@@ -62,16 +60,15 @@ pub fn show(name: &str, v: &Value, machine: super::Format) -> Result<bool> {
                 );
             }
         }
-        "screenshot" => println!("{}  r{rev}", text(&v["output"])),
-        "build" if v["output"].is_string() => println!(
+        "build" if v["bytes"].is_number() => println!(
             "{}  {} B  {} changed  {}",
             text(&v["output"]),
             v["bytes"],
             v["changed"],
             text(&v["source"])
         ),
-        "build" => println!("r{rev}  {}", text(&v["downloadUrl"])),
-        "lint" | "check" => {
+        "build" => println!("{}", text(&v["output"])),
+        "lint" => {
             for failure in v["failures"].as_array().into_iter().flatten() {
                 eprintln!(
                     "error: {}: {}",
@@ -110,7 +107,7 @@ pub fn show(name: &str, v: &Value, machine: super::Format) -> Result<bool> {
         }
         _ => println!("{v}"),
     }
-    if matches!(name, "page" | "screenshot") {
+    if name == "preview" {
         for e in v["issues"].as_array().into_iter().flatten() {
             eprintln!("error: {}", short(text(e)))
         }

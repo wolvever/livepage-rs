@@ -1,6 +1,6 @@
 # Editing and recovering a workspace
 
-Use `dev` or `daemon` for a checkout. Use `serve ROOT ENTRY` for an explicit HTTP session. Choose `pool` when several agents start from the same immutable project. Run trusted projects only. The local server is a development tool. Run untrusted code in a separate isolated environment.
+Use `dev` or `dev -d` for a checkout. Use `serve ROOT --entry ENTRY` for an explicit HTTP session. Choose `serve --template` when several agents start from the same immutable project. Run trusted projects only. The local server is a development tool. Run untrusted code in a separate isolated environment.
 
 ## What gets saved
 
@@ -9,16 +9,16 @@ Use `dev` or `daemon` for a checkout. Use `serve ROOT ENTRY` for an explicit HTT
 | A valid edit with no temporary tail | Save before returning success. Check `savedRevision`. |
 | A syntax error or unfinished tail | Keep work in memory. Keep the last successful view if compilation failed. |
 | A valid intermediate edit with `draft: true` | Render without saving. Use this for streaming HTML or other intermediate content that parses successfully. |
-| `save` at the current revision | Persist the full pending batch if it is complete. |
-| `restore` with only `base` | Discard the current draft. |
-| `restore` with `base` and `revision` | Restore a saved checkpoint as a new revision. To redo, restore a later checkpoint. |
+| `PUT /v2/editor/draft` at the current revision | Persist the full pending batch if it is complete. |
+| `DELETE /v2/editor/draft` with only `base` | Discard the current draft. |
+| `DELETE /v2/editor/draft` with `base` and `revision` | Restore a saved checkpoint as a new revision. To redo, restore a later checkpoint. |
 | A stale request, invalid path or failed write | Return an error. Reinspect before retrying. |
 
-A successful compile only checks the source transformation and import graph. Use [check and page](inspection.md) to run the project checks and inspect the rendered page. Run the project tests separately. Review the displayed revision before a browser action.
+A successful compile only checks the source transformation and import graph. Use [lint and preview](inspection.md) to run the project checks and inspect the rendered page. Run the project tests separately. Review the displayed revision before a browser action.
 
 ### Why SQLite
 
-The compiler reads source files and a disposable build cache. A disk build or `warm` needs no workspace database. Rendering a page also needs no database server.
+The compiler reads source files and a disposable build cache. A disk build or `serve --prepare` needs no workspace database. Rendering a page also needs no database server.
 
 The editor needs durable revision numbers and a way to undo a partial update across files. With a read-only template there is nowhere to put private changes in the template itself. One embedded SQLite file stores the change history for the pool. It also holds review notes, pinned manifests and their shared assets. An untouched workspace needs no private copy of the template. Losing that file can lose saved work. Losing the build cache only costs a rebuild.
 
@@ -38,45 +38,42 @@ The standalone editor stores completed changes in local storage. It keys them by
 
 ## Inspect and edit
 
-Use the same operations through `livepage`, stdio MCP or authenticated HTTP. Point `LIVEPAGE_URL` and `LIVEPAGE_TOKEN` at one workspace. The example assumes the original React example is open in a clean disposable project. Open its `previewUrl` in a browser.
+Use the [editor API](api.md#editor) with the owner credential. In this example, one viewer is connected at revision zero. The editor locates the heading, previews a change in memory and saves the reviewed draft.
 
 ```sh
-livepage preview '{"waitMs":2000}' --json
-livepage verify '{"base":0,"selector":"button","action":"click","expect":"Count 1"}'
-target=$(livepage verify '{"base":0,"selector":"h1","action":"locate"}' --json | jq .target)
-request=$(jq -nc --argjson target "$target" '{base:0,target:$target,field:"text",value:"Welcome"}')
-livepage edit "$(echo "$request" | jq '.dryRun=true')"
-livepage edit "$request"
-livepage preview '{"waitMs":2000}' --json
-livepage verify '{"base":1,"selector":"h1","expect":"Welcome"}'
-livepage build '{"base":1,"mode":"chunks"}' --json
+editor() {
+  curl -fsS -X "$1" -H "Authorization: Bearer $LIVEPAGE_TOKEN" \
+    -H 'Content-Type: application/json' -d "$3" "${LIVEPAGE_URL}v2/editor/$2"
+}
+target=$(editor POST actions '{"base":0,"selector":"h1","action":"locate"}' | jq -ce .target)
+input=$(jq -nc --argjson target "$target" '{base:0,target:$target,field:"text",value:"Welcome",draft:true}')
+revision=$(editor POST draft "$input" | jq -e .revision)
+livepage preview h1 --expect Welcome
+editor PUT draft "$(jq -nc --argjson base "$revision" '{base:$base}')"
 ```
 
-If two previews are open, pass one of the IDs returned in `preview.viewers` as `viewer`. Supply `route` to check the current pathname. Use `after` to inspect another selector after a click. The result includes a short text excerpt, visibility, the route and recent asynchronous errors. A viewer must be open on the local preview URL with controls enabled.
-
-The Select button lets the user pick an element. Read it via `verify` with `action:"selection"`. Starting selection may remount components. Source markers exist only in the inspection view. The normal viewer never receives the edit credential. A source-only agent can call `locate` with `base`, `path`, `tag` and a zero-based `index`. The response includes byte offsets. Pass the complete opaque target to `edit`.
-
-Direct edits support a single literal text node or the `class`, `href` or `src` attribute. Class edits replace the complete literal class list. Dynamic bindings, ambiguous matches and stale targets require a fresh selection or a source patch. Repeated elements require an explicit `scope:"all"` when the change belongs to the shared definition. An individual data row must be changed at its owner.
+For direct edits use the file watcher. To replace text remotely, see [exact source edits](api.md#exact-source-edits). An open editor draft must be saved or discarded before a remote replacement.
 
 ## Build and review
 
 | Mode | Output |
 | --- | --- |
 | `client` | Client-rendered app or a plain HTML site. |
-| `chunks` | Separate module scripts with stable names. Send `known` hashes and remove any returned `removed` paths. |
+| `chunks` | Separate module scripts with stable names. Send the previous build ID as `since` and remove any returned `removed` paths. |
 | `static` | Populated HTML and CSS. Use a default React or Vue component that supports server rendering. |
 | `hydrate` | Populated HTML plus the JavaScript that attaches interactivity. |
+| `web` | Fixed Vite production settings. |
 | `vite` | Use the project's installed Vite and configuration. The app needs an HTML entry. |
 
-Use `livepage build ROOT ENTRY OUTPUT MODE` for a disk project. For a pool use the JSON build operation. Build results give a live preview link, a read-only review URL and a downloadable ZIP. Each release stores assets by content hash. A later edit keeps the reviewed bytes intact for the session. A new listener needs fresh links. Attach feedback with `comments` and a saved `base`. Include a `comment` object with `text` and optional route, viewport, selection or screenshot reference. Omit the object to list comments.
+Use `livepage build ROOT --entry ENTRY --outDir OUTPUT --mode MODE` for a disk project. For a pool use the JSON build operation. Build results give a live preview link, a read-only review URL and a downloadable ZIP. Each release stores assets by content hash. A later edit keeps the reviewed bytes intact for the session. A new listener needs fresh links. Attach feedback with `POST /v2/editor/comments` and a saved `base`. Include a `comment` object with `text` and optional route, viewport, selection or screenshot reference. Omit the object to list comments.
 
 The authenticated source ZIP contains editable source files only. It excludes the install, credentials in dotenv files, generated output and history. Keep a copy of the base project, package manifest and lockfile to reproduce the install.
 
 ```sh
-curl -fsS -H "Authorization: Bearer $LIVEPAGE_TOKEN" "${LIVEPAGE_URL}source.zip" -o source.zip
+curl -fsS -H "Authorization: Bearer $LIVEPAGE_TOKEN" "${LIVEPAGE_URL}v2/editor/source.zip" -o source.zip
 ```
 
-Use an HTML entry for a directory site. The preview preserves compatible DOM edits and reloads scripts when they change. A typed module script can trigger a Vite build. The native compiler also tries the project Vite configuration when a local import cannot resolve and the project includes Vite and an HTML entry. Generated Vite markup does not carry editable source markers. Use source edits there. Common image and font assets load from `public/` or an HTML directory, with a 64 MiB limit. JSON file maps use base64 for binary assets. ZIPs contain the original bytes.
+Use an HTML entry for a directory site. The preview preserves compatible DOM edits and reloads scripts when they change. A typed module script can trigger a Vite build. The native compiler also tries the project Vite configuration when a local import cannot resolve and the project includes Vite and an HTML entry. Generated Vite markup does not carry editable source markers. Use source edits there. Common image and font assets load from `public/` or an HTML directory, with a 64 MiB limit. ZIPs contain the original bytes.
 
 ## Benchmark
 

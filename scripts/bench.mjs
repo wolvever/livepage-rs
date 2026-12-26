@@ -54,7 +54,7 @@ try {
   if(process.env.SCREENSHOT) await page.screenshot({path:process.env.SCREENSHOT});
   const initial=await sample();
   console.log(JSON.stringify({mode,version:browser.version(),check,initial}));
-  if(mode==='agent') base=(await (await fetch(url+'state',{headers:{authorization:'Bearer '+process.env.TOKEN}})).json()).revision;
+  if(mode==='agent') base=(await (await fetch(url+'v2/preview',{method:'POST',body:'{}',headers:{authorization:'Bearer '+process.env.TOKEN,'content-type':'application/json'}})).json()).revision;
   async function run(i) {
     const text=heading+' '+i;
     const source=original.replace(heading,text);
@@ -67,7 +67,7 @@ try {
     try {
       if(mode==='watch') await writeFile(file,source);
       if(mode==='agent') {
-        const reply=await fetch(url+'edit',{method:'POST',headers:{authorization:'Bearer '+process.env.TOKEN,
+        const reply=await fetch(url+'v2/editor/draft',{method:'POST',headers:{authorization:'Bearer '+process.env.TOKEN,
           'content-type':'application/json'},body:JSON.stringify(edit)});
         const state=await reply.json();
         assert(reply.ok&&!state.error,JSON.stringify(state));
@@ -96,7 +96,7 @@ try {
   await browser.close();
   if(mode==='watch') await writeFile(file,original);
   if(mode==='agent' && base>0) {
-    const restored=await fetch(url+'edit',{method:'POST',headers:{authorization:'Bearer '+process.env.TOKEN,
+    const restored=await fetch(url+'v2/editor/draft',{method:'POST',headers:{authorization:'Bearer '+process.env.TOKEN,
       'content-type':'application/json'},body:JSON.stringify({base,changes:{[path]:original}})});
     assert(restored.ok,'failed to restore benchmark draft');
   }

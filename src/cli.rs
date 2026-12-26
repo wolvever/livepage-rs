@@ -7,38 +7,30 @@ pub enum Format {
     Json,
 }
 
-use crate::{agent::Client, bundle, diagnostics, project::Project, server};
+use crate::{agent::Client, bundle, diagnostics, interface::Access, project::Project, server};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::{
     env, fs,
-    io::{self, BufRead, Read, Write},
+    io::{self, BufRead, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
-const HELP: &str = "livepage [dev] [dirs...]    Watch and preview projects
-  daemon [dirs...]          Start in the background
-  preview [--outDir DIR]    Show the live URL or serve a built directory
-  pair | unpair VIEWER      Attach or disconnect a Chrome tab
-  state | stop              Show status or stop this project
-  edit FILE [OLD NEW]       Replace once, or read full source from stdin
-  page [SELECTOR]           Read text, controls and errors
-  screenshot [FILE.png]     Capture Chrome. --selector CSS crops the image
-  lint [FILE]               Check project rules. --tool NAME --ignore RULE
-  build [DIR]               Write dist. --outDir DIR | --zip FILE.zip
-                            --base /path/ or URL, --web fixed preset | --vite project config
-  build --target NAME       Expo, Taro, Cocos or native project build
-  warm [DIR]                Prepare the cache. --refresh forces a rebuild
-  mcp                       Serve tools on stdio
+const HELP: &str = "livepage dev [DIR...] [-d]    Watch and warm projects. -d runs in background
+  preview [CSS]               URL and revision, or inspect matching elements
+    --expect TEXT             Wait for rendered text
+    --screenshot FILE.png     Capture fresh Chrome
+    --dist DIR                Serve a static build
+  lint [FILE]                 Project rules. --ignore RULE --tool NAME
+  build [DIR]                 Write dist. --outDir DIR or --zip FILE
+    --base URL                Asset prefix. --web or --vite for Vite builds
+    --target NAME             Browser editor or platform build
+  stop [DIR]                  Stop this preview
 
-Use -C DIR to select a project. Add --json for machine output.
-Dev accepts --entry FILE and --port N. Start in an empty folder, then write
-index.html, App.tsx or App.vue. No package script changes are required.
-Other tools accept a JSON object or - for stdin:
-  edit verify locate save restore source comments
-Service: serve ROOT [ENTRY], pool ROOT ENTRY, browser ROOT ENTRY OUT";
+-C DIR selects a project. --json prints structured results.
+Integrations: mcp [--source]  |  serve [DIR] [--template] [--entry FILE]";
 
 fn flag(args: &mut Vec<String>, name: &str) -> bool {
     if let Some(i) = args.iter().position(|x| x == name) {
@@ -122,9 +114,7 @@ fn daemon(args: &[String], json_output: Format) -> Result<()> {
 }
 
 fn running(path: &Path) -> Option<Client> {
-    let client = Client::local(path).ok()?;
-    client.call("state", &json!({})).ok()?;
-    Some(client)
+    Client::local(path).ok()
 }
 
 fn build(mut args: Vec<String>, url: Option<&str>) -> Result<Value> {
@@ -143,7 +133,32 @@ fn build(mut args: Vec<String>, url: Option<&str>) -> Result<Value> {
     ensure!(!vite || !web, "choose --web or --vite");
     let entry = option(&mut args, "--entry")?;
     let target = option(&mut args, "--target")?;
+    let mode = option(&mut args, "--mode")?;
     let path = root(&args)?;
+    if target.as_deref() == Some("browser") || mode.is_some() {
+        ensure!(
+            url.is_none()
+                && archive == bundle::Target::Directory
+                && !web
+                && !vite
+                && base.is_none()
+                && !(target.is_some() && mode.is_some()),
+            "choose one local build mode with --outDir"
+        );
+        let mut project = if matches!(mode.as_deref(), Some("web" | "vite")) {
+            Project::discover(path.clone(), entry)?
+        } else {
+            Project::for_build(path.clone(), entry)?
+        };
+        let dest = path.join(&output);
+        if let Some(mode) = mode {
+            project.render()?;
+            project.output(0, &mode)?.write(&dest)?;
+        } else {
+            project.export(&dest, crate::project::Output::Browser)?;
+        }
+        return Ok(json!({"output":output}));
+    }
     if let Some(target) = target {
         ensure!(
             url.is_none()
@@ -184,48 +199,45 @@ fn build(mut args: Vec<String>, url: Option<&str>) -> Result<Value> {
     Ok(value)
 }
 
-fn input(args: &[String]) -> Result<Option<Value>> {
-    match args {
-        [s] if s == "-" => Ok(Some(serde_json::from_reader(io::stdin().lock())?)),
-        [s] if s.starts_with('{') => Ok(Some(
-            serde_json::from_str(s).context("invalid JSON arguments")?,
-        )),
-        _ => Ok(None),
-    }
-}
-
-fn query(client: &Client, cmd: &str, args: &[String]) -> Result<Value> {
-    if let Some(q) = input(args)? {
-        return client.call(cmd, &q);
-    }
-    let q = match (cmd, args) {
-        ("edit", [path, old, new]) => json!({"path":path,"old":old,"new":new}),
-        ("edit", [name]) => {
-            ensure!(
-                !io::IsTerminal::is_terminal(&io::stdin()),
-                "pipe source into livepage edit FILE or specify OLD NEW"
-            );
-            let base = client.call("state", &json!({}))?["revision"]
-                .as_u64()
-                .context("missing revision")?;
-            let mut text = String::new();
-            io::stdin()
-                .take((livepage_rs::MAX_BYTES + 1) as u64)
-                .read_to_string(&mut text)?;
-            ensure!(text.len() <= livepage_rs::MAX_BYTES, "source exceeds 4 MiB");
-            json!({"base":base,"changes":{(name):text}})
+fn inspect(client: &Client, mut args: Vec<String>) -> Result<Value> {
+    let file = option(&mut args, "--screenshot")?;
+    let mut query = json!({});
+    for (flag, key) in [
+        ("--expect", "expect"),
+        ("--viewer", "viewer"),
+        ("--route", "route"),
+    ] {
+        if let Some(value) = option(&mut args, flag)? {
+            query[key] = json!(value);
         }
-        ("edit", _) => bail!("usage: livepage edit FILE [OLD NEW]"),
-        ("pair", []) => json!({}),
-        ("unpair", [id]) => json!({"viewer":id}),
-        ("page", [selector]) => json!({"selector":selector}),
-        ("preview" | "page" | "state" | "stop" | "comments", []) => json!({}),
-        ("save" | "restore" | "source", []) => {
-            json!({"base":client.call("state",&json!({}))?["revision"]})
-        }
-        _ => bail!("invalid {cmd} arguments. Run livepage --help"),
-    };
-    client.call(cmd, &q)
+    }
+    if let Some(ms) = option(&mut args, "--wait")? {
+        query["waitMs"] = json!(ms.parse::<u64>()?);
+    }
+    if let Some(path) = &file {
+        ensure!(path.ends_with(".png"), "choose a .png file");
+        query["screenshot"] = json!(true);
+    }
+    ensure!(
+        args.len() <= 1 && args.first().is_none_or(|s| !s.starts_with('-')),
+        "usage: livepage preview [CSS] [--expect TEXT] [--screenshot FILE.png]"
+    );
+    if let Some(selector) = args.first() {
+        query["selector"] = json!(selector);
+    }
+    let mut result = client.call("preview", &query)?;
+    if let Some(file) = file
+        && let Some(data) = result["png"].take().as_str()
+    {
+        let bytes = STANDARD.decode(data)?;
+        ensure!(
+            !Path::new(&file).is_symlink(),
+            "refusing to write a symlink"
+        );
+        fs::write(&file, &bytes)?;
+        result = json!({"output":file,"bytes":bytes.len(),"revision":result["revision"],"issues":result["issues"],"ok":result["ok"]});
+    }
+    Ok(result)
 }
 
 pub fn run(mut args: Vec<String>) -> Result<bool> {
@@ -254,11 +266,11 @@ pub fn run(mut args: Vec<String>) -> Result<bool> {
             println!("{HELP}");
             return Ok(true);
         }
-        "agent" => bail!(
-            "use livepage {} directly",
-            args.first().map_or("preview", String::as_str)
-        ),
         "dev" => {
+            if flag(&mut args, "-d") {
+                daemon(&args, machine)?;
+                return Ok(true);
+            }
             let port = option(&mut args, "--port")?
                 .map(|s| s.parse::<u16>())
                 .transpose()?
@@ -274,102 +286,91 @@ pub fn run(mut args: Vec<String>) -> Result<bool> {
             server::dev::run(roots, entry, port, machine)?;
             return Ok(true);
         }
-        "daemon" => {
-            daemon(&args, machine)?;
-            return Ok(true);
-        }
         "mcp" => {
-            client()?.stdio()?;
-            return Ok(true);
-        }
-        "serve" | "pool" | "browser" | "warm" | "build"
-            if matches!(name, "serve" | "pool" | "browser")
-                || (args.len() >= if name == "warm" { 2 } else { 3 }
-                    && args.iter().all(|a| !a.starts_with('-') || a == "--refresh")
-                    && args[1] != "--refresh") =>
-        {
-            args.insert(0, cmd);
-            crate::explicit(&args)?;
-            return Ok(true);
-        }
-        "warm" => {
-            let usage = if flag(&mut args, "--refresh") {
-                crate::cache::Usage::Refresh
+            let access = if flag(&mut args, "--source") {
+                Access::Source
             } else {
-                crate::cache::Usage::Reuse
+                Access::Standard
             };
+            ensure!(args.is_empty(), "usage: livepage mcp [--source]");
+            client()?.stdio(access)?;
+            return Ok(true);
+        }
+        "serve" => {
+            let template = flag(&mut args, "--template");
             let entry = option(&mut args, "--entry")?;
-            let mut p = Project::for_build(root(&args)?, entry)?;
-            serde_json::to_value(p.warm(usage)?)?
-        }
-        "build" if args.len() != 1 || !args[0].starts_with('{') && args[0] != "-" => {
-            build(args, url.as_deref())?
-        }
-        "check" | "lint" => {
-            if let Some(q) = input(&args)? {
-                client()?.call("check", &q)?
-            } else {
-                let positional = args.first().is_some_and(|s| !s.starts_with('-'));
-                let cwd = if positional && Path::new(&args[0]).is_dir() {
-                    folder(&args.remove(0))?
-                } else {
-                    if positional {
-                        args.insert(0, "--path".into())
-                    }
-                    env::current_dir()?
-                };
-                let q = diagnostics::query(&args)?;
-                if cwd == env::current_dir()? && url.is_some() {
-                    client()?.call("check", &q)?
-                } else if let Some(local) = running(&cwd) {
-                    local.call("check", &q)?
-                } else {
-                    diagnostics::check(&cwd, None, &q)?
-                }
-            }
-        }
-        "screenshot" => {
-            let selector = option(&mut args, "--selector")?;
-            ensure!(
-                args.len() <= 1,
-                "usage: livepage screenshot [FILE.png] [--selector CSS]"
-            );
-            let file = args.first().map_or("preview.png", String::as_str);
-            ensure!(file.ends_with(".png"), "choose a .png file");
-            let mut result = client()?.call("screenshot", &json!({"selector":selector}))?;
-            if let Some(data) = result["png"].take().as_str() {
-                let bytes = STANDARD.decode(data)?;
-                ensure!(!Path::new(file).is_symlink(), "refusing to write a symlink");
-                fs::write(file, &bytes)?;
-                result = json!({"output":file,"bytes":bytes.len(),"revision":result["revision"],"issues":result["issues"],"ok":result["ok"]});
-            }
-            result
-        }
-        "preview" if !(args.len() == 1 && (args[0] == "-" || args[0].starts_with('{'))) => {
-            let out = option(&mut args, "--outDir")?;
-            let port = option(&mut args, "--port")?
-                .map(|s| s.parse::<u16>())
-                .transpose()?;
+            let prepare = flag(&mut args, "--prepare");
+            let refresh = flag(&mut args, "--refresh");
             let path = root(&args)?;
-            let live = out.is_none() && port.is_none();
-            if live && args.is_empty() && url.is_some() {
-                query(&client()?, name, &[])?
-            } else if live && let Some(local) = running(&path) {
-                query(&local, name, &[])?
-            } else {
-                server::site::run(
-                    &path.join(out.as_deref().unwrap_or("dist")),
-                    port.unwrap_or_default(),
+            if prepare {
+                ensure!(!template, "prepare a checkout before serving a template");
+                let usage = if refresh {
+                    crate::cache::Usage::Refresh
+                } else {
+                    crate::cache::Usage::Reuse
+                };
+                return output::show(
+                    "prepare",
+                    &serde_json::to_value(Project::for_build(path, entry)?.warm(usage)?)?,
                     machine,
-                )?;
+                );
+            }
+            ensure!(!refresh, "use --prepare with --refresh");
+            let storage = if entry.is_some() {
+                crate::store::Storage::Local
+            } else {
+                crate::store::Storage::Auto
+            };
+            let project = Project::discover(path, entry)?;
+            if template {
+                server::pool(project.template()?)?;
+            } else {
+                server::serve(project, storage)?;
+            }
+            return Ok(true);
+        }
+        "build" => build(args, url.as_deref())?,
+        "lint" => {
+            let positional = args.first().is_some_and(|s| !s.starts_with('-'));
+            let cwd = if positional && Path::new(&args[0]).is_dir() {
+                folder(&args.remove(0))?
+            } else {
+                if positional {
+                    args.insert(0, "--path".into())
+                }
+                env::current_dir()?
+            };
+            let q = diagnostics::query(&args)?;
+            if cwd == env::current_dir()? && url.is_some() {
+                client()?.call("lint", &q)?
+            } else if let Some(local) = running(&cwd) {
+                local.call("lint", &q)?
+            } else {
+                diagnostics::check(&cwd, None, &q)?
+            }
+        }
+        "preview" => {
+            if let Some(dir) = option(&mut args, "--dist")? {
+                let port = option(&mut args, "--port")?
+                    .map(|p| p.parse::<u16>())
+                    .transpose()?;
+                ensure!(
+                    args.is_empty(),
+                    "usage: livepage preview --dist DIR [--port N]"
+                );
+                server::site::run(&folder(&dir)?, port.unwrap_or_default(), machine)?;
                 return Ok(true);
             }
+            inspect(&client()?, args)?
         }
-        "state" | "stop" if args.len() == 1 && Path::new(&args[0]).is_dir() => {
-            query(&Client::local(&folder(&args[0])?)?, name, &[])?
+        "stop" => {
+            let session = if args.is_empty() {
+                client()?
+            } else {
+                Client::local(&root(&args)?)?
+            };
+            session.call("stop", &json!({}))?
         }
-        "pair" | "unpair" | "preview" | "state" | "stop" | "page" | "edit" | "build" | "verify"
-        | "locate" | "save" | "restore" | "source" | "comments" => query(&client()?, name, &args)?,
         _ => bail!("unknown command {name}. Run livepage --help"),
     };
     output::show(name, &value, machine)

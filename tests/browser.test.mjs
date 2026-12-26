@@ -1,3 +1,4 @@
+import {asset} from './http.mjs';
 import {exampleCopy} from '../scripts/example.mjs';
 import {test,before,after} from 'node:test';
 import {chromium} from 'playwright-core';
@@ -23,13 +24,13 @@ after(async()=>{
 async function serve(t,dir,entry){
   const fixture=await exampleCopy(dir);
   t.after(fixture.remove);
-  const child=spawn(bin,['serve',fixture.root,entry],{stdio:['ignore','pipe','inherit']});
+  const child=spawn(bin,['serve',fixture.root,'--entry',entry],{stdio:['ignore','pipe','inherit']});
   t.after(()=>child.kill());
   const {token,url,error}=JSON.parse((await once(child.stdout,'data'))[0].toString());
   assert.equal(error,null);
   const headers={authorization:'Bearer '+token,'content-type':'application/json'};
   async function agent(path,body){
-    const r=await fetch(url+path,{headers,method:body?'POST':'GET',body:body&&JSON.stringify(body)});
+    const r=await fetch(url+'v2/'+path,{headers,method:'POST',body:JSON.stringify(body??{})});
     return [r.status,await r.json()];
   }
   const page=await browser.newPage();
@@ -41,13 +42,13 @@ async function serve(t,dir,entry){
 
 test('agent edits, stale revisions, diagnostics and temporary suffixes',async t=>{
   const {page,agent,url}=await serve(t,'examples/react','App.tsx');
-  assert.equal((await fetch(url+'state')).status,401);
+  assert.equal((await fetch(url+'v2/source')).status,401);
   const title=page.locator('h1');
   assert.equal(await title.evaluate(el=>getComputedStyle(el).fontSize),'30px');
   await page.getByRole('button').click();
   await page.getByText('Count 1').waitFor();
   const initial=await readFile('examples/react/App.tsx','utf8');
-  const change=(base,value)=>agent('edit',{base,changes:{'App.tsx':value}});
+  const change=(base,value)=>agent('editor/draft',{base,changes:{'App.tsx':value}});
   await change(0,initial.replace('React preview','New text'));
   await page.getByText('New text').waitFor();
   assert.equal(await page.locator('button').textContent(),'Count 1');
@@ -66,23 +67,24 @@ test('agent edits, stale revisions, diagnostics and temporary suffixes',async t=
   await page.getByText('Draft ready').waitFor();
   const [code,assets]=await agent('build',{base:5});
   assert.equal(code,200);
-  assert.match(assets['app.js'],/Draft ready/);
-  assert.doesNotMatch(assets['app.js'],/new Function|WebSocket/);
-  assert.equal((await agent('state'))[1].displayed,5);
+  const js=await asset(assets,'app.js');
+  assert.match(js,/Draft ready/);
+  assert.doesNotMatch(js,/new Function|WebSocket/);
+  assert.equal((await agent('preview'))[1].displayed,5);
 });
 
 for (const [name,entry,label] of [['vue','App.vue','Vue'],['react','App.tsx','React'],['dom','main.ts','DOM']]) {
   test(name+' static build and standalone WebAssembly editing',async t=>{
     const project='examples/'+name;
     const out=join(tmp,name);
-    execFileSync(bin,['build',project,entry,out]);
+    execFileSync(bin,['build',project,'--entry',entry,'--mode','client','--outDir',out]);
     assert.doesNotMatch(await readFile(join(out,'app.js'),'utf8'),/new Function|WebSocket|livepage_bg/);
     const page=await browser.newPage();
     t.after(()=>page.close());
     await page.goto('file://'+out+'/index.html');
     await page.getByText(label+' preview').waitFor();
     const site=out+'-web';
-    execFileSync(bin,['browser',project,entry,site]);
+    execFileSync(bin,['build',project,'--entry',entry,'--target','browser','--outDir',site]);
     const server=createServer(async(req,res)=>{
       const file=req.url==='/'?'index.html':req.url.slice(1);
       if(!/^[\w.-]+$/.test(file)){res.writeHead(400).end();return;}
