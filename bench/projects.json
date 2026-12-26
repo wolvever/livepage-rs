@@ -1,0 +1,294 @@
+[
+  {
+    "repo": "gabrielecirulli/2048",
+    "sha": "478b6ec346e3787f589e4af751378d06ded4cbbc",
+    "stack": "HTML",
+    "root": ".",
+    "sample": "index.html",
+    "tree": "2a5e7fd2b12e52e8e6d2ea984b116879cfee03a87a0c35329110dd30559cbcd6"
+  },
+  {
+    "repo": "bradtraversy/50projects50days",
+    "sha": "c92b0bc3a87fc95d44b89552b7b6a2eeb36ca481",
+    "stack": "HTML",
+    "root": "expanding-cards",
+    "sample": "index.html",
+    "tree": "066c2be345972386ce9aed1becfef537cddcd92d1e9572e0835aa8c0c809907f"
+  },
+  {
+    "repo": "doublespeakgames/adarkroom",
+    "sha": "1fada4620b6c66bd07bf15a3f1eb8223df8bc1d7",
+    "stack": "HTML",
+    "root": ".",
+    "sample": "index.html",
+    "tree": "50d2c0a33fc11dbcdb74a39ac9a3d15ad7809c0e1c0c499eb113b3b31520ef41"
+  },
+  {
+    "repo": "simonw/tools",
+    "sha": "61cd816bcc99e85819307543f1c5fb52def631f3",
+    "stack": "HTML",
+    "root": ".",
+    "sample": "word-counter.html",
+    "tree": "64083b9b88a9192865e097d97de0fd11d758cff8cddbf624cbd2940a936c65af"
+  },
+  {
+    "repo": "tastejs/todomvc",
+    "sha": "ff43b02e59dfa604386bb382034b2cd07c2bcd8a",
+    "stack": "Webpack",
+    "root": "examples/javascript-es6",
+    "sample": "src/app.js",
+    "dev": "dev",
+    "build": "build",
+    "tree": "7de74a171c2051e39b2ca5f570f573a265e95e3142b0832d94787a625606d9c0"
+  },
+  {
+    "repo": "hakimel/reveal.js",
+    "sha": "e240e175232fa2de660a02bc0d7bf5f655b159bb",
+    "stack": "Vite",
+    "root": ".",
+    "sample": "js/index.ts",
+    "dev": "dev",
+    "build": "build",
+    "tree": "aaf2248e223476300ad46af126cd67d04a9b3fbfd5de222fd5fd9214e3950e94"
+  },
+  {
+    "repo": "midudev/aprendiendo-react",
+    "sha": "10d39f943ab91aa70f4d1942515b44830bae2613",
+    "stack": "React/Vite",
+    "root": "projects/01-twitter-follow-card",
+    "sample": "src/App.jsx",
+    "dev": "dev",
+    "build": "build",
+    "tree": "5d48522261b51722840bf3a6b23d135222babe5a27e905d75c87f62b53efc6ee"
+  },
+  {
+    "repo": "alan2207/bulletproof-react",
+    "sha": "9506629ed003a561c6627735480cce4994244bb4",
+    "stack": "React/Vite",
+    "root": "apps/react-vite",
+    "sample": "src/main.tsx",
+    "dev": "dev",
+    "build": "build",
+    "tree": "b3bc9a546c153e2c2078ddeca39f7d5611d2dc105971b6312a50b3c8b2bc2ed4"
+  },
+  {
+    "repo": "usememos/memos",
+    "sha": "d45e355dfd0b7c292b8e25dfdbf005816b562613",
+    "stack": "React/Vite",
+    "root": "web",
+    "sample": "src/App.tsx",
+    "dev": "dev",
+    "build": "build",
+    "tree": "cde666f0184abe812fcba979f43c674996c3f48b8c1e20791947e6cf269bd37a"
+  },
+  {
+    "repo": "excalidraw/excalidraw",
+    "sha": "c2afe49b0c37eef1983e65fc6a4a15d873a1fd0c",
+    "stack": "React/Vite",
+    "root": "excalidraw-app",
+    "sample": "App.tsx",
+    "dev": "start",
+    "build": "build",
+    "tree": "868ec61ab4f048351f5216f78d1ff839a68b1ec98bad6baab3c58f8416479d4c"
+  },
+  {
+    "repo": "TanStack/query",
+    "sha": "591530f5225c75c7a2383fcab4a7fed61736a0cf",
+    "stack": "React/Vite",
+    "root": "examples/react/simple",
+    "sample": "src/index.tsx",
+    "dev": "dev",
+    "build": "build",
+    "tree": "2add657d185b7391e8a11c0955963b07bfa108334c60a1de79c8d393c9dea607"
+  },
+  {
+    "repo": "gothinkster/react-redux-realworld-example-app",
+    "sha": "ee72eba4056392c95a27bc48d385d3f54ba38a18",
+    "stack": "React/CRA",
+    "root": ".",
+    "sample": "src/components/App.js",
+    "dev": "start",
+    "build": "build",
+    "tree": "23be94ef47a592c6a1ace1fe0a919807b3f8ffd1378cec692b44f61218f1d902"
+  },
+  {
+    "repo": "taniarascia/takenote",
+    "sha": "e0eddbb9a21ae4cf4c4c7c183f29cfd666e08331",
+    "stack": "React/Webpack",
+    "root": ".",
+    "sample": "src/client/containers/App.tsx",
+    "dev": "dev",
+    "build": "build",
+    "tree": "e46b18586934e583ad2fec8d491cd1b48e40babe5340404642ab57402cae0ab1"
+  },
+  {
+    "repo": "shadcn-ui/taxonomy",
+    "sha": "298a8857c7128a0d121e7f699dfd729f23b3966d",
+    "stack": "Next",
+    "root": ".",
+    "sample": "app/(auth)/login/page.tsx",
+    "dev": "dev",
+    "build": "build",
+    "tree": "734ff1136576e4181c155296c5296ee5f4210bf650243eb756f511581cb2f390"
+  },
+  {
+    "repo": "vercel/commerce",
+    "sha": "f7521d57d29f0eb3d23c1399cf9bb299d61fcd21",
+    "stack": "Next",
+    "root": ".",
+    "sample": "app/page.tsx",
+    "dev": "dev",
+    "build": "build",
+    "tree": "af195c6e961236a66cd7053a9d243bd6fd0537bbf4aec6718a54897ca4dd10ab"
+  },
+  {
+    "repo": "tldraw/make-real",
+    "sha": "928c4c4176fbe84fef4e4c3573e325d12cddbe4d",
+    "stack": "Next",
+    "root": ".",
+    "sample": "app/makereal.tldraw.com/page.tsx",
+    "dev": "dev",
+    "build": "build",
+    "tree": "49b9189778901213e4bb0f18eaa4207ebc02945076ea73c7b36a92fe0770ee1f"
+  },
+  {
+    "repo": "remix-run/indie-stack",
+    "sha": "56abb93bf81f635b574d9ca23eed05602699458a",
+    "stack": "Remix",
+    "root": ".",
+    "sample": "app/routes/_index.tsx",
+    "dev": "dev",
+    "build": "build",
+    "tree": "f9fd08cf37f03943c64465cee9f1036bb1fd73a5073f9b7de47a2714ace735b0"
+  },
+  {
+    "repo": "antfu/vitesse-lite",
+    "sha": "0b352977755e1f7f6399698e308777760409ca71",
+    "stack": "Vue/Vite",
+    "root": ".",
+    "sample": "src/pages/index.vue",
+    "dev": "dev",
+    "build": "build",
+    "tree": "89d8df8638637556b63de4c14e6eaf98611ecba395c1419310cbe1559b028b20"
+  },
+  {
+    "repo": "antfu/vitesse",
+    "sha": "a8785264f83c2ebe1b3cf689296775a4949957c8",
+    "stack": "Vue/ViteSSG",
+    "root": ".",
+    "sample": "src/pages/index.vue",
+    "dev": "dev",
+    "build": "build",
+    "tree": "d2c87a519e7410fbae30b76cba5ab23dfe6dc39d006221aba0b3f5f87b4fa3e3"
+  },
+  {
+    "repo": "CorentinTh/it-tools",
+    "sha": "d505845f918e946ec300af7b36efc107e2f66e9e",
+    "stack": "Vue/Vite",
+    "root": ".",
+    "sample": "src/App.vue",
+    "dev": "dev",
+    "build": "build",
+    "tree": "912048bb04bd21f020acacb44012e5a1eb474fb63fb42513a5308146bba8fb9d"
+  },
+  {
+    "repo": "louislam/uptime-kuma",
+    "sha": "90ad84f78c9f4ae9a00b0dc38cc90496694e6b73",
+    "stack": "Vue/Vite",
+    "root": ".",
+    "sample": "src/App.vue",
+    "dev": "dev",
+    "build": "build",
+    "tree": "93a3875aa8b759895f91715b20d91584339c7b360f9a8975524bdd8bed96a6bf"
+  },
+  {
+    "repo": "PanJiaChen/vue-element-admin",
+    "sha": "6858a9ad67483025f6a9432a926beb9327037be3",
+    "stack": "Vue/CLI",
+    "root": ".",
+    "sample": "src/App.vue",
+    "dev": "dev",
+    "build": "build:prod",
+    "tree": "f985fb7a8edffb6b873407c4fbf5a7c8805c4f5cdb0955e9725a6cf4aa0988ca"
+  },
+  {
+    "repo": "vuejs/docs",
+    "sha": "f66b5825d64a722ea6abc6eaae9974aa09c0c109",
+    "stack": "VitePress",
+    "root": ".",
+    "sample": "src/index.md",
+    "dev": "dev",
+    "build": "build",
+    "tree": "2ceae9b7ad73735ca84927e571b8ef9c3f5b46b1ccb4aa4ca13bf9ab94c87f96"
+  },
+  {
+    "repo": "nuxt/hackernews",
+    "sha": "c2454270057f71fe93c6a12b8a7139d5d29f676d",
+    "stack": "Nuxt",
+    "root": ".",
+    "sample": "app/app.vue",
+    "dev": "dev",
+    "build": "build",
+    "tree": "34e1bad44d2dcd5b4bcbd3de4cfcc89f25a8812f750b50e8576c113cac29bef9"
+  },
+  {
+    "repo": "elk-zone/elk",
+    "sha": "8b6ffc779891afa4282fd50545e90719a5e575b7",
+    "stack": "Nuxt",
+    "root": ".",
+    "sample": "app/app.vue",
+    "dev": "dev",
+    "build": "build",
+    "tree": "1b917a2b5a02c909044c6396c3a611de361fbebbe33dabe992b25fe944c97299"
+  },
+  {
+    "repo": "sveltejs/realworld",
+    "sha": "df796708040f5200ec572b28ab7f88ecee5794dd",
+    "stack": "SvelteKit",
+    "root": ".",
+    "sample": "src/routes/+page.svelte",
+    "dev": "dev",
+    "build": "build",
+    "tree": "6b86ed317ced46182f884088f25bcd494ab145b3cb773d7fc6efafe962bf2951"
+  },
+  {
+    "repo": "solidjs/solid-docs",
+    "sha": "6c3aad68785afde886478ad9a33a8e9fac1712ca",
+    "stack": "SolidStart",
+    "root": ".",
+    "sample": "src/app.tsx",
+    "dev": "dev",
+    "build": "build",
+    "tree": "bf71e2cc123e93e229e117cb3dddcce70094b4228760430fe21c97438833455e"
+  },
+  {
+    "repo": "preactjs/preact-www",
+    "sha": "9bf32a4f9070875ce909139da30069700daae297",
+    "stack": "Preact/Vite",
+    "root": ".",
+    "sample": "content/en/index.md",
+    "dev": "dev",
+    "build": "build",
+    "tree": "ed1f7e838f21c46fe387fb55dca536165a77e4f6dd1a1c7eb19d34839902ed10"
+  },
+  {
+    "repo": "satnaing/astro-paper",
+    "sha": "217c4e3362aa481951a6e1cc8ebde4a468f1074c",
+    "stack": "Astro",
+    "root": ".",
+    "sample": "src/pages/index.astro",
+    "dev": "dev",
+    "build": "build",
+    "tree": "60073c95713b73e45e2257b805901928e141ecd5cf84ad4dff51e4eadcaa0573"
+  },
+  {
+    "repo": "gothinkster/angular-realworld-example-app",
+    "sha": "a7a19c511b0b25aab1d929a4c0fe6ba55aaeff5c",
+    "stack": "Angular",
+    "root": ".",
+    "sample": "src/app/app.component.ts",
+    "dev": "start",
+    "build": "build",
+    "tree": "3ecd467503a35604a29ca0992e7051c986ed8df3d837c059fdb7869f2263d346"
+  }
+]

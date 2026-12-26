@@ -151,8 +151,6 @@ The native compiler expects static imports and a single entry. For a fixed produ
 
 ## Checks
 
-See [agent benchmarks and reproduction steps](docs/agents.md) for the CLI, MCP and Chrome measurements.
-
 ```sh
 cargo test
 cargo clippy --all-targets --all-features -- -D warnings
@@ -161,43 +159,15 @@ npm run wasm
 npm test
 ```
 
-The browser tests need Google Chrome. The benchmark needs a disposable project copy with a unique visible heading in the selected module. It writes to that module in watch mode. Run a server and pass its PID. Set TOKEN in agent mode.
+The browser tests need Google Chrome.
+
+## Evaluation
+
+Use the [30-project corpus](docs/evaluation.md) for compatibility and performance. It covers HTML, React, Vue, Preact, Angular, SvelteKit, SolidStart, Astro, Next, Nuxt and more. Each source tree is pinned to a GitHub commit. Keep the corpus separate from the Livepage checkout.
 
 ```sh
-node scripts/bench.mjs watch "$URL" "$PID" "$PROJECT" src/pages/Home.tsx 'Page title' 40
+python3 bench/fetch.py "$CORPUS"
+npm run --silent bench -- "$CORPUS"
 ```
 
-Use `agent` for HTTP edits or `browser` for in-page edits. The harness starts fresh Chrome, blocks non-loopback HTTP requests and reports edit-to-DOM and two-animation-frame p50 and p95 times. It samples server and browser process trees. RSS can count shared pages many times. On macOS the harness also reads physical footprint via Python 3. Samples are snapshots, so they can miss short-lived helper processes.
-
-To benchmark a pool, use Node 24 and Chrome. Choose a module with a unique, literal heading in its JSX. The harness saves one private heading per workspace and then streams an unfinished draft. It leaves the template and cache untouched.
-
-```sh
-"$bin" serve /path/to/starter --entry src/main.tsx --prepare --json
-LIVEPAGE_BROWSER=chrome node scripts/bench-pool.mjs /path/to/starter src/main.tsx src/pages/Home.tsx 'Page title' 1000
-LIVEPAGE_BROWSER=chrome node scripts/bench-pool.mjs /path/to/starter src/main.tsx src/pages/Home.tsx 'Page title' 1000 --files
-LIVEPAGE_BROWSER=shell node scripts/bench-pool.mjs /path/to/starter src/main.tsx src/pages/Home.tsx 'Page title' 1000
-```
-
-The JSON report separates process startup, workspace creation, HTTP verification, initial frame delivery and edit-to-patch latency. `saveAndVerifyCpu` and `draftCpu` report elapsed milliseconds and CPU milliseconds for the service, browser and test driver. The driver uses 16 concurrent requests, keeps all workspaces live and checks a distinct edit in each. Each protocol client reads and acknowledges frames. One browser tab checks the initial heading and its edit. The tab timings start at navigation. Two animation frames approximate paint. A missing frame measurement is `null`. For each memory pair the first value covers the service tree and the second covers the browser. The `--files` run writes one private file per workspace. Driver memory is separate. Repeat with an unprepared template to measure a cache miss.
-
-### Measurements with 1,000 workspaces
-
-See [the v2 shared workspace test](docs/agents.md#v2-shared-workspaces), the [earlier CPU and physical memory measurements](docs/inspection.md#v1-cpu-and-memory-with-1000-workspaces), [empty-folder startup](docs/cli.md#fresh-chrome-and-an-empty-folder) and [earlier Tailwind measurements](docs/inspection.md#benchmark).
-
-#### Earlier cache comparison at `c8b5691`
-
-Each workspace received a unique heading edit and a streaming draft. After a restart, all saved edits matched the expected source and all drafts were gone. The results below are medians of three release runs per condition on an Apple M1 with 16 GiB, macOS 26.5.1, Node 24 and Chrome 159. The React 18 app used a custom Tailwind 3 configuration and 40 reachable modules. A cache miss built the shared template once in memory.
-
-| Measurement | Prepared | Missing snapshot |
-| --- | ---: | ---: |
-| Process launch to pool ready | 84.4 ms | 1,726.9 ms |
-| Launch to 1,000 workspace URLs | 248.4 ms | 1,973.3 ms |
-| Launch through all 1,000 HTTP state checks | 532.2 ms | 2,377.9 ms |
-| Service tree just after state checks | 13.0 MiB | 247.7 MiB |
-| Service after helpers exit | 13.0 MiB | 14.1 MiB |
-| Service with 1,000 protocol clients and one open tab | 15.6 MiB | 17.8 MiB |
-| Service after 1,000 saved edits | 70.9 MiB | 71.9 MiB |
-| Service with 1,000 open drafts | 83.2 MiB | 84.5 MiB |
-| Restart to 1,000 saved workspaces open | 661.1 ms | 2,623.7 ms |
-
-With the prepared template, a completed edit reached its protocol client after saving in 18.09 ms at p50 and 27.30 ms at p95. Streaming draft times were 12.32 and 20.20 ms. After saves the service and one Chrome tab together used 264.0 MiB of physical memory. Including the Node load driver raised the total to 646.7 MiB. See [persistence, memory and test conditions](docs/workspaces.md#benchmark).
+This checks source integrity and measures local reads. See the [first results](docs/corpus-results.md) and [proposed engine design](docs/engine-design.md). See [the evaluation guide](docs/evaluation.md) for release builds and interactive Chrome trials. Past measurements in the other guides describe older workloads. Exclude them from comparisons with this corpus.
