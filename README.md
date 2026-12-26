@@ -100,13 +100,13 @@ The default component ZIP contains `index.html`, `app.js`, `vendor.js`, `style.c
 
 ## Agents and browsers
 
-Run `livepage mcp` in a project with an active dev session. For a private service, set `LIVEPAGE_URL` to the workspace `url` and `LIVEPAGE_TOKEN` to `agentToken`. Keep these values on the control process. Use `sourceToken` and `mcp --source` only when the client needs remote `read` and `edit`. Those tools support exact replacements in existing files. Use your normal file tools to create files.
+See [Claude Code and Codex setup](docs/agents.md#claude-code-and-codex). Run `livepage mcp` in a project with an active dev session. For a private service, set `LIVEPAGE_URL` to the workspace `url` and `LIVEPAGE_TOKEN` to `agentToken`. Keep these values on the control process. Use `sourceToken` and `mcp --source` only when the client needs remote `read` and `edit`. Those tools support exact replacements in existing files. Use your normal file tools to create files.
 
 1. Write a file. Call `preview` with `{"selector":"h1","expect":"Welcome"}` to wait for visible text. For an exact disk write, include `after` with its `path` and `sha256`. An empty request reads status without starting a browser.
 2. Run `lint` with `{"ignore":["TS6133"]}` to omit a known rule from the report.
 3. Call `build`. Keep the returned `id`. Send it as `since` on the next build to get changed and removed paths. Request `manifest:true` for hashes and sizes. Use `downloadUrl` to fetch the ZIP.
 
-The host can [connect a user's Chrome tab](docs/api.md#connect-the-users-chrome-tab). A selector reads that tab when selected. Screenshots use a separate Chrome session. [The owner API](docs/api.md#editor) supports visual edits, temporary drafts, undo and review comments.
+The host can [connect a user's Chrome tab](docs/api.md#connect-the-users-chrome-tab) with `livepage preview --connect`. A selector reads that tab when selected. Screenshots use a separate Chrome session. [The owner API](docs/api.md#editor) supports visual edits, temporary drafts, undo and review comments.
 
 ## Browser-only editing
 

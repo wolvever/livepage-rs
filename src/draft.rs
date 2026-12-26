@@ -30,6 +30,9 @@ pub enum Change {
 struct File {
     text: Arc<String>,
     tail: String,
+    #[cfg(not(target_arch = "wasm32"))]
+    #[serde(skip)]
+    hash: std::sync::OnceLock<Arc<str>>,
 }
 
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
@@ -134,7 +137,7 @@ impl Draft {
                         path.to_owned(),
                         Some(File {
                             text: Arc::new(text.to_owned()),
-                            tail: String::new(),
+                            ..File::default()
                         }),
                     );
                 }
@@ -165,10 +168,33 @@ impl Draft {
     }
 
     fn local(&mut self, path: &str) -> &mut File {
-        self.files
+        let file = self
+            .files
             .entry(path.to_owned())
             .or_insert_with(|| self.base.get(path).cloned().flatten())
-            .get_or_insert_default()
+            .get_or_insert_default();
+        #[cfg(not(target_arch = "wasm32"))]
+        file.hash.take();
+        file
+    }
+
+    // Shared, immutable template files pay for the digest only on the first read.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn sha256(&self, path: &str) -> Option<&str> {
+        use sha2::{Digest, Sha256};
+        let f = self.file(path)?;
+        Some(f.hash.get_or_init(|| {
+            let mut hasher = Sha256::new();
+            hasher.update(f.text.as_bytes());
+            hasher.update(f.tail.as_bytes());
+            let digits = b"0123456789abcdef";
+            let mut hex = String::with_capacity(64);
+            for byte in hasher.finalize() {
+                hex.push(char::from(digits[usize::from(byte >> 4)]));
+                hex.push(char::from(digits[usize::from(byte & 15)]));
+            }
+            hex.into()
+        }))
     }
 
     pub fn is_open(&self) -> bool {

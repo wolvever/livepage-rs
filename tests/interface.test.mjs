@@ -81,3 +81,39 @@ test('preview can wait for the first file before opening a browser',async t=>{
   assert.equal(first.text,'First',JSON.stringify(first));
   assert.equal(first.revision,1);
 });
+
+test('MCP preview can finish while lint is running and omits redundant tab metadata',async t=>{
+  const {createServer}=await import('node:http');
+  const {createInterface}=await import('node:readline');
+  let release;
+  const server=createServer((req,res)=>{
+    res.setHeader('content-type','application/json');
+    if(req.url==='/v2/lint'){
+      release=()=>res.end('{"ok":true,"issues":[],"revision":2}');
+      server.emit('lintStarted');
+      return;
+    }
+    res.end(JSON.stringify({text:'Current',heading:'Current',matches:1,revision:2,displayed:2,savedRevision:2,
+      viewer:'tab',viewers:['tab'],url:'http://example.test',ok:true,issues:[]}));
+  });
+  server.listen(0,'127.0.0.1');
+  await once(server,'listening');
+  const child=spawn(bin,['mcp'],{env:{LIVEPAGE_TOKEN:'test',LIVEPAGE_URL:'http://127.0.0.1:'+server.address().port}});
+  t.after(()=>{release?.();child.kill();server.closeAllConnections();server.close()});
+  const lines=createInterface({input:child.stdout})[Symbol.asyncIterator]();
+  const send=(id,name,args)=>child.stdin.write(JSON.stringify({id,method:'tools/call',params:{name,arguments:args}})+'\n');
+  const running=once(server,'lintStarted',{signal:AbortSignal.timeout(5000)});
+  send(1,'lint',{});
+  await running;
+  send(2,'preview',{selector:'h1',viewer:'tab'});
+  const deadline=setTimeout(release,2000);
+  const preview=JSON.parse((await lines.next()).value);
+  clearTimeout(deadline);
+  assert.equal(preview.id,2);
+  const result=JSON.parse(preview.result.content[0].text);
+  assert.equal(result.text,'Current');
+  assert.equal(result.viewer,'tab');
+  for(const key of ['heading','url','viewers'])assert(!(key in result));
+  release();
+  assert.equal(JSON.parse((await lines.next()).value).id,1);
+});

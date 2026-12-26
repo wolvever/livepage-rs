@@ -186,13 +186,16 @@ if(viewer){
       };
       let el=find(q.selector);
       if(q.action==='click')el.click();
+      // Allow click handlers to commit queued state before reading the DOM.
+      if(q.action==='click')await new Promise(resolve=>setTimeout(resolve,0));
       const stop=performance.now()+1800;
       let text;
-      do{
-        await new Promise(resolve=>setTimeout(resolve,20));
+      for(;;){
         el=find(q.after??q.selector);
         text=el.textContent.trim().slice(0,1024);
-      }while(q.expect!=null&&q.expect!==text&&performance.now()<stop);
+        if(q.expect==null||q.expect===text||performance.now()>=stop)break;
+        await new Promise(resolve=>setTimeout(resolve,16));
+      }
       if(q.expect!=null&&q.expect!==text)throw Error('Unexpected text '+text);
       send({text,tag:el.localName,visible:!!el.getClientRects().length,anchor:q.action==='locate'?anchor(el):undefined});
     }catch(e){send({error:e.message});}

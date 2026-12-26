@@ -1,51 +1,26 @@
-use crate::{project::Project, tools::ROOT};
+use crate::{
+    project::Project,
+    tools::{ROOT, Tools},
+};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::Write,
     path::Path,
-    process::{Command, Stdio},
-    sync::Mutex,
+    sync::{Mutex, OnceLock},
 };
 
 // Checks are independent of the transform worker and never hold the workspace lock.
 static CHECK: Mutex<()> = Mutex::new(());
 static PAGE: Mutex<()> = Mutex::new(());
 
-fn run(dir: &Path, script: &str, input: &Value) -> Result<Value> {
-    let mut child = Command::new("node")
-        .arg(Path::new(ROOT).join("scripts").join(script))
-        .current_dir(dir)
-        .env_remove("LIVEPAGE_TOKEN")
-        .env_remove("LIVEPAGE_URL")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let sent = child
-        .stdin
-        .take()
-        .context("missing input")?
-        .write_all(&serde_json::to_vec(input)?);
-    let result = child.wait_with_output()?;
-    ensure!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-            .chars()
-            .take(1200)
-            .collect::<String>()
-    );
-    sent?;
-    Ok(serde_json::from_slice(&result.stdout)?)
-}
-
-pub fn page(input: &Value) -> Result<Value> {
+pub fn page(input: Value) -> Result<Value> {
     let _slot = PAGE
         .try_lock()
         .map_err(|_| anyhow::anyhow!("browser busy"))?;
-    run(Path::new(ROOT), "page.mjs", input)
+    static BROWSER: OnceLock<Tools> = OnceLock::new();
+    let worker = BROWSER.get_or_init(|| Tools::worker(Path::new(ROOT), "page.mjs"));
+    Ok(serde_json::from_str(&worker.run(input)?)?)
 }
 
 // External project checkers need normal paths for imports and globs. Only a changed
@@ -102,14 +77,57 @@ fn snapshot(project: &Project, query: &Value) -> Result<tempfile::TempDir> {
     Ok(dir)
 }
 
+// Resolve defaults for every request so new rules take effect without a restart.
+fn rules(root: &Path) -> Value {
+    let paths: &[(&str, &[&str])] = &[
+        ("biome", &["biome.json", "biome.jsonc"]),
+        (
+            "eslint",
+            &[
+                "eslint.config.js",
+                "eslint.config.mjs",
+                "eslint.config.cjs",
+                "eslint.config.ts",
+                ".eslintrc.json",
+                ".eslintrc.cjs",
+                ".eslintrc.js",
+            ],
+        ),
+        (
+            "typescript",
+            &["tsconfig.check.json", "tsconfig.app.json", "tsconfig.json"],
+        ),
+        ("ast-grep", &["sgconfig.yml", "sgconfig.yaml"]),
+    ];
+    let mut configs = json!({});
+    for &(name, choices) in paths {
+        configs[name] = json!(choices.iter().find(|p| root.join(p).exists()));
+    }
+    configs
+}
+
 pub fn check(root: &Path, overlay: Option<&Project>, query: &Value) -> Result<Value> {
     let _slot = CHECK.try_lock().map_err(|_| anyhow::anyhow!("lint busy"))?;
-    let dir = overlay.map(|p| snapshot(p, query)).transpose()?;
-    let mut report = run(
-        dir.as_ref().map_or(root, |d| d.path()),
-        "check.mjs",
-        &json!({"query":query,"project":root}),
-    )?;
+    static ADAPTER: OnceLock<Tools> = OnceLock::new();
+    let configs = rules(root);
+    let automatic = query["tools"].is_null()
+        && query["config"]
+            .as_object()
+            .is_none_or(serde_json::Map::is_empty);
+    let mut report = if automatic
+        && configs
+            .as_object()
+            .is_none_or(|m| m.values().all(Value::is_null))
+    {
+        json!({"run":[],"failures":[{"message":"No tools selected or project rule files found"}],"issues":[]})
+    } else {
+        let dir = overlay.map(|p| snapshot(p, query)).transpose()?;
+        let cwd = dir.as_ref().map_or(root, |d| d.path());
+        let adapter = ADAPTER.get_or_init(|| Tools::worker(Path::new(ROOT), "check.mjs"));
+        serde_json::from_str(
+            &adapter.run(json!({"query":query,"project":root,"cwd":cwd,"configs":configs}))?,
+        )?
+    };
     let ignore: Vec<String> =
         serde_json::from_value(query.get("ignore").cloned().unwrap_or(json!([])))?;
     let limit = query["limit"].as_u64().unwrap_or(50).min(500);

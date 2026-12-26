@@ -128,6 +128,25 @@ impl Client {
                 .header("Authorization", auth)
                 .header("Content-Type", "application/json")
                 .send(serde_json::to_vec(input)?)?,
+            "connect" => self
+                .http
+                .post(format!("{url}viewers"))
+                .header("Authorization", auth)
+                .header("Content-Type", "application/json")
+                .send("{}")?,
+            "disconnect" => {
+                let id = input["viewer"].as_str().context("expected a viewer ID")?;
+                ensure!(
+                    id.starts_with('p')
+                        && id.len() == 49
+                        && id[1..].bytes().all(|b| b.is_ascii_hexdigit()),
+                    "invalid viewer ID"
+                );
+                self.http
+                    .delete(format!("{url}viewers/{id}"))
+                    .header("Authorization", auth)
+                    .call()?
+            }
             "stop" => self
                 .http
                 .delete(format!("{url}session"))
@@ -166,6 +185,7 @@ impl Client {
                     .filter(|v| supported.contains(v))
                     .unwrap_or("2025-11-25");
                 json!({"protocolVersion":version,"capabilities":{"tools":{}},
+                   "instructions":"Edit project files directly. Use preview with expect or after to confirm updates. Pass viewer for a connected tab. Screenshots use fresh storage. Build returns a ZIP link.",
                    "serverInfo":{"name":"livepage","version":env!("CARGO_PKG_VERSION")}})
             }
             Some("ping") => json!({}),
@@ -188,10 +208,27 @@ impl Client {
                             {"type":"text","text":json!({"revision":value["revision"],"issues":value["issues"]}).to_string()}],
                             "isError":value["ok"]==false}}));
                     }
-                    Ok(value) => (
-                        value.get("error").is_some_and(|e| !e.is_null()) || value["ok"] == false,
-                        value.to_string(),
-                    ),
+                    Ok(mut value) => {
+                        let failed = value.get("error").is_some_and(|e| !e.is_null())
+                            || value["ok"] == false;
+                        if name == "preview"
+                            && !failed
+                            && let Some(fields) = value.as_object_mut()
+                        {
+                            if fields.contains_key("text") {
+                                // A DOM response identifies the selected tab. Discovery metadata
+                                // belongs to a status request and can list many unrelated viewers.
+                                for key in ["viewers", "clients", "heading", "url", "ready"] {
+                                    fields.remove(key);
+                                }
+                            }
+                            fields.remove("pid");
+                            fields.retain(|_, v| {
+                                !v.is_null() && !v.as_array().is_some_and(Vec::is_empty)
+                            });
+                        }
+                        (failed, value.to_string())
+                    }
                     Err(err) => (true, err.to_string()),
                 };
                 json!({"content":[{"type":"text","text":text}],"isError":failed})
@@ -203,19 +240,44 @@ impl Client {
 
     pub fn stdio(&self, access: Access) -> Result<()> {
         let tools = interface::tools(access);
-        let mut out = io::stdout().lock();
-        for line in io::stdin().lock().lines() {
-            let response = match serde_json::from_str(&line?) {
-                Ok(request) => self.rpc(request, &tools),
-                Err(_) => Some(
-                    json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse error"}}),
-                ),
-            };
+        let send = |response: Option<Value>| -> Result<()> {
             if let Some(value) = response {
+                let mut out = io::stdout().lock();
                 writeln!(out, "{value}")?;
                 out.flush()?;
             }
-        }
-        Ok(())
+            Ok(())
+        };
+        // Keep source operations ordered. A slow checker must not hold up preview
+        // or ping. Limit each connection to a single outstanding lint worker.
+        std::thread::scope(|scope| {
+            let mut pending = None;
+            let lint = |request| send(self.rpc(request, &tools));
+            for line in io::stdin().lock().lines() {
+                let Ok(request) = serde_json::from_str::<Value>(&line?) else {
+                    send(Some(
+                        json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse error"}}),
+                    ))?;
+                    continue;
+                };
+                if request["method"] == "tools/call" && request["params"]["name"] == "lint" {
+                    finish(pending.take())?;
+                    pending = Some(
+                        std::thread::Builder::new().spawn_scoped(scope, move || lint(request))?,
+                    );
+                } else {
+                    send(self.rpc(request, &tools))?;
+                }
+            }
+            finish(pending)
+        })
     }
+}
+
+fn finish(task: Option<std::thread::ScopedJoinHandle<'_, Result<()>>>) -> Result<()> {
+    if let Some(task) = task {
+        task.join()
+            .map_err(|_| anyhow::anyhow!("lint worker stopped"))??;
+    }
+    Ok(())
 }

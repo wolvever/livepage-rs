@@ -29,6 +29,10 @@ struct Reply {
 
 impl Tools {
     pub fn new(root: &Path) -> Self {
+        Self::worker(root, "tools.mjs")
+    }
+
+    pub fn worker(root: &Path, script: &'static str) -> Self {
         let (tx, rx) = mpsc::sync_channel::<Job>(0);
         let dir = root.to_owned();
         thread::spawn(move || {
@@ -47,7 +51,7 @@ impl Tools {
                     }
                 }
                 drop(vue);
-                if let Err(err) = batch(&dir, first, &rx) {
+                if let Err(err) = batch(&dir, script, first, &rx) {
                     eprintln!("tools: {err}");
                 }
             }
@@ -64,9 +68,12 @@ impl Tools {
     }
 }
 
-fn batch(root: &Path, mut job: Job, rx: &mpsc::Receiver<Job>) -> Result<()> {
+fn batch(root: &Path, script: &str, mut job: Job, rx: &mpsc::Receiver<Job>) -> Result<()> {
     let mut child = match Command::new("node")
-        .arg(Path::new(ROOT).join("scripts/tools.mjs"))
+        .arg(Path::new(ROOT).join("scripts").join(script))
+        .arg("--worker")
+        .env_remove("LIVEPAGE_TOKEN")
+        .env_remove("LIVEPAGE_URL")
         .current_dir(root)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -85,8 +92,9 @@ fn batch(root: &Path, mut job: Job, rx: &mpsc::Receiver<Job>) -> Result<()> {
     loop {
         let mut response = String::new();
         let mut request = || -> Result<Reply> {
-            serde_json::to_writer(&mut input, &job.input)?;
-            input.write_all(b"\n")?;
+            let mut line = serde_json::to_vec(&job.input)?;
+            line.push(b'\n');
+            input.write_all(&line)?;
             reader.read_line(&mut response)?;
             Ok(serde_json::from_str(&response)?)
         };

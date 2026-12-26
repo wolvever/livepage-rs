@@ -1,4 +1,24 @@
 use super::*;
+
+// Bytes retains an Arc while the socket writes, with no copy of the JS or HTML.
+struct Text(Arc<String>);
+impl AsRef<[u8]> for Text {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+}
+pub(super) fn text_bytes(data: &Arc<String>) -> Bytes {
+    Bytes::from_owner(Text(Arc::clone(data)))
+}
+
+fn release_bytes(release: &Release, name: &str) -> Option<Bytes> {
+    let data = release.asset(name)?;
+    Some(match crate::assets::bytes(name, data).ok()? {
+        std::borrow::Cow::Borrowed(_) => text_bytes(data),
+        std::borrow::Cow::Owned(bytes) => Bytes::from(bytes),
+    })
+}
+
 pub(super) fn content(name: &str) -> &'static str {
     if let Some(mime) = crate::assets::mime(name) {
         mime
@@ -37,7 +57,7 @@ pub(super) async fn site_file(
                 (header::CONTENT_TYPE, content(&name)),
                 (header::CACHE_CONTROL, "no-store"),
             ],
-            bytes.as_str().to_owned(),
+            text_bytes(bytes),
         )
             .into_response();
     }
@@ -52,11 +72,18 @@ pub(super) async fn review(
         return StatusCode::NOT_FOUND.into_response();
     }
     let mime = content(&name);
-    let data = tokio::task::spawn_blocking(move || -> Option<Vec<u8>> {
-        let w = app.project.lock().ok()?;
-        let release = Release::pinned(&w.db, &w.id, rev, &mode, Some(&name)).ok()??;
-        let (path, data) = release.files().next()?;
-        Some(crate::assets::bytes(path, data).ok()?.into_owned())
+    let data = tokio::task::spawn_blocking(move || -> Option<Bytes> {
+        if let Some(release) = app.cached_pin(rev, &mode) {
+            return release_bytes(&release, &name);
+        }
+        let (db, id) = {
+            let w = app.project.lock().ok()?;
+            (Arc::clone(&w.db), w.id.to_owned())
+        };
+        release_bytes(
+            &Release::pinned(&db, &id, rev, &mode, Some(&name)).ok()??,
+            &name,
+        )
     })
     .await;
     match data {
@@ -86,19 +113,29 @@ pub(super) async fn download(
             .query()
             .and_then(|q| q.strip_prefix("mode="))
             .unwrap_or("client");
-        let mut w = app
-            .project
-            .lock()
-            .map_err(|_| anyhow!("project unavailable"))?;
-        let release = if let Some(release) = Release::pinned(&w.db, &w.id, base, mode, None)? {
-            Arc::new(release)
-        } else {
-            anyhow::ensure!(w.latest(), "unsaved draft");
-            let release = w.project.output(base, mode)?;
-            release.pin(&w.db, &w.id, base, mode)?;
-            release
+        if let Some(release) = app.cached_pin(base, mode) {
+            return release.archive();
+        }
+        let (db, id) = {
+            let w = app
+                .project
+                .lock()
+                .map_err(|_| anyhow!("project unavailable"))?;
+            (Arc::clone(&w.db), w.id.to_owned())
         };
-        drop(w);
+        if let Some(release) = Release::pinned(&db, &id, base, mode, None)? {
+            return release.archive();
+        }
+        let mut project = {
+            let w = app
+                .project
+                .lock()
+                .map_err(|_| anyhow!("project unavailable"))?;
+            anyhow::ensure!(w.latest(), "unsaved draft");
+            w.project.clone()
+        };
+        let release = project.output(base, mode)?;
+        app.pin_release(&db, &id, base, mode, &release)?;
         release.archive()
     })
     .await;

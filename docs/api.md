@@ -21,7 +21,7 @@ The default MCP tools use the same inputs as HTTP. Send `{}` for defaults. A suc
 
 A plain preview reads status without launching Chrome. `revision` tracks the current source. `savedRevision` tracks the committed checkpoint. `displayed` tracks a viewer receipt. `ready` requires a receipt for the current revision. A connected page can have no heading. `waiting` indicates a missing entry.
 
-After a direct file write, pass `after:{"path":"src/App.tsx","sha256":"…"}` with the full SHA-256 of the bytes written. The service waits for the matching source and pins that revision. A timeout returns 409. Use `expect` to wait for a substring of the first match. Without a pinned revision this assertion follows edits. The default wait for `expect` or `after` is 2,000 ms. The maximum is 5,000 ms. Browser startup and image capture can add time. A screenshot uses a fresh Chrome session and cannot select an existing viewer. HTTP returns a base64 `png`, MCP returns an image and the CLI writes a file.
+After a direct file write, pass `after:{"path":"src/App.tsx","sha256":"…"}` with the full SHA-256 of the bytes written. The service waits for the matching source and pins that revision. A timeout returns 409. Use `expect` to wait for a substring of the first match. Without a pinned revision this assertion follows edits. The default wait for `expect` or `after` is 2,000 ms. The maximum is 5,000 ms. Browser startup and image capture can add time. A screenshot uses a fresh Chrome context and cannot select an existing viewer. HTTP returns a base64 `png`, MCP returns an image and the CLI writes a file.
 
 ```js
 // session is the private workspace response. Use the scoped credential.
@@ -119,6 +119,8 @@ A changed revision or source hash invalidates the target. Repeated elements requ
 On the pool port, `POST /v2/workspaces` accepts `{}` or a body such as `{"id":"demo","files":["src/App.tsx"]}`. It returns workspace credentials, ID, preview URL and an optional private directory. `DELETE /v2/workspaces/{id}` closes the listener. Reuse the ID to reopen saved history. A local `dev` session instead supports owner-only `DELETE /v2/session` via `livepage stop`.
 
 ## Connect the user's Chrome tab
+
+From a local checkout use `livepage preview --connect` and `livepage preview --disconnect ID`. Pairing requires owner access. The default MCP tools can inspect an invited tab without creating or revoking invitations.
 
 1. The owner sends `POST /v2/viewers` with `{}`. Share only the one-use `url` with the user. It expires in 60 seconds. Save the `viewer` ID.
 2. The browser removes the invitation from the fragment. `POST /v2/connect` exchanges it for a host-only HttpOnly SameSite=Strict cookie. HTTPS adds Secure. Each workspace allows up to 16 pending and active grants.

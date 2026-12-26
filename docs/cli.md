@@ -20,6 +20,16 @@ Each folder gets a loopback port, watcher and warm cache. The default foreground
 
 `-C DIR` selects a local project and makes output paths relative to that directory. Without it, `LIVEPAGE_URL` and `LIVEPAGE_TOKEN` select a service workspace for remote requests. See [the reference](reference.md#cli) for all seven commands.
 
+## Connect a Chrome tab
+
+```sh
+livepage preview --connect
+livepage preview h1 --viewer ID --expect Welcome
+livepage preview --disconnect ID
+```
+
+Open the first command's one-use link in Chrome and substitute the printed ID in the next two commands. The owner controls pairing. Agents can inspect a connected viewer with their workspace credential. See [Claude Code and Codex](agents.md#claude-code-and-codex).
+
 ## Short results and visual checks
 
 ```sh

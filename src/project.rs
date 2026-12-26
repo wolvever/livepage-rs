@@ -624,11 +624,17 @@ impl Project {
             let text = draft
                 .text(path)
                 .ok_or_else(|| anyhow::anyhow!("unknown source file"))?;
-            let mut chars = text.chars().skip(offset);
-            let source: String = chars.by_ref().take(16000).collect();
+            let advance = |s: &str, count: usize| {
+                if s.as_bytes().get(..count).is_some_and(<[u8]>::is_ascii) {
+                    return count;
+                }
+                s.char_indices().nth(count).map_or(s.len(), |(at, _)| at)
+            };
+            let rest = &text[advance(&text, offset)..];
+            let source = &rest[..advance(rest, 16000)];
             return Ok(
                 json!({"revision":draft.revision,"path":path,"source":source,
-                "size":text.len(),"sha256":sha256(&text),"next":chars.next().map(|_| offset+16000),
+                "size":text.len(),"sha256":draft.sha256(path),"next":(source.len() < rest.len()).then(|| offset+16000),
                 "imports":view.and_then(|v|v.links.get(path)),
                 "compiledRevision":self.frame.as_ref().map(|f|f.revision)}),
             );

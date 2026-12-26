@@ -45,7 +45,7 @@ livepage lint src/App.tsx --tool biome --tool typescript --ignore TS6133
 livepage lint --tool ast-grep --config ast-grep=.rules/example.yml
 ```
 
-Use `lint ROOT` for a project. It checks disk files when no session is running. Add `--json` for full diagnostics. The command exits with a failure if errors remain or a tool failed. The workspace tool checks the saved revision. A changed pool workspace uses a temporary source tree for the duration of the check and shares the installed dependencies. This work runs on demand. Run it after completing a change.
+Use `lint ROOT` for a project. It checks disk files when no session is running. Add `--json` for full diagnostics. The command exits with a failure if errors remain or a tool failed. The workspace tool checks the saved revision. A changed pool workspace uses a temporary source tree for the duration of the check and shares the installed dependencies. This work runs on demand. Run it after completing a change. Livepage checks for rule files before starting Node. During a burst it reuses the adapter, runs the selected tools again and reads the current configuration.
 
 | Tool | Files detected at the project root | Command |
 | --- | --- | --- |
@@ -69,7 +69,7 @@ livepage preview --json
 livepage preview h1 --screenshot heading.png
 ```
 
-A DOM query reuses an open `previewUrl` viewer. When several viewers are open, select a viewer ID from `preview --json` with `--viewer ID`. With no viewer the server opens a temporary browser and closes it after inspection. Interactive actions require the [owner API](api.md#editor) and a connected viewer. Include `base` for a specific revision. A concurrent revision change can return HTTP 409.
+A DOM query reuses an open `previewUrl` viewer. When several viewers are open, select a viewer ID from `preview --json` with `--viewer ID`. With no viewer the server opens a temporary browser context and closes it after inspection. Requests in a short burst reuse the browser process. The worker closes stdin after 1.5 seconds of inactivity and the browser exits. Interactive actions require the [owner API](api.md#editor) and a connected viewer. Include `base` for a specific revision. A concurrent revision change can return HTTP 409.
 
 The report includes the route, title, matching count, first match's text, bounds, visibility and computed styles, up to 40 controls, and recent errors. Text is limited to 4,096 characters. `expect` tests for a substring in this text. `route` checks the current pathname. The temporary browser also records HTTP error responses. `waitMs` allows up to five seconds for asynchronous work. Inspect `ok` in the JSON from `livepage preview body --json`. The MCP response marks failures with `isError`.
 

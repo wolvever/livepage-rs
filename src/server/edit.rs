@@ -122,8 +122,10 @@ impl Request {
             "finish the open tail in {path} first"
         );
         if !self.if_sha256.is_empty() {
-            let hash = crate::project::sha256(&text);
-            if !self.if_sha256.eq_ignore_ascii_case(&hash) {
+            let hash = draft
+                .sha256(path)
+                .ok_or_else(|| anyhow::anyhow!("unknown source file"))?;
+            if !self.if_sha256.eq_ignore_ascii_case(hash) {
                 return Err(Conflict(
                     "sha_mismatch",
                     format!("file changed: {path}"),

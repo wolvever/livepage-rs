@@ -115,10 +115,15 @@ test('Tool Worker exact edits use the same original file and check hashes atomic
 
 test('concurrent guarded edits use the whole draft hash and respect draft mode',async()=>{
   const path='App.tsx';
-  const text='//'+ 'a'.repeat(16000)+'\nexport default () => <h1>Draft</h1>';
+  const text='//'+ 'a'.repeat(15997)+'🌐页\nexport default () => <h1>Draft</h1>';
   await api('editor/draft',{base:0,changes:{[path]:text},draft:true});
-  const {sha256,source}=await api('GET source',{path,offset:16000});
-  assert.match(source,/Draft/);
+  const first=await api('GET source',{path});
+  assert.equal(first.next,16000);
+  assert(first.source.endsWith('🌐'));
+  const {sha256,source,next}=await api('GET source',{path,offset:first.next});
+  assert.equal(first.source+source,text);
+  assert.equal(next,null);
+  assert.equal(first.sha256,sha256);
   assert.equal(sha256,createHash('sha256').update(text).digest('hex'));
   const guarded={path,old:'Draft',if_sha256:sha256,draft:true};
   const race=await Promise.all(['A','B'].map(value=>fetch(url+'v2/editor/draft',{method:'POST',

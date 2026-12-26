@@ -22,6 +22,8 @@ const HELP: &str = "livepage dev [DIR...] [-d]    Watch and warm projects. -d ru
   preview [CSS]               URL and revision, or inspect matching elements
     --expect TEXT             Wait for rendered text
     --screenshot FILE.png     Capture fresh Chrome
+    --connect                 Invite Chrome. --viewer ID selects a tab
+    --disconnect ID           Revoke a paired tab
     --dist DIR                Serve a static build
   lint [FILE]                 Project rules. --ignore RULE --tool NAME
   build [DIR]                 Write dist. --outDir DIR or --zip FILE
@@ -200,6 +202,13 @@ fn build(mut args: Vec<String>, url: Option<&str>) -> Result<Value> {
 }
 
 fn inspect(client: &Client, mut args: Vec<String>) -> Result<Value> {
+    if args == ["--connect"] {
+        return client.call("connect", &json!({}));
+    }
+    if let Some(id) = option(&mut args, "--disconnect")? {
+        ensure!(args.is_empty(), "use --disconnect ID alone");
+        return client.call("disconnect", &json!({"viewer":id}));
+    }
     let file = option(&mut args, "--screenshot")?;
     let mut query = json!({});
     for (flag, key) in [

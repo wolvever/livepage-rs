@@ -38,7 +38,7 @@ Use `livepage -C DIR COMMAND --json` to select a checkout and get structured out
 | Command | Purpose |
 | --- | --- |
 | `dev [DIR...] [-d] [--entry FILE] [--port N]` | Watch and warm each project. Use `-d` for background work |
-| `preview [CSS]` | Status or a DOM check. Use `--expect TEXT`, `--viewer ID`, `--route PATH`, `--wait MS` or `--screenshot FILE.png`. Use `--dist DIR [--port N]` for a static server |
+| `preview [CSS]` | Status or a DOM check. Use `--expect TEXT`, `--viewer ID`, `--route PATH`, `--wait MS` or `--screenshot FILE.png`. Use `--connect` or `--disconnect ID` for tab pairing and `--dist DIR [--port N]` for a static server |
 | `lint [FILE or DIR]` | Check saved files. See [rule filters](inspection.md#check-source-code) |
 | `build [DIR]` | Write `dist/`, `--outDir DIR` or `--zip FILE`. See [build options](cli.md#files-zips-and-vite) |
 | `stop [DIR]` | Close one dev session |
@@ -66,4 +66,4 @@ See the [control API](api.md) for requests, scopes, editor and viewer operations
 
 - MCP supports `initialize`, `ping`, `tools/list` and `tools/call`. The default tools are `preview`, `lint` and `build`. `mcp --source` adds `read` and `edit`. [Schemas](../src/interface.rs)
 - The live page exposes `window.livepageInspect(query)`. The browser export provides `await window.livepage.ready`, `edit(request)`, `state()` and `patch()` on `window.livepage`. The WebAssembly class exposes `new Session(entry, manifest)`, `source(path)`, `edit(json, sfc)` and the generated `free()`. [Browser editor](../web/browser.js)
-- The [Rust library](../src/lib.rs) exports `compile`, `valid_name`, `Imports`, `Unit`, `Change`, `Edit`, `Patch`, `Sfc`, `MAX_BYTES` (4 MiB) and `MAX_FILES` (4,096). [Draft](../src/draft.rs) supports `apply`, `is_open`, `text`, `shared_text`, `template_text`, `contains` and `names`. [Graph](../src/graph.rs) supports `new`, `apply`, `freeze`, `is_shared`, `restore`, `render`, `render_from` and `render_next`. Use `Snapshot::delta` for module changes.
+- The [Rust library](../src/lib.rs) exports `compile`, `valid_name`, `Imports`, `Unit`, `Change`, `Edit`, `Patch`, `Sfc`, `MAX_BYTES` (4 MiB) and `MAX_FILES` (4,096). [Draft](../src/draft.rs) supports `apply`, `is_open`, `text`, `shared_text`, `template_text`, `contains` and `names`. Native builds also provide `Draft::sha256`. [Graph](../src/graph.rs) supports `new`, `apply`, `freeze`, `is_shared`, `restore`, `render`, `render_from` and `render_next`. Use `Snapshot::delta` for module changes.

@@ -25,6 +25,6 @@ Upgrade the binary, browser runtime and control client together. Restart the ser
 
 ## Size
 
-The CLI went from 24 command names to 7, excluding help. The default MCP list went from 18 tools to 3. Its compact JSON fell from 6,269 to 1,545 bytes. The optional source profile has 5 tools and uses 2,439 bytes. These figures measure the serialized `tools` array, excluding the JSON-RPC envelope.
+The CLI went from 24 command names to 7, excluding help. The default MCP list went from 18 tools to 3. Its compact JSON fell from 6,269 to 1,437 bytes. The optional source profile has 5 tools and uses 2,331 bytes. These figures measure the serialized `tools` array, excluding the JSON-RPC envelope.
 
 See the [CLI](cli.md), [HTTP API](api.md) and [framework support](reference.md).

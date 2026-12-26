@@ -167,3 +167,29 @@ fn reuse_resolution_only_for_single_existing_module_with_stable_imports() -> any
     assert_eq!(changed.modules.len(), 1);
     Ok(())
 }
+
+#[test]
+fn source_hash_tracks_edits_tails_and_shared_snapshots() -> anyhow::Result<()> {
+    use livepage_rs::{Draft, Edit};
+    let mut draft = Draft::default();
+    let change = |base, change| -> anyhow::Result<Edit> {
+        Ok(serde_json::from_value(
+            serde_json::json!({"base":base,"changes":{"a.ts":change}}),
+        )?)
+    };
+    draft.apply(&change(0, serde_json::json!("abc"))?)?;
+    let original = draft.clone();
+    let first = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    assert_eq!(draft.sha256("a.ts"), Some(first));
+    draft.apply(&change(1, serde_json::json!({"find":"b","replace":"B"}))?)?;
+    let second = draft.sha256("a.ts").map(str::to_owned);
+    assert_ne!(second.as_deref(), Some(first));
+    draft.apply(&change(2, serde_json::json!({"append":"","tail":";"}))?)?;
+    assert_ne!(draft.sha256("a.ts"), second.as_deref());
+    draft.apply(&change(3, serde_json::json!({"append":""}))?)?;
+    assert_eq!(draft.sha256("a.ts"), second.as_deref());
+    draft.apply(&change(4, serde_json::Value::Null)?)?;
+    assert_eq!(draft.sha256("a.ts"), None);
+    assert_eq!(original.sha256("a.ts"), Some(first));
+    Ok(())
+}

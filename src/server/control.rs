@@ -123,12 +123,9 @@ async fn preview(Extension(app): Extension<Shared>, Json(input): Json<Value>) ->
                 let handle = Arc::clone(&app);
                 let path = after.path.clone();
                 let snapshot = spawn_blocking(move || {
-                    let (revision, source) = {
-                        let w = handle.project.lock().ok()?;
-                        let d = &w.project.graph.draft;
-                        (d.revision, d.shared_text(&path)?)
-                    };
-                    Some((revision, crate::project::sha256(&source)))
+                    let w = handle.project.lock().ok()?;
+                    let d = &w.project.graph.draft;
+                    Some((d.revision, d.sha256(&path)?.to_owned()))
                 })
                 .await;
                 if let Ok(Some((revision, hash))) = snapshot
@@ -236,7 +233,7 @@ async fn examine(app: Shared, mut query: Value, summary: Option<Value>) -> Respo
         } else {
             let url = app.preview_url();
             tokio::task::spawn_blocking(move || {
-                crate::diagnostics::page(&json!({"url":url,"query":query}))
+                crate::diagnostics::page(json!({"url":url,"query":query}))
             })
             .await
             .map_err(anyhow::Error::from)
@@ -356,7 +353,8 @@ fn build_manifest(app: &App, q: Build, rev: u64) -> Result<Value> {
         ),
         "unknown build mode"
     );
-    let (mut project, db, id) = {
+    let cached = app.cached_pin(rev, mode);
+    let (project, db, id) = {
         let w = app
             .project
             .lock()
@@ -366,12 +364,18 @@ fn build_manifest(app: &App, q: Build, rev: u64) -> Result<Value> {
             w.latest() && !w.project.waiting,
             "save a complete entry before building"
         );
-        (w.project.clone(), Arc::clone(&w.db), w.id.clone())
+        (
+            cached.is_none().then(|| w.project.clone()),
+            Arc::clone(&w.db),
+            w.id.clone(),
+        )
     };
     // A receipt belongs to one workspace session and output mode. Read only its hashes.
     let key = &app.viewer;
     let prefix = format!("{}-{mode}-", &blake3::hash(key.as_bytes()).to_hex()[..16]);
-    let known = if let Some(since) = q.since {
+    let receipt = format!("{prefix}{rev}");
+    let unchanged = cached.is_some() && q.since.as_ref() == Some(&receipt);
+    let known = if let Some(since) = q.since.filter(|_| !unchanged) {
         let previous = since
             .strip_prefix(&prefix)
             .and_then(|s| s.parse().ok())
@@ -380,9 +384,18 @@ fn build_manifest(app: &App, q: Build, rev: u64) -> Result<Value> {
     } else {
         BTreeMap::new()
     };
-    let release = project.output(rev, mode)?;
-    release.pin(&db, &id, rev, mode)?;
-    let changed = release.delta(&known);
+    let release = if let Some(mut project) = project {
+        let output = project.output(rev, mode)?;
+        app.pin_release(&db, &id, rev, mode, &output)?;
+        output
+    } else {
+        cached.ok_or_else(|| anyhow!("missing build output"))?
+    };
+    let changed = if unchanged {
+        BTreeMap::new()
+    } else {
+        release.delta(&known)
+    };
     let removed: Vec<_> = known.keys().filter(|k| release.hash(k).is_err()).collect();
     let host = &app.host;
     let suffix = if mode == "client" {
@@ -390,7 +403,7 @@ fn build_manifest(app: &App, q: Build, rev: u64) -> Result<Value> {
     } else {
         format!("?mode={mode}")
     };
-    let mut value = json!({"revision":rev,"mode":mode,"id":format!("{prefix}{rev}"),
+    let mut value = json!({"revision":rev,"mode":mode,"id":receipt,
             "changed":changed.keys().collect::<Vec<_>>(),"removed":removed,
             "previewUrl":app.preview_url(),"reviewUrl":format!("http://{host}/review/{key}/{rev}/{mode}/index.html"),
             "downloadUrl":format!("http://{host}/download/{key}/{rev}{suffix}")});
@@ -483,10 +496,12 @@ fn comments(app: &App, input: Value) -> Result<Value> {
         .project
         .lock()
         .map_err(|_| anyhow!("project unavailable"))?;
-    let conn = store::lock(&workspace.db)?;
-    let id = &workspace.id;
+    let db = Arc::clone(&workspace.db);
+    let id = workspace.id.to_owned();
+    drop(workspace);
+    let conn = store::lock(&db)?;
     anyhow::ensure!(
-        conn.prepare("SELECT 1 FROM pins WHERE id=? AND rev=?")?
+        conn.prepare_cached("SELECT 1 FROM pins WHERE id=? AND rev=?")?
             .exists(rusqlite::params![id, rev])?,
         "build a review first"
     );
@@ -503,7 +518,8 @@ fn comments(app: &App, input: Value) -> Result<Value> {
             rusqlite::params![id, rev, comment.to_string()],
         )?;
     }
-    let mut stmt = conn.prepare("SELECT body FROM notes WHERE id=? AND rev=? ORDER BY rowid")?;
+    let mut stmt =
+        conn.prepare_cached("SELECT body FROM notes WHERE id=? AND rev=? ORDER BY rowid")?;
     let mut notes = Vec::new();
     for row in stmt.query_map(rusqlite::params![id, rev], |r| r.get::<_, String>(0))? {
         notes.push(serde_json::from_str::<Value>(&row?)?);
@@ -517,7 +533,9 @@ async fn source_archive(Extension(app): Extension<Shared>) -> Response {
             .lock()
             .map_err(|_| anyhow!("project unavailable"))?;
         anyhow::ensure!(w.saved == w.project.graph.draft.revision, "unsaved draft");
-        Release::new(w.project.sources(), None).archive()
+        let sources = w.project.sources();
+        drop(w);
+        Release::zip(&sources)
     })
     .await;
     match bytes {

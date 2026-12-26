@@ -106,7 +106,15 @@ fn client_script(app: &App) -> Bytes {
     build()
 }
 
+// Weak ownership lets the frame release its compiled output as soon as it expires.
+struct Pin {
+    revision: u64,
+    mode: String,
+    output: std::sync::Weak<Release>,
+}
+
 struct App {
+    pin: Mutex<Option<Pin>>,
     access: access::Access,
     viewers: Mutex<BTreeMap<String, tokio::sync::mpsc::Sender<Probe>>>,
     project: Mutex<Workspace>,
@@ -147,6 +155,7 @@ impl App {
         let waiting = project.waiting;
         let revision = project.graph.draft.revision;
         Ok(Arc::new(Self {
+            pin: Mutex::default(),
             access: access::Access::new(&host)?,
             viewers: Mutex::default(),
             assets: Arc::clone(&project.assets),
@@ -232,6 +241,33 @@ impl App {
         status.error = result.err().map(|e| e.to_string());
         self.changed.notify_waiters();
         Ok(json!(*status))
+    }
+
+    fn cached_pin(&self, revision: u64, mode: &str) -> Option<Arc<Release>> {
+        let slot = self.pin.lock().ok()?;
+        let pin = slot
+            .as_ref()
+            .filter(|p| p.revision == revision && p.mode == mode)?;
+        pin.output.upgrade()
+    }
+
+    fn pin_release(
+        &self,
+        db: &Database,
+        id: &str,
+        revision: u64,
+        mode: &str,
+        release: &Arc<Release>,
+    ) -> Result<()> {
+        release.pin(db, id, revision, mode)?;
+        if let Ok(mut slot) = self.pin.lock() {
+            *slot = Some(Pin {
+                revision,
+                mode: mode.to_owned(),
+                output: Arc::downgrade(release),
+            });
+        }
+        Ok(())
     }
 
     fn preview_url(&self) -> String {
@@ -741,7 +777,7 @@ fn preview(router: Router) -> Router {
                     .latest
                     .borrow()
                     .as_ref()
-                    .map_or_else(String::new, |f| f.vendor.as_ref().to_owned());
+                    .map_or_else(Bytes::new, |f| downloads::text_bytes(&f.vendor));
                 (JS, vendor)
             }),
         )

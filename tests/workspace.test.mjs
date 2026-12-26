@@ -485,4 +485,10 @@ test('one browser inspects a batch with a fresh context for each preview',async 
   const rows=text.trim().split('\n').map(JSON.parse);
   assert.deepEqual(rows.map(r=>r.text),['fresh','fresh']);
   await until(async()=>(await rpc(w,'preview')).clients===0);
+  // The HTTP worker also shares a browser across requests. Never share tab storage.
+  for(let i=0;i<2;i++){
+    const result=await rpc(w,'preview',job.query);
+    assert.equal(result.text,'fresh');
+  }
+  await until(async()=>(await rpc(w,'preview')).clients===0);
 });

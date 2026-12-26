@@ -25,6 +25,20 @@ pub fn show(name: &str, v: &Value, machine: super::Format) -> Result<bool> {
     }
     match name {
         "stop" => println!("stopped"),
+        "preview" if v["expiresIn"].is_number() => println!(
+            "{}  ({}s)\nviewer {}",
+            text(&v["url"]),
+            v["expiresIn"],
+            text(&v["viewer"])
+        ),
+        "preview" if v["revoked"].is_boolean() => println!(
+            "{}",
+            if v["revoked"] == true {
+                "disconnected"
+            } else {
+                "already disconnected"
+            }
+        ),
         "preview" if v["output"].is_string() => println!("{}  r{rev}", text(&v["output"])),
         "preview" if !v["text"].is_string() => {
             let state = if v["waiting"] == true {

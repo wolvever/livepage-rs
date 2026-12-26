@@ -71,6 +71,10 @@ impl Release {
             .ok_or_else(|| anyhow::anyhow!("missing asset {name}"))
     }
 
+    pub fn asset(&self, name: &str) -> Option<&Arc<String>> {
+        self.files.get(name).map(|asset| &asset.data)
+    }
+
     pub fn manifest(&self) -> Value {
         json!(self.files)
     }
@@ -141,11 +145,9 @@ impl Release {
             params![id, rev, mode, manifest],
         )?;
         if inserted == 1 {
+            let mut insert = tx.prepare_cached("INSERT OR IGNORE INTO assets VALUES(?,?)")?;
             for asset in self.files.values() {
-                tx.execute(
-                    "INSERT OR IGNORE INTO assets VALUES(?,?)",
-                    params![asset.hash, asset.data.as_str()],
-                )?;
+                insert.execute(params![asset.hash, asset.data.as_str()])?;
             }
         } else {
             let existing: String = tx.query_row(

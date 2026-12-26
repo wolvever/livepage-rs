@@ -34,7 +34,7 @@ fn number() -> Value {
     json!({"type":"integer","minimum":0})
 }
 
-request!(Preview,"preview","URL, revisions and errors. Select CSS to inspect the page. Request a fresh Chrome image with screenshot. Wait for a disk write with after.",
+request!(Preview,"preview","Status or CSS inspection. Use viewer for a live tab, screenshot for fresh Chrome, after for a disk write.",
     selector:String=>"selector":text(), viewer:String=>"viewer":text(),
     expect:String=>"expect":text(), route:String=>"route":text(),
     screenshot:bool=>"screenshot":json!({"type":"boolean"}),
@@ -42,7 +42,7 @@ request!(Preview,"preview","URL, revisions and errors. Select CSS to inspect the
     after:After=>"after":json!({"type":"object","properties":{"path":text(),"sha256":text()},"required":["path","sha256"],"additionalProperties":false}),
     base:u64=>"base":number(),
 );
-request!(Lint,"lint","Run project rules on saved source. Filter by path or ignore exact rule IDs.",
+request!(Lint,"lint","Check saved files. Ignore exact rule IDs.",
     path:String=>"path":text(),base:u64=>"base":number(),
     ignore:Vec<String> =>"ignore":json!({"type":"array","items":text()}),
     severity:String=>"severity":json!({"enum":["error","warning","all"]}),
@@ -50,7 +50,7 @@ request!(Lint,"lint","Run project rules on saved source. Filter by path or ignor
     tools:Vec<String> =>"tools":json!({"type":"array","items":{"enum":["typescript","biome","eslint","ast-grep"]}}),
     config:BTreeMap<String,String> =>"config":json!({"type":"object","additionalProperties":text()}),
 );
-request!(Build,"build","Build saved source. Return pinned review and ZIP links. Pass the last build ID as since for changes.",
+request!(Build,"build","Review and ZIP links. Use the last ID as since for changes.",
     manifest:bool=>"manifest":json!({"type":"boolean"}),base:u64=>"base":number(),since:String=>"since":text(),
     mode:String=>"mode":json!({"enum":["client","static","hydrate","chunks","web","vite"]}),
 );

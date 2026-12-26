@@ -257,3 +257,30 @@ test('starting a direct Vue write does not compile the empty create event',async
   for(let n=0;n<100&&raw(blank,'preview').savedRevision===0;n++)await new Promise(done=>setTimeout(done,20));
   assert.equal(raw(blank,'preview').savedRevision,1);
 });
+
+test('lint reports missing rules without a Node process',async t=>{
+  const {app}=await setup(t);
+  const r=spawnSync(bin,['lint','--json'],{cwd:app,encoding:'utf8',env:{...process.env,PATH:''}});
+  assert.equal(r.status,1);
+  const result=JSON.parse(r.stdout);
+  assert.deepEqual(result.run,[]);
+  assert.match(result.failures[0].message,/rule files/);
+});
+
+test('owner CLI pairs one Chrome tab for live inspection and revokes the link',async t=>{
+  const {app}=await setup(t);
+  await writeFile(join(app,'index.html'),'<h1>Start</h1>');
+  run(app,'dev','-d');
+  const {url,viewer}=raw(app,'preview','--connect');
+  assert.match(url,/\/connect#p/);
+  const browser=await chromium.launch({channel:'chrome'});
+  t.after(()=>browser.close());
+  const page=await browser.newPage();
+  await page.goto(url);
+  const title=page.frameLocator('iframe').locator('h1');
+  await title.evaluate(h=>h.textContent='This tab only',{},{timeout:5000});
+  assert.match(run(app,'preview','h1','--viewer',viewer),/This tab only/);
+  assert.equal(raw(app,'preview','--disconnect',viewer).revoked,true);
+  await page.getByText('Disconnected').waitFor({timeout:5000});
+  assert.match(fail(app,'preview','h1','--viewer',viewer),/viewer/);
+});
