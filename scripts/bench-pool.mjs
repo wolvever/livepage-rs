@@ -21,7 +21,18 @@ const bin = resolve(process.env.CARGO_TARGET_DIR ?? 'target', 'release/livepage'
 const now = () => performance.now();
 const round = value => Math.round(value * 1000) / 1000;
 const report = {direct,n, concurrency, node:process.version, sourceBytes:Buffer.byteLength(source)};
-const workspaces = [], sockets = [];
+// Same phase boundaries for wall time and process CPU. The load generator
+// is measured separately, including HTTP and WebSocket verification.
+function checkpoint(pool,browser){
+  const [server,viewer]=memory(pool,browser);
+  const {user,system}=process.cpuUsage();
+  return {wall:now(),cpu:[server.cpuMs,viewer.cpuMs,Math.round((user+system)/1000)],tree:[server,viewer]};
+}
+function interval(a,b){
+  const [server,browser,driver]=b.cpu.map((v,i)=>v-a.cpu[i]);
+  return {wallMs:round(b.wall-a.wall),serverMs:server,browserMs:browser,driverMs:driver};
+}
+const workspaces = [], sockets = [], saved = [];
 
 async function snapshot() {
   const dir = resolve(root, '.livepage-cache');
@@ -92,11 +103,15 @@ async function edit(i) {
     assert.equal(response.savedRevision,1);
   }
   const patch = await next;
-  assert.equal(patch.revision, 1);
+  // An ordinary file save can briefly expose a truncated file. That invalid
+  // draft consumes a revision but must never appear as a patch or checkpoint.
+  if(direct)assert(Number.isSafeInteger(patch.revision)&&patch.revision>=1);
+  else assert.equal(patch.revision,1);
+  saved[i]=patch.revision;
   assert.deepEqual(Object.keys(patch.changes), [path]);
   assert(patch.changes[path].code.includes(label(i)));
   assert.equal(patch.css, null);
-  sockets[i].send('{"revision":1}');
+  sockets[i].send(JSON.stringify({revision:saved[i]}));
 }
 
 report.cache = await snapshot();
@@ -155,18 +170,22 @@ try {
   await delay(400);
   report.oneTab = memory(pool.pid, pid);
   report.connect = await batch(connect);
-  report.connected = memory(pool.pid, pid);
+  const connected=checkpoint(pool.pid,pid);
+  report.connected = connected.tree;
   report.editToPatch = await batch(edit);
   await page.waitForFunction(h => document.querySelector('h1').textContent.trim() === h, label(0), {polling:20});
   await batch(async i => {
     const state = await api(workspaces[i], 'state');
-    assert.equal(state.savedRevision,1);
-    assert.equal(state.revision, 1);
+    assert.equal(state.savedRevision,saved[i]);
+    assert.equal(state.revision,saved[i]);
     assert.equal(state.clients, i === 0 ? 2 : 1);
-    assert.equal(state.displayed, 1);
+    assert.equal(state.displayed,saved[i]);
     assert.equal(state.error, null);
   });
-  report.edited = memory(pool.pid, pid);
+  report.intermediateRevisions=saved.reduce((sum,rev)=>sum+rev-1,0);
+  const edited=checkpoint(pool.pid,pid);
+  report.edited = edited.tree;
+  report.saveAndVerifyCpu=interval(connected,edited);
   if(direct) report.checkoutBytes=Buffer.byteLength(source.replace(heading,label(0)))*n;
   report.driverAfterSavesMiB=physical(String(process.pid));
   const journal = async () => (await Promise.all((await readdir(store)).filter(f=>f.includes('.sqlite')&&!f.endsWith('-shm')).sort().map(async name=>{
@@ -177,17 +196,20 @@ try {
   report.draftToPatch=await batch(async i=>{
     const next=receive(sockets[i]);
     const result=await api(workspaces[i],'edit','POST',{
-      base:1,changes:{[path]:{append:'\n/* transient',tail:' */'}}
+      base:saved[i],changes:{[path]:{append:'\n/* transient',tail:' */'}}
     });
-    assert.equal(result.revision,2);
-    assert.equal(result.savedRevision,1);
+    assert.equal(result.revision,saved[i]+1);
+    assert.equal(result.savedRevision,saved[i]);
     assert.equal(result.error,null);
     const patch=await next;
+    assert.equal(patch.revision,result.revision);
     assert.equal(patch.incomplete,true);
-    sockets[i].send('{"revision":2}');
+    sockets[i].send(JSON.stringify({revision:result.revision}));
   });
   assert.deepEqual(await journal(),beforeDraft);
-  report.drafting=memory(pool.pid,pid);
+  const drafting=checkpoint(pool.pid,pid);
+  report.drafting=drafting.tree;
+  report.draftCpu=interval(edited,drafting);
   report.poolPeakMiB=physical('--peak', String(pool.pid));
   report.driverPhysicalMiB = physical(String(process.pid));
   report.driverRssMiB = round(process.memoryUsage().rss / 1048576);
@@ -213,7 +235,7 @@ try {
   report.restartToAllReopenedMs=round(now()-resumeStart);
   report.recoveredCheck=await batch(async i=>{
     const inspected=await api(workspaces[i],'inspect','POST',{path});
-    assert.equal(inspected.compiledRevision,1);
+    assert.equal(inspected.compiledRevision,saved[i]);
     assert.equal(inspected.source,source.replace(heading,label(i)));
   });
   [report.recovered]=memory(pool.pid);

@@ -31,7 +31,7 @@ livepage state --json
 
 The directory holds only the files requested and files you create. Imports still resolve against the shared template. To expose another existing file, call `livepage files '{"paths":["src/Card.tsx"]}'`. For an existing pool session, this also works if you omitted `files` at creation. An empty list requests an empty directory for new files.
 
-A successful compile saves the workspace overlay. Check that `savedRevision` has advanced after the file notification. During a syntax error the invalid bytes are still in the editor's file and the previous page stays visible. Correct the file to resume. Normal workspace closure removes its private directory. Reopen by ID and request paths again to recreate the files from saved state. Abrupt termination can leave temporary directories in the store.
+A successful compile saves the workspace overlay. In a local checkout the browser can display a disk edit while Livepage writes the history. Check that `savedRevision` has advanced before relying on that checkpoint. The pool commits a completed edit before sending the patch. During a syntax error the invalid bytes are still in the editor's file and the previous page stays visible. Correct the file to resume. Normal workspace closure removes its private directory. Reopen by ID and request paths again to recreate the files from saved state. Abrupt termination can leave temporary directories in the store.
 
 For atomic batches, concurrent clients or an incomplete stream, use the [revisioned edit API](../README.md#agent-api). Complete API edits also update exposed files. Finish or discard a streaming draft before changing its files on disk. Use `draft:true` or a temporary tail to keep intermediate edits in memory.
 
@@ -82,9 +82,50 @@ node node_modules/playwright-core/cli.js install chromium --only-shell
 
 If the shell is missing, the default uses installed Google Chrome. Set `LIVEPAGE_BROWSER=chrome` on the **service** for animation or frame-dependent checks. Use `LIVEPAGE_BROWSER=shell` to require the smaller browser. An existing viewer uses no additional browser process. The HTTP calls are authenticated POST requests to `/files`, `/check` and `/page` with the same JSON as the CLI and MCP tools.
 
+## CPU and memory with 1,000 workspaces
+
+Each run started a fresh pool with one read-only snapshot of the React and Tailwind app described [below](#benchmark). There were 1,000 connected WebSocket clients and **one rendering tab**. Each workspace saved a different heading, with at most 16 saves in flight. The file test exposed just the edited TSX file in each workspace. Preparation and installation ran once, before the test.
+
+| Median of three runs | API + Chrome 159 | Files + Chrome 159 | API + Chromium shell 158 |
+| --- | ---: | ---: | ---: |
+| Launch to 1,000 URLs | 369 ms | 646 ms | 265 ms |
+| Idle service | 13.2 MiB | 15.1 MiB | 13.3 MiB |
+| Save to patch p50 / p95 | 15.26 / 23.30 ms | 15.01 / 26.47 ms | 16.82 / 24.64 ms |
+| All saves and patches | 986 ms | 1,021 ms | 1,079 ms |
+| Save and verify, elapsed | 1.40 s | 1.39 s | 1.50 s |
+| Save and verify, service + browser CPU | 1.42 s | 1.37 s | 1.44 s |
+| Save and verify, including test driver CPU | 2.20 s | 2.18 s | 2.22 s |
+| Service after saves | 72.8 MiB | 74.0 MiB | 72.6 MiB |
+| Browser after saves | 195.7 MiB | 191.5 MiB | 49.4 MiB |
+| Service + browser after saves | 268.1 MiB | 265.3 MiB | 121.9 MiB |
+| Including Node test driver after saves | 635.9 MiB | 637.4 MiB | 487.6 MiB |
+| Service + browser with 1,000 drafts | 306.0 MiB | 304.8 MiB | 135.9 MiB |
+| Including Node test driver with drafts | 691.5 MiB | 691.9 MiB | 515.2 MiB |
+| Restart to 1,000 reopened IDs | 508 ms | 499 ms | 548 ms |
+
+CPU is the change in cumulative process time for the service and browser trees, with Node measured separately. This window includes the edits, WebSocket receipts, one DOM check and 1,000 state checks. Memory is sampled macOS physical footprint. A sample can miss peaks. Totals use sums within each run before taking medians. Patch time stops before browser paint. Use Chrome for frame timing because the smaller shell did not reliably schedule animation frames on this host.
+
+All 9,000 saved sources and revisions matched after a forced restart. All 9,000 unfinished drafts disappeared. The shared cache retained its file identities, sizes and modification times. The watcher saw 35 intermediate revisions during 3,000 direct writes. Each first valid patch contained the expected heading. Use an atomic rename to avoid exposing temporary file contents.
+
+The earlier service + browser figures were 265.7, 269.4 and 122.5 MiB respectively. Memory stayed close to those values. The changes mainly affect [fresh local previews](cli.md#empty-folder-latency). See [benchmark commands](../README.md#checks) and [the measurement script](../scripts/bench-pool.mjs).
+
+### Matched CPU comparison
+
+A separate comparison alternated `0ff566a` and this release for three API + Chrome runs each. Each binary reused a compatible read-only snapshot with 40 module hits plus the npm and Tailwind outputs. Rerun `livepage warm` once after upgrading because the compiler fingerprint changes.
+
+| Median | Previous | Current |
+| --- | ---: | ---: |
+| Launch to 1,000 URLs | 278 ms | 261 ms |
+| Save to patch p50 / p95 | 13.39 / 21.91 ms | 15.18 / 22.12 ms |
+| Save and verify, elapsed | 1.31 s | 1.44 s |
+| Save and verify, service + browser CPU | 1.22 s | 1.30 s |
+| Service + browser after saves | 266.4 MiB | 263.9 MiB |
+
+CPU increased by 80 ms across 1,000 saves and checks, about 6.6%. All three pairs used more CPU in the new build. The sample is too small to assign the cause. The footprint changed by less than 1%.
+
 ## Benchmark
 
-On 26 December 2026 the same React 18 app served [in the earlier test](workspaces.md#benchmark) ran with Tailwind 3.4.17, React Router, Lucide and Supabase. The project had 74 TSX files and 40 reachable modules. Tests used an Apple M1 with 16 GiB, macOS 26.5.1, an external SSD, Node 24.22.2 and a release binary. The test blocked external HTTP requests. Each column shows medians across three runs. The host also ran other builds.
+The following results are from the earlier run. On 26 December 2026 the same React 18 app served [in the earlier test](workspaces.md#benchmark) ran with Tailwind 3.4.17, React Router, Lucide and Supabase. The project had 74 TSX files and 40 reachable modules. Tests used an Apple M1 with 16 GiB, macOS 26.5.1, an external SSD, Node 24.22.2 and a release binary. The test blocked external HTTP requests. Each column shows medians across three runs. The host also ran other builds.
 
 **Template preparation** took 1.83 s for a forced build including npm bundling. The three runs ranged from 1.35 to 2.70 s. Nine fresh processes then reused all 40 modules, the bundle and the Tailwind output in 28.5 ms at the median. Eight checks took 24–41 ms and one took 1.48 s. The read-only snapshot was 1,060,195 bytes. Preparation and package installation are outside the timings below.
 

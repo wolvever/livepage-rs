@@ -10,6 +10,7 @@ mod server;
 mod store;
 mod styles;
 mod tools;
+mod vue;
 use anyhow::{Result, bail};
 use std::{env, path::Path};
 

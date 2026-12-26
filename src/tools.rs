@@ -32,7 +32,21 @@ impl Tools {
         let (tx, rx) = mpsc::sync_channel::<Job>(0);
         let dir = root.to_owned();
         thread::spawn(move || {
-            while let Ok(first) = rx.recv() {
+            'worker: while let Ok(mut first) = rx.recv() {
+                // Release the compiler heap after the edit burst. No idle Node
+                // process or JS context is needed in a React-only workspace.
+                let mut vue = crate::vue::Compiler::default();
+                while crate::vue::available() && first.input.get("vue").is_some() {
+                    let result = vue.compile(&first.input);
+                    if first.reply.send(result).is_err() {
+                        return;
+                    }
+                    match rx.recv_timeout(Duration::from_millis(1500)) {
+                        Ok(next) => first = next,
+                        Err(_) => continue 'worker,
+                    }
+                }
+                drop(vue);
                 if let Err(err) = batch(&dir, first, &rx) {
                     eprintln!("tools: {err}");
                 }

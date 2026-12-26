@@ -168,6 +168,25 @@ impl App {
     fn publish(&self, w: &mut Workspace, save: Option<Origin>) -> Result<Value> {
         let result = w.render_checked();
         if let Ok(frame) = &result {
+            // A local watcher has already read the new bytes from disk. Show
+            // them while checkpointing. API and pool saves still commit first.
+            if save == Some(Origin::Watcher) && !w.pool && !frame.incomplete {
+                {
+                    let mut status = self.status();
+                    status.waiting = false;
+                    status.revision = frame.revision;
+                    status.error = None;
+                }
+                self.latest.send_replace(Some(Arc::clone(frame)));
+                let saved = w.save(Origin::Watcher);
+                let mut status = self.status();
+                status.saved = w.saved;
+                if let Err(e) = saved {
+                    status.error = Some(format!("checkpoint failed: {e}"));
+                }
+                self.changed.notify_waiters();
+                return Ok(json!(*status));
+            }
             if let Some(origin) = save
                 && !frame.incomplete
             {
@@ -400,7 +419,7 @@ struct Receipt {
     error: Option<String>,
 }
 
-fn update(entry: &str, frame: &Frame, prev: Option<&Frame>) -> String {
+fn update(entry: &str, frame: &Frame, prev: Option<&Frame>, runtime: Option<&str>) -> String {
     if let Some(site) = &frame.site {
         let scripts = prev.and_then(|f| f.site.as_ref()).is_some_and(|old| {
             old.iter().chain(site.iter()).any(|(p, _)| {
@@ -418,11 +437,13 @@ fn update(entry: &str, frame: &Frame, prev: Option<&Frame>) -> String {
         .is_none_or(|last| !Arc::ptr_eq(&frame.css, &last.css))
         .then_some(frame.css.as_str());
     json!({"revision":frame.revision,"incomplete":frame.incomplete,"entry":entry,"env":prev.is_none().then(environment),
-        "changes":frame.view.delta(prev.map(|f|&f.view)), "css":css})
+        "changes":frame.view.delta(prev.map(|f|&f.view)), "css":css,"runtime":runtime})
     .to_string()
 }
 
-async fn stream(app: &App, mut socket: WebSocket) -> Result<()> {
+const INLINE_LIMIT: usize = 256 * 1024;
+
+async fn stream(app: &App, mut socket: WebSocket, runtime_limit: usize) -> Result<()> {
     let mut rx = app.latest.subscribe();
     let mut previous: Option<Arc<Frame>> = None;
     rx.mark_changed();
@@ -446,7 +467,9 @@ async fn stream(app: &App, mut socket: WebSocket) -> Result<()> {
         let msg = if app.template.is_some() && frame.revision == 0 {
             Message::Text(r#"{"template":true}"#.into())
         } else {
-            Message::Text(update(&frame.entry, &frame, prev).into())
+            let runtime = (prev.is_none() && frame.vendor.len() <= runtime_limit)
+                .then_some(frame.vendor.as_str());
+            Message::Text(update(&frame.entry, &frame, prev, runtime).into())
         };
         socket.send(msg).await?;
         let Some(Ok(Message::Text(reply))) = socket.recv().await else {
@@ -472,7 +495,9 @@ async fn stream(app: &App, mut socket: WebSocket) -> Result<()> {
                     .map_or(frame.revision, |r| r.max(frame.revision)),
             );
         }
-        if receipt.revision == status.revision {
+        if receipt.revision == status.revision
+            && (status.saved == status.revision || status.error.is_none())
+        {
             status.error = receipt.error;
         }
         app.changed.notify_waiters();
@@ -484,6 +509,7 @@ async fn stream(app: &App, mut socket: WebSocket) -> Result<()> {
 async fn events(
     Extension(app): Extension<Shared>,
     headers: HeaderMap,
+    uri: Uri,
     ws: WebSocketUpgrade,
 ) -> Response {
     if headers.get(header::ORIGIN).and_then(|v| v.to_str().ok())
@@ -491,12 +517,18 @@ async fn events(
     {
         return StatusCode::FORBIDDEN.into_response();
     }
+    // Keep the request URI and its backing HTTP buffer out of the socket task.
+    let runtime_limit = if uri.query() == Some("runtime") {
+        INLINE_LIMIT
+    } else {
+        0
+    };
     ws.read_buffer_size(1024)
         .write_buffer_size(0)
         .on_upgrade(move |socket| async move {
             app.status().clients += 1;
             tokio::select! {
-                result = stream(&app, socket) => if let Err(err) = result {
+                result = stream(&app, socket, runtime_limit) => if let Err(err) = result {
                     eprintln!("viewer: {err}");
                 },
                 () = app.shutdown() => {}
@@ -826,6 +858,28 @@ fn token() -> Result<String> {
     Ok(random.iter().map(|b| format!("{b:02x}")).collect())
 }
 
+fn document(app: &App) -> &'static str {
+    // An empty project has no vendor yet. Start the socket in the document
+    // and request the small runtime with its first patch instead of two GETs.
+    static SHELL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    if app.template.is_none()
+        && app
+            .latest
+            .borrow()
+            .as_ref()
+            .is_none_or(|f| f.vendor.len() <= INLINE_LIMIT)
+    {
+        SHELL.get_or_init(|| {
+            HTML.replace(
+                r#"<script src="./vendor.js"></script><script src="./app.js"></script>"#,
+                &format!("<script>{}</script>", client()),
+            )
+        })
+    } else {
+        HTML
+    }
+}
+
 fn preview() -> Router {
     const JS: [(header::HeaderName, &str); 2] = [
         (header::CONTENT_TYPE, "text/javascript"),
@@ -834,7 +888,12 @@ fn preview() -> Router {
     Router::new()
         .route(
             "/",
-            get(|| async { ([(header::REFERRER_POLICY, "no-referrer")], Html(HTML)) }),
+            get(|Extension(app): Extension<Shared>| async move {
+                (
+                    [(header::REFERRER_POLICY, "no-referrer")],
+                    Html(document(&app)),
+                )
+            }),
         )
         .route(
             "/app.js",
@@ -1094,7 +1153,7 @@ pub fn pool(template: Project) -> Result<()> {
         .as_ref()
         .ok_or_else(|| anyhow!("missing template"))?;
     let payload = Arc::new(Template {
-        wire: Bytes::from(update(&template.graph.entry, frame, None)),
+        wire: Bytes::from(update(&template.graph.entry, frame, None, None)),
         script: std::sync::OnceLock::new(),
         files: Mutex::default(),
     });

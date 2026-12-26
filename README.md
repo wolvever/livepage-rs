@@ -213,7 +213,7 @@ The browser uses the npm exports and Tailwind stylesheet prepared at export time
 
 Rust parses TypeScript and JSX with SWC. It caches transformed modules, follows relative imports and `@/` under `src`, and sends only changed modules and links. Slow viewers receive the latest complete snapshot after acknowledging the previous update. Native React and Vue previews mount in one document. HTML sites use a frame for navigation and script reloads. A module that exports a single named React function can preserve hook state across JSX text edits. Structural edits remount the app and can reset state.
 
-Node runs esbuild for the npm bundle, the Vue compiler for single-file components, and Tailwind 3 for utility CSS. A helper stays available during a burst and exits after 1.5 seconds of inactivity. Changes to the npm export set rebuild the bundle and reload viewers. The standalone editor starts with the native build's import map so it can skip parsing unchanged modules.
+Run `npm ci` before the release build to embed the Vue single-file component compiler. Rust runs it with QuickJS on demand. The compiler is released after 1.5 seconds of inactivity. Node handles npm bundles with esbuild, Tailwind 3 CSS and the fallback Vue compiler when the embedded version is unavailable. Changes to the npm export set rebuild the bundle and reload viewers. The standalone editor starts with the native build's import map so it can skip parsing unchanged modules.
 
 Supported entries include a default React component, a React 18 entry that calls `createRoot(...).render(...)`, a default Vue 3 component with an inline template and plain styles, and a default DOM function that receives the root element. DOM functions can return a cleanup function.
 
@@ -248,11 +248,11 @@ LIVEPAGE_BROWSER=chrome node scripts/bench-pool.mjs /path/to/starter src/main.ts
 LIVEPAGE_BROWSER=shell node scripts/bench-pool.mjs /path/to/starter src/main.tsx src/pages/Home.tsx 'Page title' 1000
 ```
 
-The JSON report separates process startup, workspace creation, HTTP verification, initial frame delivery and edit-to-patch latency. The driver uses 16 concurrent requests, keeps all workspaces live and checks a distinct edit in each. Each protocol client reads and acknowledges frames. One browser tab checks the initial heading and its edit. The tab timings start at navigation. Two animation frames approximate paint. A missing frame measurement is `null`. For each memory pair the first value covers the service tree and the second covers the browser. The `--files` run writes one private file per workspace. Driver memory is separate. Repeat with an unprepared template to measure a cache miss.
+The JSON report separates process startup, workspace creation, HTTP verification, initial frame delivery and edit-to-patch latency. `saveAndVerifyCpu` and `draftCpu` report elapsed milliseconds and CPU milliseconds for the service, browser and test driver. The driver uses 16 concurrent requests, keeps all workspaces live and checks a distinct edit in each. Each protocol client reads and acknowledges frames. One browser tab checks the initial heading and its edit. The tab timings start at navigation. Two animation frames approximate paint. A missing frame measurement is `null`. For each memory pair the first value covers the service tree and the second covers the browser. The `--files` run writes one private file per workspace. Driver memory is separate. Repeat with an unprepared template to measure a cache miss.
 
 ### Measurements with 1,000 workspaces
 
-See the [latest results for direct writes, API edits, browser memory and Tailwind](docs/inspection.md#benchmark).
+See the [CPU and physical memory measurements](docs/inspection.md#cpu-and-memory-with-1000-workspaces), [empty-folder startup](docs/cli.md#empty-folder-latency) and [earlier Tailwind measurements](docs/inspection.md#benchmark).
 
 #### Earlier cache comparison at `c8b5691`
 

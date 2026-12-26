@@ -8,12 +8,18 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     io::Write,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
 type Files = BTreeMap<String, Option<Arc<String>>>;
-pub type Database = Arc<Mutex<Connection>>;
+pub type Database = Arc<Journal>;
+pub struct Journal {
+    path: PathBuf,
+    pool: bool,
+    connection: once_cell::sync::OnceCell<Mutex<Connection>>,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub enum Storage {
     Local,
@@ -70,6 +76,22 @@ pub fn open(project: &Project, storage: Storage) -> Result<Database> {
         }
     }
     let path = dir.join(format!("{}.sqlite", hash.finalize()));
+    let db = Arc::new(Journal {
+        path,
+        pool,
+        connection: Default::default(),
+    });
+    // Existing projects must recover before serving. A fresh local folder
+    // has no history to read. Defer its first disk sync to the first write.
+    if storage != Storage::Auto || db.path.try_exists()? || db.path.is_symlink() {
+        drop(lock(&db)?);
+    }
+    Ok(db)
+}
+
+fn connect(journal: &Journal) -> Result<Mutex<Connection>> {
+    let path = &journal.path;
+    let pool = journal.pool;
     ensure!(!path.is_symlink(), "symlinked storage file");
     let db = Connection::open(path)?;
     if !pool {
@@ -86,11 +108,14 @@ pub fn open(project: &Project, storage: Storage) -> Result<Database> {
     if pool && std::env::var_os("LIVEPAGE_SYNC_FULL").is_none() {
         db.execute_batch("PRAGMA synchronous=NORMAL;")?;
     }
-    Ok(Arc::new(Mutex::new(db)))
+    Ok(Mutex::new(db))
 }
 
 pub fn lock(db: &Database) -> Result<std::sync::MutexGuard<'_, Connection>> {
-    db.lock().map_err(|_| anyhow::anyhow!("store unavailable"))
+    db.connection
+        .get_or_try_init(|| connect(db))?
+        .lock()
+        .map_err(|_| anyhow::anyhow!("store unavailable"))
 }
 
 fn head(db: &Connection, id: &str) -> Result<u64> {
@@ -238,6 +263,9 @@ fn write(root: &Path, expected: &Files, changes: &Files) -> Result<()> {
 }
 
 pub fn recover(db: &Database, root: &Path) -> Result<bool> {
+    if db.connection.get().is_none() {
+        return Ok(false);
+    }
     let db = lock(db)?;
     let record = db
         .query_row(
@@ -276,7 +304,7 @@ impl Workspace {
         let pool = !matches!(session, Session::Local);
         let resume = !matches!(session, Session::New);
         let mut saved = 0;
-        if resume {
+        if resume && db.connection.get().is_some() {
             let conn = lock(&db)?;
             saved = head(&conn, &id)?;
             if saved > 0 {

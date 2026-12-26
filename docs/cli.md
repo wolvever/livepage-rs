@@ -26,7 +26,7 @@ livepage stop scratch
 
 Keep the URLs private. They include read access for the preview. The client reads edit credentials from `.livepage/session.json`. Keep the entire `.livepage` folder out of version control. An explicit `-C` selects a local project even when `LIVEPAGE_URL` points at a pool. The CLI uses top-level verbs. Remove the old `agent` prefix from scripts and add `--json` if they parse responses.
 
-Livepage detects common React entries, HTML, Vue components and DOM scripts. For unusual layouts use `livepage dev --entry src/Start.tsx`. For an entry under `src/`, keep edited modules there. A project with dependencies needs its normal installation. An empty folder can start with `index.html`, `App.tsx` or `App.vue`. Running `npm ci` in the Livepage checkout prepares shared React and Vue runtimes for bare folders. The first Vue component still starts the component compiler.
+Livepage detects common React entries, HTML, Vue components and DOM scripts. For unusual layouts use `livepage dev --entry src/Start.tsx`. For an entry under `src/`, keep edited modules there. A project with dependencies needs its normal installation. An empty folder can start with `index.html`, `App.tsx` or `App.vue`. Running `npm ci` in the Livepage checkout prepares shared React and Vue runtimes for bare folders. The first Vue component initializes an embedded compiler when the binary was built after dependency preparation.
 
 ## Short results and visual checks
 
@@ -81,19 +81,42 @@ For a coding assistant, add this instruction to the project workflow if desired.
 
 > Use `livepage dev` for previews. Edit files directly, then run `livepage page` and `livepage lint`. Use `livepage screenshot` for layout. Use `livepage build --vite` when deployment needs the project's Vite configuration.
 
-## Preview measurements
+## Empty-folder latency
 
-The table shows medians of three runs on an M1 Mac with 16 GiB of RAM, an external SSD, Node 24.22.2 and Chrome 159. Chrome was already running. Each time ends at the second animation frame after the expected heading appears. This approximates display latency. It excludes browser launch, dependency installation and network services.
+There are three different clocks. **URL** starts before spawning `livepage dev`. **Launch to display** starts at the same time, then opens the URL and writes the first source file in parallel. **First edit** starts at the file write with a preview tab already open. Display is the second animation frame after the expected heading appears in the DOM. This approximates when a user sees the edit.
 
-| Direct write | Start process, open URL and write immediately | First write with preview open | Later writes, median | Later writes, p95 |
-| --- | ---: | ---: | ---: | ---: |
-| Prepared React app with npm and Tailwind 3 | 463 ms | 37 ms | 33 ms | 34 ms |
-| Empty folder, React | 644 ms | 40 ms | 33 ms | 35 ms |
-| Empty folder, HTML | 757 ms | 63 ms | 33 ms | 34 ms |
-| Empty folder, Vue | 771 ms | 199 ms | 33 ms | 35 ms |
-| Same prepared app, Vite dev | — | 212 ms | 100 ms | 133 ms |
+Each trial used a fresh project, port, server process and page. One Chrome 159 process served five rounds on an M1 Mac with 16 GiB of RAM and an external SSD. The table shows medians. The reference binary was `0ff566a`. Neither binary had a project cache or local dependencies in the new folders.
 
-The first column starts before spawning `dev` and writes as soon as it prints the URL. The second starts at the write after the viewer has settled. For the existing app this adds a new component and updates its parent import. For empty projects this creates the entry file. Each run measures 20 further changes. The last two columns take the median of each run's p50 and p95. Three follow-up runs on the final binary gave a median of 38.40 ms to show the new component and 33.03 ms for later edits. A separate run during the browser test suite took 220.98 ms for the first edit and 181.56 ms at p95 for later edits. These figures show sensitivity to host load.
+| Entry | URL | Previous launch to display | New launch to display | Previous first edit | New first edit |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| React component | 18 ms | 115 ms | 80 ms | 37 ms | 34 ms |
+| Vue template | 16 ms | 287 ms | 80 ms | 215 ms | 55 ms |
+| Vue setup, typed ref and scoped CSS | 18 ms | 329 ms | 81 ms | 245 ms | 63 ms |
+| HTML | 16 ms | 135 ms | 93 ms | 62 ms | 52 ms |
+
+The target of 100 ms applies to the medians in this setup. Individual launches took longer. The very first React run took 409 ms.
+
+**A new Chrome process for every trial gives different results.** In the earlier 644 ms React run, 482 ms elapsed before the URL appeared. Opening the URL and displaying the edit took another 161 ms. A new project initialized SQLite on disk. A prepared project reused its journal. Paired traces of the previous binary showed additional waits between creating the journal and announcing the URL. Browser startup and disk contention varied across runs.
+
+Running the original `bench-start.mjs` harness again produced medians of 164 ms for React, 279 ms for Vue and 178 ms for HTML across three launches each. The earlier medians were 644, 771 and 757 ms. The timer excludes launching Chrome itself but starts immediately after opening a new browser page. Background initialization can overlap the measurement. With the preview already open, the first Vue edit took 62 ms in that harness, down from 199 ms.
+
+### How it works
+
+- An empty local project can accept connections before creating the SQLite journal. Existing projects still recover before serving. Files saved by an editor can appear while history is being written. Wait for `savedRevision` before relying on that checkpoint. Completed API edits still return after persistence.
+- A small preview starts the client in the first document. Its socket can deliver a runtime of up to 256 KiB with the first change. Larger dependencies and shared templates keep their separate HTTP resources. An HTML preview loads the initial document once.
+- Run `npm ci` before `cargo build --release`. The build embeds the official Vue component compiler as QuickJS bytecode. A native base64 decoder handles its HTML entity table. The worker releases the compiler after an idle burst. Browser exports use the same JavaScript adapter. A binary built without the prepared compiler uses the existing Node path.
+
+Run the comparison from the checkout with Chrome installed. The first command reuses a browser across independent servers. The next two start fresh browsers.
+
+```sh
+node scripts/bench-cold.mjs 5
+node scripts/bench-start.mjs . - - react --immediate
+node scripts/bench-start.mjs . - - vue
+```
+
+## Earlier application and export measurements
+
+These measurements used `0ff566a` and a prepared React project with npm dependencies and Tailwind 3. Adding a module and updating the parent import took 463 ms from launch or 37 ms with an open preview. Later changes took 33 ms at p50 and 34 ms at p95. Vite dev took 212 ms for the first change and 100 ms at p50 for subsequent changes.
 
 A native file export took 23 ms for 16 files, 14 ms for a repeat and 14 ms for a ZIP after the first export. The Vite build took 2.78 s initially and 18 ms on the same revision. Serving the same Vite-built files through the Rust server took 135 ms from launch to two frames, versus 2.22 s for `vite preview` on this configuration. Both rendered the same heading, font size and SVG count. This comparison measures startup and serving, with compilation already complete.
 

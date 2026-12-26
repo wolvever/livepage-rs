@@ -1,4 +1,4 @@
-const socket = new WebSocket('ws://' + location.host + '/events');
+const socket = new WebSocket('ws://' + location.host + (globalThis.__packages?'/events':'/events?runtime'));
 const viewer = new URLSearchParams(location.search).get('preview');
 let bar, download;
 if (viewer) {
@@ -26,7 +26,12 @@ socket.onmessage = async ({data}) => {
   if (frame.reload) return location.reload();
   if (!globalThis.__packages) {
     if (frame.site) globalThis.__packages={};
-    else {
+    else if(frame.runtime){
+      const script=document.createElement('script');
+      script.text=frame.runtime;
+      document.head.append(script);
+      script.remove();
+    }else {
       const vendor=document.createElement('script');
       vendor.src='/vendor.js';
       await new Promise(resolve=>{vendor.onload=vendor.onerror=resolve;document.head.append(vendor)});
@@ -176,6 +181,13 @@ async function showSite(frame){
   }
   const location=site.contentWindow.location;
   const url=location.pathname.startsWith('/site/')?location.href:'/site/'+frame.site;
+  if(!lastHTML){
+    // Let the browser load the document once. Keep its initial structure for
+    // the same incremental comparison used by further edits.
+    await new Promise(resolve=>{site.onload=resolve;site.src=url;});
+    lastHTML=site.contentDocument.cloneNode(true);
+    return;
+  }
   const response=await fetch(url);
   if(!response.ok)throw Error('Missing page');
   const html=await response.text();

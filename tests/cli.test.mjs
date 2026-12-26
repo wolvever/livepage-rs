@@ -137,3 +137,47 @@ test('custom output directories never enter the preview, even after a restart',a
   assert.match(run(app,'build','--outDir','release'),/0 changed/);
   await assert.rejects(stat(join(app,'release/release/index.html')));
 });
+
+test('a bare Vue folder compiles the first SFC without spawning Node',async t=>{
+  const {blank}=await setup(t);
+  const env={...process.env,PATH:''};
+  execFileSync(bin,['daemon'],{cwd:blank,env,stdio:'pipe'});
+  const src=(await readFile('examples/vue/App.vue','utf8')).replace('Vue preview','Vue &amp; &copy; 你好');
+  const edit=spawnSync(bin,['edit','App.vue'],{cwd:blank,input:src,encoding:'utf8'});
+  assert.equal(edit.stdout.trim(),'r1 saved',edit.stderr);
+  const browser=await chromium.launch({channel:'chrome'});
+  t.after(()=>browser.close());
+  const page=await browser.newPage();
+  await page.goto(raw(blank,'preview').url);
+  const check=async()=>{
+    await page.getByText('Vue & © 你好').waitFor({timeout:5000});
+    assert.equal(await page.locator('h1').evaluate(el=>getComputedStyle(el).color),'rgb(0, 128, 128)');
+    await page.getByText('Count 0').click({timeout:3000});
+    await page.getByText('Count 1').waitFor({timeout:3000});
+  };
+  await check();
+  run(blank,'build');
+  await page.goto('file://'+join(blank,'dist/index.html'));
+  await check();
+  assert.match(fail(blank,'edit','App.vue','</h1>','</oops>'),/tag|App.vue/i);
+  assert.equal(await readFile(join(blank,'App.vue'),'utf8'),src);
+});
+
+test('blank dev starts without a journal sync and checkpoints the first disk edit',async t=>{
+  const {blank}=await setup(t);
+  run(blank,'daemon');
+  const {readdir}=await import('node:fs/promises');
+  const journal=join(blank,'.livepage');
+  for(const file of await readdir(journal)){
+    if(file.endsWith('.sqlite')) assert.equal((await stat(join(journal,file))).size,0);
+  }
+  const html=await (await fetch(raw(blank,'preview').url)).text();
+  assert.doesNotMatch(html,/src="\.\/(?:vendor|app)\.js"/);
+  await writeFile(join(blank,'App.tsx'),'export default () => <h1>Saved</h1>');
+  for(let n=0;n<100&&raw(blank,'state').savedRevision===0;n++)await new Promise(done=>setTimeout(done,20));
+  assert.equal(raw(blank,'state').savedRevision,1);
+  run(blank,'stop');
+  for(let n=0;n<100&&await stat(join(journal,'session.json')).catch(()=>null);n++)await new Promise(done=>setTimeout(done,20));
+  run(blank,'daemon');
+  assert.equal(raw(blank,'state').savedRevision,1);
+});

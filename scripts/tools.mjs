@@ -108,6 +108,8 @@ if(process.argv[2]==='--runtimes'){
   // Prepare framework-only bundles once at installation, outside project folders.
   const dest=resolve('node_modules/.cache/livepage');
   mkdirSync(dest,{recursive:true});
+  const {build}=await import('esbuild');
+  await build({entryPoints:['web/sfc.mjs'],bundle:true,minify:true,format:'esm',outfile:resolve(dest,'sfc.js')});
   const runtimes={
     react:{react:['*'],'react-dom':['*'],'react-dom/client':['*'],'react/jsx-runtime':['*']},
     vue:{vue:['*']}
