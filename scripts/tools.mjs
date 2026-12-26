@@ -1,4 +1,5 @@
 // Run only when the dependency set, SFC, or utility candidates change.
+import {respond} from './worker-output.mjs';
 import {createInterface} from "node:readline";
 import {existsSync,mkdirSync,writeFileSync} from 'node:fs';
 import {createRequire} from 'node:module';
@@ -104,7 +105,6 @@ async function run(request) {
   return style(request);
 }
 
-if(process.argv[2]==='--worker')console.log=console.error;
 if(process.argv[2]==='--runtimes'){
   // Prepare framework-only bundles once at installation, outside project folders.
   const dest=resolve('node_modules/.cache/livepage');
@@ -120,8 +120,8 @@ if(process.argv[2]==='--runtimes'){
   }
 }else for await (const line of createInterface({input:process.stdin})) {
   try {
-    process.stdout.write(JSON.stringify({output:await run(JSON.parse(line))}) + '\n');
+    respond({output:await run(JSON.parse(line))});
   } catch (e) {
-    process.stdout.write(JSON.stringify({error:String(e)}) + '\n');
+    respond({error:String(e)});
   }
 }

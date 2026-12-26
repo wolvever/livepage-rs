@@ -281,7 +281,7 @@ async function showSite(frame){
   }
   const location=site.contentWindow.location;
   // History routers strip the Vite base and expect the root route on startup.
-  const path=frame.hmr&&frame.site==='index.html'?'':frame.site;
+  const path=(frame.hmr||frame.vite)&&frame.site==='index.html'?'':frame.site;
   const url=location.pathname.startsWith('/site/')?location.href:'/site/'+path;
   if(!lastHTML){
     // Let the browser load the document once. Keep its initial structure for
@@ -293,7 +293,8 @@ async function showSite(frame){
       else site.src=url;
     });
     if(viewer||sandbox)observe(site.contentWindow);
-    lastHTML=site.contentDocument.cloneNode(true);
+    // A live Vite server owns all subsequent updates. No DOM diff is needed.
+    lastHTML=frame.hmr?true:site.contentDocument.cloneNode(true);
     return;
   }
   if(frame.hmr)return;

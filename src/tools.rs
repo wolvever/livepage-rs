@@ -70,6 +70,19 @@ impl Tools {
 
 fn batch(root: &Path, script: &str, mut job: Job, rx: &mpsc::Receiver<Job>) -> Result<()> {
     let workers = crate::limits::workers().to_string();
+    let _budget = if script == "vite-dev.mjs" {
+        match crate::limits::Framework::acquire() {
+            Ok(lease) => Some(lease),
+            Err(error) => {
+                job.reply
+                    .send(Err(error))
+                    .map_err(|_| anyhow!("caller left"))?;
+                return Ok(());
+            }
+        }
+    } else {
+        None
+    };
     let mut child = match Command::new("node")
         .env("RAYON_NUM_THREADS", &workers)
         .env("GOMAXPROCS", &workers)
@@ -130,29 +143,58 @@ fn batch(root: &Path, script: &str, mut job: Job, rx: &mpsc::Receiver<Job>) -> R
 // Keep one source index beside the live Vite worker. Most entries are shared
 // Arc pointers. Only new bytes and tombstones cross the pipe after the first load.
 pub struct DevServer {
+    private: bool,
     worker: Tools,
     synced: std::sync::Mutex<Option<crate::project::Site>>,
 }
+enum Update {
+    Warm,
+    Edit,
+}
+
 impl DevServer {
     pub fn new(root: &Path) -> Self {
         Self {
+            private: false,
             worker: Tools::worker(root, "vite-dev.mjs"),
             synced: Default::default(),
         }
     }
 
+    pub fn private(root: &Path) -> Self {
+        Self {
+            private: true,
+            ..Self::new(root)
+        }
+    }
+    pub fn warm(self: &std::sync::Arc<Self>, files: crate::project::Site) {
+        let dev = std::sync::Arc::clone(self);
+        thread::spawn(move || {
+            if let Err(e) = dev.update(&files, Update::Warm) {
+                eprintln!("vite warmup: {e}");
+            }
+        });
+    }
     pub fn sync(&self, files: &crate::project::Site) -> Result<u16> {
+        self.update(files, Update::Edit)
+    }
+
+    fn update(&self, files: &crate::project::Site, update: Update) -> Result<u16> {
         let mut synced = self
             .synced
             .lock()
             .map_err(|_| anyhow!("Vite state unavailable"))?;
+        // An edit may have won the race against background startup.
+        if matches!(update, Update::Warm) && synced.is_some() {
+            return Ok(0);
+        }
         let boot = || {
             let binary = files
                 .keys()
                 .filter(|p| crate::assets::mime(p).is_some())
                 .collect::<Vec<_>>();
             self.worker
-                .run(serde_json::json!({"files":files,"binary":binary}))
+                .run(serde_json::json!({"files":files,"binary":binary,"private":self.private}))
         };
         let result = if let Some(prev) = synced.take() {
             let mut changes = serde_json::Map::new();

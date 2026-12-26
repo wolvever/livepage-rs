@@ -12,7 +12,10 @@ pub(super) fn text_bytes(data: &Arc<String>) -> Bytes {
 }
 
 fn release_bytes(release: &Release, name: &str) -> Option<Bytes> {
-    let data = release.asset(name)?;
+    site_bytes(name, release.asset(name)?)
+}
+
+pub(super) fn site_bytes(name: &str, data: &Arc<String>) -> Option<Bytes> {
     Some(match crate::assets::bytes(name, data).ok()? {
         std::borrow::Cow::Borrowed(_) => text_bytes(data),
         std::borrow::Cow::Owned(bytes) => Bytes::from(bytes),
@@ -49,29 +52,35 @@ pub(super) async fn site_file(
         if headers.get(header::HOST).and_then(|v| v.to_str().ok()) != Some(&app.host) {
             return StatusCode::FORBIDDEN.into_response();
         }
-        return vite::fetch(port, uri).await;
+        return vite::fetch(port, uri, headers.get(header::IF_NONE_MATCH).cloned()).await;
     }
     let frame = app.latest.borrow();
-    if let Some(bytes) = frame
+    if let Some(data) = frame
         .as_ref()
         .and_then(|f| f.site.as_ref())
         .and_then(|site| pages::lookup(site, &name))
     {
-        return (
-            [
-                (
-                    header::CONTENT_TYPE,
-                    if name.ends_with('/') {
-                        "text/html; charset=utf-8"
-                    } else {
-                        content(&name)
-                    },
-                ),
-                (header::CACHE_CONTROL, "no-store"),
-            ],
-            text_bytes(bytes),
-        )
-            .into_response();
+        // Compare the stored representation before decoding a binary asset.
+        // A port or URL can be reused by a different revision.
+        let tag = format!("\"{}\"", blake3::hash(data.as_bytes()).to_hex());
+        let cache = [
+            (header::ETAG, tag.as_str()),
+            (header::CACHE_CONTROL, "private, no-cache"),
+        ];
+        if headers
+            .get(header::IF_NONE_MATCH)
+            .is_some_and(|v| v == tag.as_str())
+        {
+            return (StatusCode::NOT_MODIFIED, cache).into_response();
+        }
+        let mime = if name.ends_with('/') {
+            "text/html; charset=utf-8"
+        } else {
+            content(&name)
+        };
+        if let Some(bytes) = site_bytes(&name, data) {
+            return (cache, [(header::CONTENT_TYPE, mime)], bytes).into_response();
+        }
     }
     asset(&app, &name)
 }

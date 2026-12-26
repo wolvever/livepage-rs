@@ -172,4 +172,4 @@ python3 bench/fetch.py "$CORPUS"
 npm run --silent bench -- "$CORPUS"
 ```
 
-This checks source integrity and measures local reads. See the [first results](docs/corpus-results.md) and [proposed engine design](docs/engine-design.md). See [the evaluation guide](docs/evaluation.md) for release builds and interactive Chrome trials. Past measurements in the other guides describe older workloads. Exclude them from comparisons with this corpus.
+This checks source integrity and measures local reads. See the [installed project results](docs/matrix.md), [initial checks](docs/corpus-results.md) and [engine design](docs/engine-design.md). See [the evaluation guide](docs/evaluation.md) for release builds and interactive Chrome trials. Past measurements in the other guides describe older workloads. Exclude them from comparisons with this corpus.

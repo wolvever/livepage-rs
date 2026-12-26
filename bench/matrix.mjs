@@ -1,0 +1,288 @@
+// Use an isolated host. This runner executes the selected upstream projects.
+import {spawn} from 'node:child_process';
+import {once} from 'node:events';
+import {createInterface} from 'node:readline';
+import {constants,cpSync,existsSync,mkdtempSync,readFileSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join,resolve} from 'node:path';
+import {parseArgs} from 'node:util';
+import {chromium} from 'playwright-core';
+import {memory} from '../scripts/memory.mjs';
+import {checkout,projects,verify} from './corpus.mjs';
+import {checks} from './checks.mjs';
+
+const {positionals:[dir,...names],values}=parseArgs({allowPositionals:true,options:{
+  local:{type:'boolean'},deps:{type:'string'},edits:{type:'string',default:'20'},engine:{type:'string'},mode:{type:'string',default:'all'}
+}});
+if(!dir||!values.deps||!Number.isInteger(+values.edits)||+values.edits<0
+  ||!['all','build','browser','cold','cached','pool'].includes(values.mode)
+  ||(values.engine&&!['native','vite','project','single'].includes(values.engine)))throw Error('matrix.mjs CORPUS [owner/repo ...] --deps DIR');
+const bin=resolve(process.env.CARGO_TARGET_DIR??'target','release/livepage');
+const now=()=>performance.now();
+const elapsed=t=>+(now()-t).toFixed(1);
+const env={...process.env,LIVEPAGE_PROFILE:'1',LIVEPAGE_BROWSER_WARM:'0',CI:'true',NEXT_TELEMETRY_DISABLED:'1',NUXT_TELEMETRY_DISABLED:'1',ASTRO_TELEMETRY_DISABLED:'1'};
+delete env.NODE_COMPILE_CACHE;
+delete env.LIVEPAGE_VITE_MOUNT;
+delete env.LIVEPAGE_URL;
+delete env.LIVEPAGE_TOKEN;
+function command(app,args,stages={}) {
+  const proc=spawn(bin,[...args,'--json'],{env,cwd:app,stdio:['ignore','pipe','pipe'],detached:true});
+  let log='';
+  createInterface({input:proc.stderr}).on('line',line=>{
+    const stage=/^livepage ([a-z-]+) ([0-9.]+) ms$/.exec(line);
+    if(stage)stages[stage[1]]=Number(stage[2]);
+    else log=(log+line+'\n').slice(-1800);
+  });
+  proc.error=()=>log.slice(-480);
+  return proc;
+}
+function signal(proc,sig){
+  if(!proc?.pid)return;
+  try{process.kill(-proc.pid,sig)}catch(e){if(e.code!=='ESRCH')throw e}
+}
+async function stop(proc){
+  if(!proc)return;
+  if(proc.exitCode!==null||proc.signalCode!==null){
+    // A script can leave a watcher behind after its parent has exited.
+    try{signal(proc,'SIGTERM')}catch(e){if(e.code!=='EPERM')throw e}
+    return;
+  }
+  const done=once(proc,'exit');
+  signal(proc,'SIGTERM');
+  const kill=setTimeout(()=>signal(proc,'SIGKILL'),3000);
+  try{await done}finally{clearTimeout(kill)}
+}
+async function run(app,args){
+  const start=now(),proc=command(app,args);
+  let output='';
+  proc.stdout.on('data',s=>{output=(output+s).slice(-1800)});
+  const kill=setTimeout(()=>signal(proc,'SIGKILL'),240000);
+  try {
+    const [code,reason]=await once(proc,'exit');
+    return {ms:elapsed(start),status:code===0?'ok':'error',...(code===0?{}:{error:reason??(output+' '+proc.error()).slice(-500)})};
+  } finally {clearTimeout(kill); await stop(proc)}
+}
+async function visible(page,text,timeout=12000){
+  // Playwright polls the immediate return value. An async predicate can
+  // return a truthy Promise while its result is still false.
+  const until=now()+timeout;
+  while(now()<until){
+    try{
+      await page.waitForFunction(text=>{
+        const doc=document.querySelector('iframe[data-livepage]')?.contentDocument??document;
+        return doc.body?.innerText.toLowerCase().includes(text.toLowerCase());
+      },text,{timeout:Math.max(1,until-now())});
+      const painted=await page.evaluate(async text=>{
+        await new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(()=>done())));
+        const doc=document.querySelector('iframe[data-livepage]')?.contentDocument??document;
+        return doc.body?.innerText.toLowerCase().includes(text.toLowerCase());
+      },text);
+      if(painted){
+        if(text==='Uptime Kuma'&&await page.evaluate(()=>(
+          document.querySelector('iframe[data-livepage]')?.contentDocument??document
+        ).body.innerText.includes('Page Not Found')))throw Error('unexpected 404 route');
+        return;
+      }
+    }catch(e){
+      if(!e.message.includes('Execution context was destroyed'))throw e;
+    }
+  }
+  throw Error('page text did not persist across paint');
+}
+function account(pid,chrome){
+  const [server,browser]=memory(pid,chrome);
+  const mib=server.physicalMiB!=null?'physicalMiB':'rssMiB';
+  return {server,browser,totalMiB:+(server[mib]+browser[mib]).toFixed(1),cpuMs:server.cpuMs+browser.cpuMs};
+}
+async function browserTrial(app,args,path,label,edits,pool=false){
+  const r={stages:{}};
+  let source;
+  const started=now();
+  let chrome,client,worker,page;
+  const errors=[];
+  try{
+    r.stage='source';
+    source=readFileSync(path,'utf8');
+    r.stage='chrome';
+    // For self-contained apps, bypass request interception so Chrome can use
+    // its HTTP cache. Route external URLs to an unavailable local proxy.
+    const proxy=values.local?{server:'http://127.0.0.1:1',bypass:'localhost,127.0.0.1,[::1]'}:undefined;
+    chrome=await chromium.launchServer({channel:'chrome',proxy});
+    client=await chromium.connect(chrome.wsEndpoint());
+    r.chrome=client.version();
+    page=await client.newPage({serviceWorkers:'block'});
+    page.on('console',msg=>{
+      if(msg.type()==='error')r.lastConsoleError=msg.text().slice(0,180);
+    });
+    page.on('pageerror',e=>errors.push(e.message.slice(0,120)));
+    if(!values.local)await page.route('**/*',route=>{
+      const {hostname,pathname}=new URL(route.request().url());
+      if(hostname==='automation.vuejs.org'&&pathname==='/data.json')
+        return route.fulfill({json:{special:[],platinum:[],platinum_china:[],gold:[],silver:[],bronze:[]}});
+      if(hostname==='app.vuejobs.com'&&pathname==='/feed/vuejs/docs')
+        return route.fulfill({json:{data:[]}});
+      if(['conduit.productionready.io','api.realworld.show'].includes(hostname)&&pathname.startsWith('/api/'))
+        return route.fulfill({headers:{'access-control-allow-origin':'*'},json:{articles:[],articlesCount:0,tags:[]}});
+      if(hostname==='api.github.com'&&pathname==='/repos/TanStack/query')
+        return route.fulfill({json:{full_name:'TanStack/query',description:'Query',subscribers_count:1,stargazers_count:2,forks_count:3}});
+      if(!['127.0.0.1','localhost','[::1]'].includes(hostname))return route.abort();
+      if(pathname==='/api/auth/me'&&env.VITE_APP_API_URL==='/api')
+        return route.fulfill({json:{data:null}});
+      if(pathname.includes('/.netlify/functions/repos'))return route.fulfill({json:[]});
+      return route.continue();
+    });
+    r.chromeMs=elapsed(started);
+    r.stage='start';
+    const start=now();
+    worker=command(app,pool?['serve','--template',...args]:['dev',...args],r.stages);
+    const [line]=await Promise.race([once(createInterface({input:worker.stdout}),'line',{signal:AbortSignal.timeout(95000)}),
+      once(worker,'exit').then(()=>{throw Error(worker.error()||'server exited')})]);
+    const result=JSON.parse(line);
+    let session=result[0]??result;
+    if(session.error||session.waiting)throw Error(session.error||'no entry');
+    r.readyMs=elapsed(start);
+    if(session.prepared!=null)r.viteCacheHit=session.prepared;
+    if(pool){
+      r.stage='workspace';
+      const admin=session;
+      r.workspaceMs=[];
+      r.createMs=[];
+      r.domMs=[];
+      for(let trial=0;trial<10;trial++){
+        const request=now();
+        const reply=await fetch(admin.url+'v2/workspaces',{method:'POST',headers:{authorization:'Bearer '+admin.token,'content-type':'application/json'},body:'{}'});
+        if(!reply.ok)throw Error('workspace '+reply.status);
+        session=await reply.json();
+        r.createMs.push(elapsed(request));
+        await page.goto(session.previewUrl,{waitUntil:'domcontentloaded',timeout:15000});
+        r.domMs.push(elapsed(request));
+        await visible(page,label);
+        if(errors.length)throw Error(errors[0]);
+        r.workspaceMs.push(elapsed(request));
+      }
+      const sorted=[...r.workspaceMs].sort((a,b)=>a-b);
+      r.medianMs=+(0.5*(sorted[4]+sorted[5])).toFixed(1);
+      r.p95Ms=sorted[9];
+      r.final=account(worker.pid,chrome.process().pid);
+      delete r.stage;
+      r.status='ok';
+      return r;
+    }
+    r.stage='visible';
+    const load=async()=>{
+      await page.goto(session.url,{waitUntil:'domcontentloaded',timeout:60000});
+      r.domMs??=elapsed(start);
+      await visible(page,label,60000);
+      if(errors.length)throw Error(errors[0]);
+    };
+    await load();
+    r.startToPageMs=elapsed(start);
+    r.freshChromeMs=elapsed(started);
+    const repeat=now();
+    await load();
+    r.warmMs=elapsed(repeat);
+    r.stage='account';
+    r.initial=account(worker.pid,chrome.process().pid);
+    if(edits){
+      r.stage='edit';
+      r.editsMs=[];
+      if(!source.includes(label))throw Error('edit text missing from source');
+      for(let i=1;i<=edits;i++){
+        const changed=label+' lp'+i+'!';
+        const next=source.replace(label,changed);
+        const t=now();
+        writeFileSync(path,next);
+        await visible(page,changed);
+        r.editsMs.push(elapsed(t));
+        if(errors.length)throw Error(errors[0]);
+      }
+      const times=[...r.editsMs].sort((a,b)=>a-b);
+      r.editP95Ms=times[Math.ceil(.95*edits)-1];
+      r.final=account(worker.pid,chrome.process().pid);
+    }
+    delete r.stage;
+    r.status='ok';
+  }catch(e){
+    r.status='error';
+    r.error=errors[0]||e.message.slice(0,200);
+    r.log=worker?.error();
+    if(page&&!page.isClosed())r.text=await page.evaluate(()=>(
+      document.querySelector('iframe[data-livepage]')?.contentDocument??document
+    ).body?.innerText?.slice(0,220)).catch(()=>undefined);
+    if(worker?.pid&&worker.exitCode===null&&chrome){
+      try{r.failureSample=account(worker.pid,chrome.process().pid)}catch{}
+    }
+  } finally {
+    await stop(worker);
+    // This browser owns a disposable profile. Avoid flushing it to the
+    // benchmark disk after sampling the whole process tree.
+    if(chrome)await chrome.kill().catch(()=>{});
+    if(client)await client.close().catch(()=>{});
+    if(r.editsMs)writeFileSync(path,source);
+  }
+  return r;
+}
+
+async function evaluate(p){
+  const root=checkout(resolve(dir),p);
+  verify(root,p);
+  const [selected,file,label]=checks[p.repo];
+  const engine=values.engine??selected;
+  console.error(new Date().toISOString(),p.repo,engine);
+  const r={repo:p.repo,sha:p.sha,engine,...(values.local?{local:true}:{})};
+  const temp=mkdtempSync(join(tmpdir(),'lp-matrix-'));
+  const app=join(temp,'app');
+  // Required by this app's public environment schema. No backend or credentials.
+  const api=env.VITE_APP_API_URL;
+  if(p.repo==='alan2207/bulletproof-react')env.VITE_APP_API_URL='/api';
+  try{
+    const from=join(root,p.root);
+    function populate(app){
+      if(engine==='single')cpSync(join(from,file),join(app,file),{recursive:true});
+      else cpSync(from,app,{recursive:true,verbatimSymlinks:true,mode:constants.COPYFILE_FICLONE});
+      if(existsSync(join(app,'package.json'))){
+        const deps=resolve(values.deps,p.repo,'node_modules');
+        if(!existsSync(deps))throw Error('missing installation');
+        if(p.repo==='gothinkster/angular-realworld-example-app'){
+          // GitHub source archives omit the pinned realworld submodule.
+          cpSync(resolve(values.deps,p.repo,'realworld/assets'),join(app,'realworld/assets'),{recursive:true});
+        }
+        // Turbopack and SvelteKit restrict serving files outside the workspace.
+        if(['vercel/commerce','sveltejs/realworld'].includes(p.repo))cpSync(deps,join(app,'node_modules'),{
+          recursive:true,verbatimSymlinks:true,mode:constants.COPYFILE_FICLONE
+        });
+        else symlinkSync(deps,join(app,'node_modules'),'junction');
+      }
+    }
+    const args=engine==='project'?['--project']:engine==='vite'?['--vite']:engine==='single'?['--entry',file]:[];
+    // These upstream configs set a fixed port outside package.json.
+    const port={'taniarascia/takenote':'3000','hakimel/reveal.js':'8000'}[p.repo];
+    const preview=engine==='project'&&port?[...args,'--port',port]:args;
+    if(['all','build'].includes(values.mode)){
+      const build=join(temp,'build');
+      populate(build);
+      r.build=await run(build,['build',...args,...(engine==='project'?[]:['--outDir',join(temp,'out')])]);
+      if(values.mode==='build')return r;
+    }
+    populate(app);
+    if(!['cached','pool'].includes(values.mode))r.cold=await browserTrial(app,preview,join(app,file),label,+values.edits);
+    if(engine!=='project'&&values.mode!=='cold'){
+      r.prepare=await run(app,['serve','--prepare',...args]);
+      if(r.prepare.status==='ok'){
+        if(values.mode!=='pool')r.prepared=await browserTrial(app,args,join(app,file),label,+values.edits);
+        r.pool=await browserTrial(app,args,join(app,file),label,0,true);
+      }
+    }
+    return r;
+  }finally{
+    if(api===undefined)delete env.VITE_APP_API_URL;
+    else env.VITE_APP_API_URL=api;
+    rmSync(temp,{recursive:true,force:true});
+  }
+}
+for(const name of names.length?names:projects.map(p=>p.repo)){
+  const project=projects.find(p=>p.repo===name);
+  if(!project)throw Error('unknown repository '+name);
+  try{console.log(JSON.stringify(await evaluate(project)))}
+  catch(e){console.log(JSON.stringify({repo:name,error:e.message}))}
+}

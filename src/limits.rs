@@ -106,6 +106,34 @@ pub fn pressure() -> bool {
     PRESSURE.load(Ordering::Relaxed)
 }
 
+// A worker stays warm for its live session. Reserve a slot before spawning it.
+// Never close an active browser's HMR channel to admit another workspace.
+static FRAMEWORKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub struct Framework;
+impl Framework {
+    pub fn acquire() -> anyhow::Result<Self> {
+        let budget = configured("LIVEPAGE_FRAMEWORK_MIB").unwrap_or(512);
+        let limit = configured("LIVEPAGE_MAX_FRAMEWORKS").unwrap_or_else(|| workers().min(4));
+        anyhow::ensure!(
+            !pressure() && available_mib() >= budget as u64,
+            "insufficient memory for framework worker"
+        );
+        FRAMEWORKS
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
+                (active < limit).then_some(active + 1)
+            })
+            .map_err(|_| {
+                anyhow::anyhow!("framework worker limit reached, stop an unused preview")
+            })?;
+        Ok(Self)
+    }
+}
+impl Drop for Framework {
+    fn drop(&mut self) {
+        FRAMEWORKS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

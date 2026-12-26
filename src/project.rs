@@ -70,6 +70,7 @@ pub enum Output {
 pub struct Project {
     pub waiting: bool,
     initial_disk: bool,
+    cached_vite: bool,
     imports_only: bool,
     pub root: PathBuf,
     pub assets: Arc<Site>,
@@ -378,14 +379,16 @@ impl Project {
         Self::empty(root, graph, Scope::Checkout)
     }
 
-    fn empty(root: PathBuf, graph: Graph, scope: Scope) -> Result<Self> {
+    fn empty(root: PathBuf, mut graph: Graph, scope: Scope) -> Result<Self> {
         let mut inputs = crate::inputs::capture(&root, &graph.entry, scope)?;
         let configured = crate::inputs::configured(&inputs);
         let (assets, public) = crate::assets::load(&root, &graph.entry)?;
+        graph.configure(crate::inputs::aliases(&inputs), assets.keys().cloned());
         inputs.extend(public);
         Ok(Self {
             waiting: false,
             initial_disk: true,
+            cached_vite: false,
             imports_only: false,
             inputs: Arc::new(inputs),
             configured,
@@ -398,6 +401,13 @@ impl Project {
             last_release: None,
             styles: Arc::default(),
         })
+    }
+
+    pub fn vite_template(mut self) -> Result<Self> {
+        self.cached_vite = true;
+        self.site(Backend::Vite)?;
+        self.graph.freeze()?;
+        Ok(self)
     }
 
     pub fn template(mut self) -> Result<Self> {
@@ -437,17 +447,29 @@ impl Project {
     fn site(&mut self, backend: Backend) -> Result<Arc<Frame>> {
         let vite = matches!(backend, Backend::Vite);
         let mut dev_port = None;
-        let files = if let Some(dev) = &self.dev {
+        let files = if self.cached_vite && self.frame.is_none() {
+            crate::prepared::read(&self.root, &self.checkout()).ok_or_else(|| {
+                anyhow::anyhow!("missing or stale page, run serve --prepare --vite")
+            })?
+        } else if let Some(dev) = &self.dev {
             let files = self.checkout();
             ensure!(
                 files.contains_key("index.html"),
                 "dev --vite needs index.html"
             );
-            dev_port = Some(dev.sync(&files)?);
-            files
-                .into_iter()
-                .filter(|(name, _)| document(name) && !name.starts_with("public/"))
-                .collect()
+            if self.frame.is_none()
+                && !self.graph.draft.is_open()
+                && let Some(site) = crate::prepared::read(&self.root, &files)
+            {
+                dev.warm(files);
+                site
+            } else {
+                dev_port = Some(dev.sync(&files)?);
+                files
+                    .into_iter()
+                    .filter(|(name, _)| document(name) && !name.starts_with("public/"))
+                    .collect()
+            }
         } else if vite {
             if self.imports_only {
                 *self = Self::open(self.root.clone(), self.graph.entry.clone())?;
@@ -495,7 +517,7 @@ impl Project {
 
     pub fn vite_release(&self, base: &str, preset: ViteConfig) -> Result<Arc<Release>> {
         let assemble = |files| -> Result<Arc<Release>> {
-            let mut release = Release::new(files, None);
+            let mut release = Release::site(&files)?;
             if let Some(frame) = self.frame.as_ref() {
                 release.add_assets(&frame.tasks)?;
             } else {
@@ -522,6 +544,8 @@ impl Project {
             return Ok(Arc::clone(release));
         }
         let release = if frame.vite
+            && self.dev.is_none()
+            && !self.cached_vite
             && frame.dev_port.is_none()
             && base == "./"
             && preset == ViteConfig::Project
@@ -540,7 +564,7 @@ impl Project {
         Ok(release)
     }
 
-    fn vite(&self, base: &str, preset: ViteConfig) -> Result<Site> {
+    pub(crate) fn vite(&self, base: &str, preset: ViteConfig) -> Result<Site> {
         let files = self.checkout();
         let binary = files
             .keys()
@@ -550,9 +574,17 @@ impl Project {
             json!({"vite":files,"binary":binary,"entry":self.graph.entry,"base":base,"preset":preset==ViteConfig::Web}),
         )?)?;
         ensure!(
-            site.contains_key("index.html") && site.keys().all(|p| valid_name(p)),
-            "unsupported Vite output"
+            site.contains_key("index.html"),
+            "Vite emitted no index.html"
         );
+        for name in site.keys() {
+            ensure!(
+                livepage_rs::valid_path(name)
+                    && (crate::assets::text_mime(name).is_some()
+                        || crate::assets::mime(name).is_some()),
+                "unsupported Vite output {name}"
+            );
+        }
         Ok(site)
     }
 
@@ -610,6 +642,11 @@ impl Project {
                     anyhow::anyhow!("waiting for index.html, App.tsx, App.vue or a main entry")
                 })?;
             self.waiting = false;
+        }
+        if self.cached_vite && self.dev.is_none() {
+            // Allocate a private worker only on the first mutation. The shared
+            // template and read-only workspaces hold no worker or writable cache.
+            self.dev = Some(Arc::new(crate::tools::DevServer::private(&self.root)));
         }
         if self.dev.is_some() {
             return self.site(Backend::Vite);
@@ -681,14 +718,10 @@ impl Project {
             }
             Err(error) => return Err(error),
         };
-        if view
-            .modules
-            .iter()
-            .any(|(path, unit)| unit.vite || path.ends_with(".module.css"))
-        {
+        if view.modules.values().any(|unit| unit.vite) {
             ensure!(
                 self.root.join("node_modules/vite").is_dir(),
-                "dynamic imports, import.meta and CSS modules require project Vite"
+                "computed imports, import.meta and advanced CSS modules require project Vite"
             );
             return self.site(Backend::Vite);
         }
@@ -892,9 +925,7 @@ impl Project {
 
     pub fn output(&mut self, base: u64, mode: &str) -> Result<Arc<Release>> {
         let mut release = self.generate(base, mode)?;
-        if matches!(mode, "web" | "vite")
-            || self.frame.as_ref().is_some_and(|f| f.dev_port.is_some())
-        {
+        if matches!(mode, "web" | "vite") || self.dev.is_some() || self.cached_vite {
             return Ok(release);
         }
         if let Some(frame) = &self.frame
@@ -915,7 +946,9 @@ impl Project {
             .as_ref()
             .filter(|f| f.revision == base && !f.incomplete)
             .ok_or_else(|| anyhow::anyhow!("incomplete or invalid draft"))?;
-        if matches!(mode, "vite" | "web") || mode == "client" && frame.dev_port.is_some() {
+        if matches!(mode, "vite" | "web")
+            || mode == "client" && (self.dev.is_some() || self.cached_vite)
+        {
             return self.vite_release(
                 "./",
                 if mode == "web" {
@@ -934,7 +967,7 @@ impl Project {
                     .ok_or_else(|| anyhow::anyhow!("missing HTML entry"))?;
                 files.insert("index.html".into(), Arc::clone(page));
             }
-            return Ok(Arc::new(Release::new(files, None)));
+            return Ok(Arc::new(Release::site(&files)?));
         }
         if mode == "client" {
             return self.release(base);

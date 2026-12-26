@@ -45,8 +45,12 @@ export async function buildSite(files,base='./',preset=false,binary=[]) {
     const output={};
     for(const result of [results].flat())for(const file of result.output){
       if(file.fileName.endsWith('.map'))continue;
-      output[file.fileName]=file.type==='chunk'?file.code:
-        typeof file.source==='string'?file.source:new TextDecoder('utf-8',{fatal:true}).decode(file.source);
+      // Some project builds emit fonts and images despite the inline limit.
+      // Match the binary representation used by checkout assets and ZIP export.
+      if(file.type==='chunk')output[file.fileName]=file.code;
+      else if(/\.(?:html?|txt|xml|webmanifest|json|csv|css|svg|m?js)$/.test(file.fileName))
+        output[file.fileName]=typeof file.source==='string'?file.source:new TextDecoder('utf-8',{fatal:true}).decode(file.source);
+      else output[file.fileName]=Buffer.from(file.source).toString('base64');
     }
     return JSON.stringify(output);
   });

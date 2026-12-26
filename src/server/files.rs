@@ -22,7 +22,7 @@ pub(super) struct Hub {
 
 fn dispatch(app: &Weak<App>, paths: Paths) {
     if let Some(handle) = app.upgrade()
-        && let Err(e) = handle.refresh(paths)
+        && let Err(e) = handle.refresh(&paths, Some(Duration::from_millis(24)))
     {
         eprintln!("watch: {e}");
     }

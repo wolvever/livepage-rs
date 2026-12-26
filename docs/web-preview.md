@@ -6,10 +6,13 @@ Start with `livepage dev -d .`. Run `livepage preview --json` to see the active 
 
 | Engine | Typical inputs | Edit behavior |
 | --- | --- | --- |
-| `rust` | React or DOM entry, Vue component entry | Reuse unchanged modules, prepared styles and npm code. Send changed modules to the page. |
+| `rust` | React or DOM entry, Vue entry, local literal imports, basic CSS modules and public asset URLs | Reuse unchanged modules, prepared styles and npm code. Send changed modules to the page. |
 | `html` | Full HTML, named `.htm` pages and nested index pages | Patch text and attributes when the structure permits. Reload changed scripts. |
-| `vite` | Dynamic imports, `import.meta.glob`, CSS modules, typed HTML entries and recognized Vite config | Build a snapshot with project Vite. Reuse the output for a matching revision and relative base. |
+| `vite` | Computed imports, `import.meta.glob`, CSS modules, typed HTML entries and recognized Vite config | Build a snapshot with project Vite. Reuse the output for a matching revision and relative base. |
 | `vite-dev` | `livepage dev --vite .` or [automatic dev selection](startup.md) with installed project Vite and `index.html` | Keep one project server for the local checkout. Send changed files and deletions after the initial sync. Use the project's hot updates. Production export is a separate build. |
+| `project` | A trusted installed project with its own dev or build scripts | Runs in the checkout. The framework owns the page and the file watcher. |
+
+The native engine resolves single-target local `paths` mappings from JSON `tsconfig.json`, `tsconfig.app.json` and `jsconfig.json`. It accepts exact names and trailing wildcards. It loads local `import("./path")` targets into the same bundle. It does not split the bundle into chunks. The CSS module subset covers local class selectors with a default export. Use Vite for compositions, nested selectors, global rules and project-specific CSS transforms. See [prepared previews and project scripts](cli.md#prepared-previews).
 
 Automatic detection handles common syntax. It cannot infer arbitrary JavaScript configuration. Select `dev --vite` explicitly for development transforms. The Vite worker runs trusted project code. Its HTTP and hot update connections use loopback. The browser must be on the same machine for this hot update connection. Use the normal service preview for remote viewers. The local HTTP forwarder serves Vite GET requests under `/site/` with a 32 MiB response limit and a 15-second deadline. It does not forward credentials, cookies or application API requests. Restart the session after changes to dependencies, environment, immutable inputs or the configuration.
 
@@ -26,7 +29,7 @@ shared template + workspace additions and edits - deleted files
 ```
 
 - [Input discovery](../src/inputs.rs) keeps package metadata, common lockfiles, supported root configuration, HTML and selected additional source inputs outside the editable graph. The graph-only build path checks a fixed set of config names. It does not traverse unrelated source trees for native compilation.
-- [The Vite adapter](../scripts/snapshot.mjs) constructs a temporary revision tree when a tool needs filesystem resolution. Globs, CSS imports, assets and HTML entries see the same names as the selected revision. The tree links the project's dependency install. A pool keeps no permanent copy per workspace. The local dev worker retains its tree until shutdown. New builds require space for temporary source and public files.
+- [The Vite adapter](../scripts/snapshot.mjs) uses a temporary revision tree by default. Local Vite workers can use a sandbox-mounted layer instead. Globs, CSS imports, assets and HTML entries see the same names as the selected revision. The tree links the project's dependency install. A pool keeps no permanent copy per workspace. The local dev worker retains its tree until shutdown. New builds require space for temporary source and public files.
 - [Task routes](../src/server/pages.rs) give `tasks/offer.html` priority over a public `offer.html`. Open `/offer.html` or `/tasks/offer.html`. Direct page links subscribe to revision changes without counting as mounted app clients. The reload script stays out of release files.
 - The owner source archive includes supported inputs for a rebuild. It omits hidden paths, installed packages and local history. It is a filtered source set. Keep the original repository for custom scripts, other directories, environment files, linked packages and unusual tooling. Reinstall from a reviewed lockfile. Review source before sharing.
 - [Public assets](../src/assets.rs) include common images, fonts, audio, video, PDF, WebAssembly, text, JSON, manifests, scripts and styles. Asset bytes have a 64 MiB total limit. Additional project inputs have a separate 64 MiB limit. The editable source budget is unchanged.

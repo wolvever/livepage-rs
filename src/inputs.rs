@@ -15,9 +15,12 @@ pub fn project_file(name: &str) -> bool {
             | "bun.lock"
             | "components.json"
             | "biome.json"
+            | "jsconfig.json"
     ) || name.starts_with("tsconfig") && name.ends_with(".json")
         || [
             "vite.config.",
+            "uno.config.",
+            "unocss.config.",
             "tailwind.config.",
             "postcss.config.",
             "eslint.config.",
@@ -47,7 +50,7 @@ pub fn capture(root: &Path, entry: &str, scope: Scope) -> Result<Site> {
             }
             let kind = item.file_type()?;
             if kind.is_dir()
-                && (root != dir || name == "src")
+                && (root != dir || matches!(name, "src" | "vite" | "locales"))
                 && !matches!(name, "node_modules" | "dist" | "target" | "public")
             {
                 read(root, &path, entry, files, size)?;
@@ -56,6 +59,7 @@ pub fn capture(root: &Path, entry: &str, scope: Scope) -> Result<Site> {
             if !kind.is_file() {
                 continue;
             }
+            let relative = path.strip_prefix(root)?;
             let binary = assets::mime(name).is_some();
             let include = if dir == root {
                 project_file(name) || entry.starts_with("src/") && assets::document(name)
@@ -63,9 +67,26 @@ pub fn capture(root: &Path, entry: &str, scope: Scope) -> Result<Site> {
                 binary
                     || matches!(
                         name.rsplit('.').next(),
-                        Some("json" | "scss" | "sass" | "less" | "mdx" | "mts" | "cjs")
+                        Some(
+                            "json"
+                                | "scss"
+                                | "sass"
+                                | "less"
+                                | "md"
+                                | "mdx"
+                                | "mts"
+                                | "cjs"
+                                | "yml"
+                                | "yaml"
+                        )
                     )
                     || name.ends_with(".d.ts")
+                    || matches!(
+                        name.rsplit('.').next(),
+                        Some("vue" | "ts" | "tsx" | "js" | "mjs" | "jsx")
+                    ) && (relative.starts_with("vite")
+                        || relative.starts_with("locales")
+                        || !livepage_rs::valid_name(relative.to_str().unwrap_or("")))
             };
             if !include {
                 continue;
@@ -75,10 +96,7 @@ pub fn capture(root: &Path, entry: &str, scope: Scope) -> Result<Site> {
                 *size <= 64 << 20 && files.len() < 16384,
                 "project input limit exceeded"
             );
-            let key = path
-                .strip_prefix(root)?
-                .to_string_lossy()
-                .replace('\\', "/");
+            let key = relative.to_string_lossy().replace('\\', "/");
             let data = if binary {
                 STANDARD.encode(fs::read(&path)?)
             } else {
@@ -91,6 +109,15 @@ pub fn capture(root: &Path, entry: &str, scope: Scope) -> Result<Site> {
     let mut files = Site::new();
     // Keep a graph-only build independent of the checkout's file count.
     if matches!(scope, Scope::Graph) {
+        for name in ["tsconfig.json", "tsconfig.app.json", "jsconfig.json"] {
+            let path = root.join(name);
+            if let Ok(meta) = path.symlink_metadata()
+                && meta.is_file()
+                && meta.len() <= 4 << 20
+            {
+                files.insert(name.into(), Arc::new(fs::read_to_string(path)?));
+            }
+        }
         for ext in ["js", "mjs", "cjs", "ts", "mts", "cts"] {
             let name = format!("vite.config.{ext}");
             let path = root.join(&name);
@@ -107,6 +134,44 @@ pub fn capture(root: &Path, entry: &str, scope: Scope) -> Result<Site> {
         read(root, root, entry, &mut files, &mut 0)?;
     }
     Ok(files)
+}
+
+// Only deterministic local mappings are safe to resolve without the project toolchain.
+pub fn aliases(files: &Site) -> std::collections::BTreeMap<String, String> {
+    let mut result = std::collections::BTreeMap::new();
+    for name in ["jsconfig.json", "tsconfig.json", "tsconfig.app.json"] {
+        let Some(config) = files
+            .get(name)
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+        else {
+            continue;
+        };
+        let options = &config["compilerOptions"];
+        let base = options["baseUrl"]
+            .as_str()
+            .unwrap_or(".")
+            .trim_start_matches("./")
+            .trim_end_matches('/');
+        let Some(paths) = options["paths"].as_object() else {
+            continue;
+        };
+        for (key, targets) in paths {
+            let Some([target]) = targets.as_array().map(Vec::as_slice) else {
+                continue;
+            };
+            let Some(target) = target.as_str() else {
+                continue;
+            };
+            let mut value = target.trim_start_matches("./").to_owned();
+            if !matches!(base, "" | ".") {
+                value = format!("{base}/{value}");
+            }
+            if !value.starts_with('/') && !value.split('/').any(|p| p == "..") && key != "*" {
+                result.insert(key.clone(), value);
+            }
+        }
+    }
+    result
 }
 
 pub fn configured(files: &Site) -> bool {

@@ -52,6 +52,7 @@ pub struct Unit {
 #[derive(Default)]
 struct Tokens {
     vite: bool,
+    lazy: Imports,
     candidates: BTreeSet<String>,
     text: Vec<(usize, usize)>,
 }
@@ -63,7 +64,19 @@ impl Visit for Tokens {
 
     fn visit_call_expr(&mut self, node: &swc_core::ecma::ast::CallExpr) {
         use swc_core::ecma::ast::Callee;
-        self.vite |= matches!(node.callee, Callee::Import(_));
+        if matches!(node.callee, Callee::Import(_)) {
+            if let [arg] = node.args.as_slice()
+                && arg.spread.is_none()
+                && let Expr::Lit(swc_core::ecma::ast::Lit::Str(s)) = &*arg.expr
+            {
+                self.lazy
+                    .entry(s.value.to_string_lossy().into_owned())
+                    .or_default()
+                    .insert("*".into());
+            } else {
+                self.vite = true;
+            }
+        }
         node.visit_children_with(self);
     }
     fn visit_member_expr(&mut self, node: &swc_core::ecma::ast::MemberExpr) {
@@ -108,7 +121,7 @@ pub fn compile(name: &str, source: &str) -> Result<Unit> {
             e.kind().msg()
         )
     };
-    let mut module = parse_file_as_module(&file, syntax, Default::default(), None, &mut errors)
+    let module = parse_file_as_module(&file, syntax, Default::default(), None, &mut errors)
         .map_err(diagnostic)?;
     if let Some(error) = errors.into_iter().next() {
         return Err(diagnostic(error));
@@ -119,6 +132,7 @@ pub fn compile(name: &str, source: &str) -> Result<Unit> {
     let mut hash = DefaultHasher::new();
     tokens.candidates.hash(&mut hash);
     unit.vite = tokens.vite;
+    unit.imports = tokens.lazy;
     unit.candidates = hash.finish();
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -139,7 +153,6 @@ pub fn compile(name: &str, source: &str) -> Result<Unit> {
         source.get(start..).hash(&mut shape);
         unit.shape = format!("{:x}", shape.finish());
     }
-    module.visit_mut_with(&mut Environment);
     let mut program = Program::Module(module);
     let handler = Handler::with_emitter_writer(Box::new(std::io::sink()), Some(cm.clone()));
     GLOBALS.set(&Globals::new(), || {
@@ -148,6 +161,7 @@ pub fn compile(name: &str, source: &str) -> Result<Unit> {
                 let global = Mark::new();
                 let local = Mark::new();
                 program.mutate(resolver(global, local, true));
+                program.visit_mut_with(&mut Environment(global));
                 program.mutate(strip(global, local));
                 if jsx {
                     let options = Options {
@@ -334,7 +348,7 @@ impl Unit {
     }
 }
 
-struct Environment;
+struct Environment(Mark);
 impl VisitMut for Environment {
     fn visit_mut_expr(&mut self, expr: &mut Expr) {
         if let Expr::Member(member) = expr
@@ -344,12 +358,47 @@ impl VisitMut for Environment {
             *expr = Expr::Ident(Ident::new_no_ctxt("__env".into(), member.span));
             return;
         }
+        // Conventional browser aliases used by older Webpack applications.
+        // Only rewrite unresolved globals. Project variables keep their scope.
+        if let Expr::Member(member) = expr {
+            if let Expr::Ident(id) = &mut *member.obj
+                && id.sym == "global"
+                && id.ctxt.has_mark(self.0)
+            {
+                id.sym = "globalThis".into();
+            }
+            if matches!(&member.prop, MemberProp::Ident(id) if id.sym == "NODE_ENV")
+                && let Expr::Member(env) = &*member.obj
+                && matches!(&env.prop, MemberProp::Ident(id) if id.sym == "env")
+                && matches!(&*env.obj, Expr::Ident(id) if id.sym == "process" && id.ctxt.has_mark(self.0))
+            {
+                *expr = Expr::Lit(swc_core::ecma::ast::Lit::Str(Str {
+                    span: member.span,
+                    value: "production".into(),
+                    raw: None,
+                }));
+                return;
+            }
+        }
         expr.visit_mut_children_with(self);
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn browser_globals_respect_local_bindings() -> anyhow::Result<()> {
+        let source = "export const a=global.Promise, b=process.env.NODE_ENV; export function read(global,process){return [global.Promise,process.env.NODE_ENV]}";
+        let js = super::compile("globals.js", source)?.code;
+        assert!(
+            js.contains("globalThis.Promise") && js.contains("production"),
+            "{js}"
+        );
+        assert_eq!(js.matches("global.Promise").count(), 1);
+        assert_eq!(js.matches("process.env.NODE_ENV").count(), 1);
+        Ok(())
+    }
+
     #[test]
     fn reuses_only_the_mapped_text_node() -> anyhow::Result<()> {
         let src = "export default ()=> <p>🌍<b>Text</b><i>\n  Text\n</i></p>";

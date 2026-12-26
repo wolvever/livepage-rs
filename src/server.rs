@@ -53,6 +53,7 @@ struct Status {
 
 type Probe = (Value, tokio::sync::oneshot::Sender<Value>);
 struct Template {
+    document: Bytes,
     wire: Bytes,
     script: std::sync::OnceLock<Bytes>,
     files: once_cell::sync::OnceCell<files::Hub>,
@@ -488,7 +489,11 @@ impl App {
         w.materialize(paths)
     }
 
-    fn refresh(&self, paths: BTreeSet<std::path::PathBuf>) -> Result<()> {
+    fn refresh(
+        &self,
+        paths: &BTreeSet<std::path::PathBuf>,
+        settle: Option<Duration>,
+    ) -> Result<()> {
         let mut workspace = self
             .project
             .lock()
@@ -525,11 +530,22 @@ impl App {
             {
                 continue;
             }
-            if path.is_file() && path.canonicalize()? == path {
+            if path.is_file() && path.canonicalize()? == *path {
                 if path.metadata()?.len() > u64::try_from(MAX_BYTES)? {
                     continue;
                 }
-                let text = fs::read_to_string(&path)?;
+                let text = fs::read_to_string(path)?;
+                // Truncating an existing file and writing its replacement can
+                // arrive as two events. Recheck this batch once without holding
+                // the workspace lock. A deliberate empty save still commits.
+                if text.is_empty()
+                    && draft.contains(name)
+                    && let Some(delay) = settle
+                {
+                    drop(workspace);
+                    std::thread::sleep(delay);
+                    return self.refresh(paths, None);
+                }
                 // A slow editor can yield between creating its first entry
                 // and writing the bytes. Wait for the write notification.
                 if project.waiting
@@ -617,7 +633,7 @@ pub(crate) fn update(
                 .iter()
                 .any(|tag| lower.contains(tag))
         });
-        return json!({"revision":frame.revision,"incomplete":frame.incomplete,"site":entry,"hmr":frame.dev_port.is_some(),"scripts":scripts,"document":inline}).to_string();
+        return json!({"revision":frame.revision,"incomplete":frame.incomplete,"site":entry,"hmr":frame.dev_port.is_some(),"vite":frame.vite,"scripts":scripts,"document":inline}).to_string();
     }
     let css = prev
         .is_none_or(|last| !Arc::ptr_eq(&frame.css, &last.css))
@@ -786,9 +802,11 @@ fn token() -> Result<String> {
 }
 
 async fn document(app: &App) -> Html<Bytes> {
-    const TAGS: &str = r#"<script src="./vendor.js"></script><script src="./app.js"></script>"#;
-    static SHELL: std::sync::OnceLock<Bytes> = std::sync::OnceLock::new();
-    if app.template.is_some() {
+    if let Some(template) = &app.template {
+        let latest = app.latest.borrow();
+        if latest.as_ref().is_some_and(|frame| frame.revision == 0) {
+            return Html(template.document.clone());
+        }
         return Html(Bytes::from_static(HTML.as_bytes()));
     }
     let mut latest = app.latest.subscribe();
@@ -800,22 +818,13 @@ async fn document(app: &App) -> Html<Bytes> {
             ()=tokio::time::sleep(Duration::from_millis(8))=>{}
         }
     }
+    static SHELL: std::sync::OnceLock<Bytes> = std::sync::OnceLock::new();
     if let Some(frame) = latest.borrow().as_ref() {
         if frame.vendor.len() > INLINE_LIMIT {
             return Html(Bytes::from_static(HTML.as_bytes()));
         }
-        if frame.site.is_some() || frame.view.modules.len() <= 8 {
-            let payload = update(&frame.entry, frame, None, Some(&frame.vendor));
-            if payload.len() <= INLINE_LIMIT {
-                // JSON lives in a data element. Even literal script end tags
-                // in the user's module cannot terminate this element.
-                let data = payload.replace('<', "\\u003c");
-                let scripts = format!(
-                    r#"<script id="lp-first" type="application/json">{data}</script><script>{}</script>"#,
-                    client()
-                );
-                return Html(Bytes::from(HTML.replace(TAGS, &scripts)));
-            }
+        if let Some(bytes) = inline_document(frame) {
+            return Html(bytes);
         }
     }
     Html(
@@ -825,6 +834,26 @@ async fn document(app: &App) -> Html<Bytes> {
             })
             .clone(),
     )
+}
+
+// Reuse one inline first response across the entire pool. A private edit
+// changes the revision and immediately stops using these shared bytes.
+const TAGS: &str = r#"<script src="./vendor.js"></script><script src="./app.js"></script>"#;
+fn inline_document(frame: &Frame) -> Option<Bytes> {
+    if frame.vendor.len() > INLINE_LIMIT || frame.site.is_none() && frame.view.modules.len() > 8 {
+        return None;
+    }
+    let payload = update(&frame.entry, frame, None, Some(&frame.vendor));
+    if payload.len() > INLINE_LIMIT {
+        return None;
+    }
+    // A literal script end tag in a module cannot terminate the data element.
+    let data = payload.replace('<', "\\u003c");
+    let scripts = format!(
+        r#"<script id="lp-first" type="application/json">{data}</script><script>{}</script>"#,
+        client()
+    );
+    Some(Bytes::from(HTML.replace(TAGS, &scripts)))
 }
 
 fn preview(router: Router) -> Router {
@@ -1124,6 +1153,7 @@ pub fn pool(template: Project) -> Result<()> {
         .as_ref()
         .ok_or_else(|| anyhow!("missing template"))?;
     let payload = Arc::new(Template {
+        document: inline_document(frame).unwrap_or_else(|| Bytes::from_static(HTML.as_bytes())),
         wire: Bytes::from(update(&template.graph.entry, frame, None, None)),
         script: std::sync::OnceLock::new(),
         files: Default::default(),

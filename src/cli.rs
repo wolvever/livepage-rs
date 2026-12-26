@@ -1,3 +1,4 @@
+mod framework;
 mod output;
 mod platform;
 
@@ -20,6 +21,8 @@ use std::{
 
 const HELP: &str = "livepage dev [DIR...] [-d]    Watch and warm projects. -d runs in background
     --vite                    Use local Vite development and hot updates
+    --project                 Run a trusted checkout's dev script in place
+  serve --prepare [--vite]    Cache a native template or Vite first page
   preview [CSS]               URL and revision, or inspect matching elements
     --expect TEXT             Wait for rendered text
     --sandbox                 Check the page inside the service
@@ -31,6 +34,7 @@ const HELP: &str = "livepage dev [DIR...] [-d]    Watch and warm projects. -d ru
   lint [FILE]                 Project rules. --ignore RULE --tool NAME
   build [DIR]                 Write dist. --outDir DIR or --zip FILE
     --base URL                Asset prefix. --web or --vite for Vite builds
+    --project                 Run the project's release script in place
     --target NAME             Browser editor or platform build
   stop [DIR]                  Stop this preview
 
@@ -123,6 +127,10 @@ fn running(path: &Path) -> Option<Client> {
 }
 
 fn build(mut args: Vec<String>, url: Option<&str>) -> Result<Value> {
+    if flag(&mut args, "--project") {
+        ensure!(url.is_none(), "project builds require a local checkout");
+        return framework::build(&root(&args)?);
+    }
     let out = option(&mut args, "--outDir")?;
     let zip = option(&mut args, "--zip")?;
     ensure!(out.is_none() || zip.is_none(), "choose --outDir or --zip");
@@ -286,6 +294,18 @@ pub fn run(mut args: Vec<String>) -> Result<bool> {
             return Ok(true);
         }
         "dev" => {
+            if flag(&mut args, "--project") {
+                let port = option(&mut args, "--port")?
+                    .map(|s| s.parse::<u16>())
+                    .transpose()?
+                    .unwrap_or_default();
+                ensure!(
+                    !args.iter().any(|a| a.starts_with('-')),
+                    "--project runs one foreground checkout"
+                );
+                framework::dev(&root(&args)?, port, machine)?;
+                return Ok(true);
+            }
             if flag(&mut args, "-d") {
                 daemon(&args, machine)?;
                 return Ok(true);
@@ -324,6 +344,16 @@ pub fn run(mut args: Vec<String>) -> Result<bool> {
             let template = flag(&mut args, "--template");
             let entry = option(&mut args, "--entry")?;
             let prepare = flag(&mut args, "--prepare");
+            let layer = option(&mut args, "--layer")?;
+            let vite = flag(&mut args, "--vite");
+            ensure!(
+                layer.is_none() || vite && prepare,
+                "--layer needs --prepare --vite"
+            );
+            ensure!(
+                !vite || prepare || template,
+                "use --vite with --prepare, --template or dev"
+            );
             let refresh = flag(&mut args, "--refresh");
             let path = root(&args)?;
             if prepare {
@@ -333,6 +363,16 @@ pub fn run(mut args: Vec<String>) -> Result<bool> {
                 } else {
                     crate::cache::Usage::Reuse
                 };
+                if vite {
+                    let project = Project::discover(path, entry)?;
+                    let (compiled, reused) =
+                        crate::prepared::prepare(&project, layer.as_deref().map(Path::new), usage)?;
+                    return output::show(
+                        "prepare",
+                        &json!({"compiled":compiled,"reused":reused,"vendor":"vite","tailwind":"vite"}),
+                        machine,
+                    );
+                }
                 return output::show(
                     "prepare",
                     &serde_json::to_value(Project::for_build(path, entry)?.warm(usage)?)?,
@@ -350,7 +390,11 @@ pub fn run(mut args: Vec<String>) -> Result<bool> {
             crate::inspector::warm();
             let project = Project::discover(path, entry)?;
             if template {
-                server::pool(project.template()?)?;
+                server::pool(if vite {
+                    project.vite_template()?
+                } else {
+                    project.template()?
+                })?;
             } else {
                 server::serve(project, storage)?;
             }

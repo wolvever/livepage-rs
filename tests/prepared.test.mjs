@@ -1,0 +1,198 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdtemp,mkdir,symlink,writeFile,readFile,rm,cp,stat} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join,resolve} from 'node:path';
+import {execFileSync,spawn} from 'node:child_process';
+import {once} from 'node:events';
+import {chromium} from 'playwright-core';
+import {snapshot} from '../scripts/snapshot.mjs';
+import {checks} from '../bench/checks.mjs';
+import {projects} from '../bench/corpus.mjs';
+
+const bin=resolve(process.env.CARGO_TARGET_DIR??'target','release/livepage');
+const env={...process.env,LIVEPAGE_BROWSER_WARM:'0'};
+const run=(argv,options={})=>JSON.parse(execFileSync(bin,[...argv,'--json'],{env,encoding:'utf8',...options}));
+async function fixture(t){
+  const dir=await mkdtemp(join(tmpdir(),'lp-prepared-'));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const app=join(dir,'app'),layer=join(dir,'layer'),mount=join(dir,'mounted');
+  await mkdir(join(app,'src'),{recursive:true});
+  await symlink(resolve('node_modules'),join(app,'node_modules'),'junction');
+  await writeFile(join(app,'package.json'),JSON.stringify({type:'module',scripts:{dev:'vite',build:'vite build'}}));
+  await writeFile(join(app,'package-lock.json'),'{}');
+  // Some integrations print progress directly, bypassing console.log.
+  await mkdir(join(app,'vite'));
+  await mkdir(join(app,'locales'));
+  await writeFile(join(app,'locales/en.yml'),'hello: welcome');
+  await writeFile(join(app,'vite/config.mts'),"import {readFileSync} from 'node:fs'; readFileSync('locales/en.yml'); export default {}");
+  await writeFile(join(app,'vite.config.mjs'),"process.stdout.write('config loaded\\n'); export {default} from './vite/config.mts'");
+  await writeFile(join(app,'index.html'),'<h1></h1><script type="module" src="/src/main.ts"></script>');
+  const file=join(app,'src/main.ts');
+  await writeFile(file,'document.querySelector("h1").textContent="Before"');
+  return {app,layer,mount,file};
+}
+async function launch(app,args=[],overrides={}){
+  const child=spawn(bin,['dev',app,...args,'--json'],{detached:true,env:{...env,...overrides},stdio:['ignore','pipe','inherit']});
+  const stop=async()=>{
+    if(child.exitCode!==null||child.signalCode!==null)return;
+    const done=once(child,'exit');
+    process.kill(-child.pid,'SIGTERM');
+    await done;
+  };
+  try{
+    const [line]=await once(child.stdout,'data',{signal:AbortSignal.timeout(30000)});
+    const [status]=JSON.parse(line);
+    assert(!status.error,status.error);
+    return {url:status.url,stop};
+  }catch(e){await stop();throw e}
+}
+test('each pinned project has a concrete visibility check',()=>{
+  assert.deepEqual(Object.keys(checks).sort(),projects.map(p=>p.repo).sort());
+  for(const [,file,text] of Object.values(checks))assert(file&&text&&!file.includes('..'));
+});
+
+test('prepared page starts without Node and rejects changed source, lock and corrupted cache',async t=>{
+  const {app,file}=await fixture(t);
+  run(['serve',app,'--prepare','--vite']);
+  const reused=run(['serve',app,'--prepare','--vite'],{env:{...env,PATH:''}});
+  assert.equal(reused.compiled,0);
+  assert(reused.reused>0);
+  assert.throws(()=>run(['serve',app,'--prepare','--vite','--refresh'],{env:{...env,PATH:''}}));
+  const launchNoNode=()=>launch(app,['--vite'],{PATH:''});
+  const cached=await launchNoNode();
+  try {assert.equal((await fetch(new URL('/site/',cached.url))).status,200)}
+  finally{await cached.stop()}
+  for(const path of [file,join(app,'package-lock.json'),join(app,'.livepage-cache/vite-page')]){
+    const bytes=await readFile(path);
+    await writeFile(path,'changed');
+    await assert.rejects(launchNoNode);
+    await writeFile(path,bytes);
+  }
+});
+
+test('a private layer leaves unchanged files alone and switches the first page to live Vite on edit',async t=>{
+  const {app,layer,mount,file}=await fixture(t);
+  run(['serve',app,'--prepare','--vite','--layer',layer]);
+  // A disposable copy exercises the mounted directory contract without privileges.
+  await cp(layer,mount,{recursive:true});
+  const original=(await stat(join(mount,'index.html'))).mtimeMs;
+  const chrome=await chromium.launch({channel:'chrome'});
+  t.after(()=>chrome.close());
+  const page=await chrome.newPage();
+  const s=await launch(app,['--vite'],{LIVEPAGE_VITE_MOUNT:mount});
+  try {
+    await page.goto(s.url);
+    const frame=page.frameLocator('iframe[data-livepage]');
+    await frame.getByText('Before',{exact:true}).waitFor({timeout:8000});
+    for(const text of ['First','Second']){
+      await writeFile(file,'document.querySelector("h1").textContent="'+text+'"');
+      await frame.getByText(text,{exact:true}).waitFor({timeout:12000});
+    }
+    assert.equal((await stat(join(mount,'index.html'))).mtimeMs,original);
+    assert.match(await readFile(join(mount,'src/main.ts'),'utf8'),/Second/);
+    assert.match(await readFile(join(layer,'src/main.ts'),'utf8'),/Before/);
+    await assert.rejects(snapshot({},[],()=>{},mount),/EEXIST/);
+  } finally {await s.stop()}
+});
+
+test('foreground project scripts use the mounted checkout directly',async t=>{
+  const {app,file}=await fixture(t);
+  const out=run(['build',app,'--project']);
+  assert.equal(out.output,'dist');
+  assert((await readFile(join(app,'dist/index.html'),'utf8')).includes('assets'));
+  const worker=await launch(app,['--project']);
+  try{
+    const get=async()=>await (await fetch(new URL('/src/main.ts',worker.url))).text();
+    assert.match(await get(),/Before/);
+    await writeFile(file,'document.title="Live"');
+    for(let i=0;i<60;i++){
+      if((await get()).includes('Live'))return;
+      await new Promise(r=>setTimeout(r,50));
+    }
+    assert.fail('mounted file did not update');
+  }finally{await worker.stop()}
+});
+
+test('the shared Vite page remains immutable when two workspace workers diverge',async t=>{
+  const {app}=await fixture(t);
+  run(['serve',app,'--prepare','--vite']);
+  const {rpc}=await import('./http.mjs');
+  const child=spawn(bin,['serve',app,'--template','--vite'],{
+    env:{...env,LIVEPAGE_MAX_FRAMEWORKS:'1',LIVEPAGE_STORE:join(app,'.livepage-store')},
+    stdio:['ignore','pipe','inherit']});
+  t.after(()=>child.kill());
+  const admin=JSON.parse((await once(child.stdout,'data',{signal:AbortSignal.timeout(10000)}))[0]);
+  const a=await rpc(admin,'workspaces',{});
+  const b=await rpc(admin,'workspaces',{});
+  const shell=await (await fetch(a.url)).text();
+  assert.match(shell,/id="lp-first"/);
+  assert(!shell.includes('src="./app.js"'));
+  const initial=await (await fetch(a.url+'site/')).text();
+  assert(initial.includes('assets/'));
+  const changed=await rpc(a,'editor/draft',{base:0,changes:{'src/main.ts':'document.title="Only A"'}});
+  assert.equal(changed.savedRevision,1);
+  assert.match(await (await fetch(a.url+'site/src/main.ts')).text(),/Only A/);
+  assert.equal(await (await fetch(b.url+'site/')).text(),initial);
+  const blocked=await rpc(b,'editor/draft',{base:0,changes:{'src/main.ts':'document.title="Only B"'}});
+  assert.match(blocked.error,/limit reached/);
+  assert.equal(await (await fetch(b.url+'site/')).text(),initial);
+});
+
+test('stopping a project also closes the process started by npm',async t=>{
+  const {app}=await fixture(t);
+  await writeFile(join(app,'package.json'),JSON.stringify({scripts:{dev:'node app.cjs'}}));
+  await writeFile(join(app,'app.cjs'),"require('node:http').createServer((q,s)=>s.end('running')).listen(+process.env.PORT,'127.0.0.1')");
+  const child=spawn(bin,['dev',app,'--project','--json'],{env,detached:true,stdio:['ignore','pipe','inherit']});
+  t.after(()=>{try{process.kill(-child.pid,'SIGTERM')}catch(e){if(e.code!=='ESRCH')throw e}});
+  const [data]=await once(child.stdout,'data',{signal:AbortSignal.timeout(30000)});
+  const [{url}]=JSON.parse(data);
+  const get=()=>fetch(url,{headers:{Connection:'close'}});
+  assert.equal(await (await get()).text(),'running');
+  const done=once(child,'exit');
+  child.kill();
+  await done;
+  await assert.rejects(get);
+});
+
+test('Vite preserves binary assets and manifests in the prepared site and release',async t=>{
+  const {app}=await fixture(t);
+  await writeFile(join(app,'vite.config.mjs'),`export default {plugins:[{
+    name:'binary-example',generateBundle(){
+      this.emitFile({type:'asset',fileName:'tiny@locale.woff2',source:new Uint8Array([0,255,1,254])});
+      this.emitFile({type:'asset',fileName:'site.webmanifest',source:'{}'});
+    }
+  }]}`);
+  run(['serve',app,'--prepare','--vite']);
+  const result=run(['build',app,'--vite']);
+  assert(result.output);
+  const expected=Buffer.from([0,255,1,254]);
+  assert.deepEqual(await readFile(join(app,'dist/tiny@locale.woff2')),expected);
+  const s=await launch(app,['--vite'],{PATH:''});
+  try{
+    const asset=await fetch(new URL('/site/tiny@locale.woff2',s.url));
+    assert.equal(asset.headers.get('content-type'),'font/woff2');
+    const tag=asset.headers.get('etag');
+    assert(tag);
+    const revalidate=value=>fetch(asset.url,{headers:{'If-None-Match':value}});
+    assert.equal((await revalidate(tag)).status,304);
+    assert.equal((await revalidate('"other"')).status,200);
+    assert.deepEqual(Buffer.from(await asset.arrayBuffer()),expected);
+    assert.equal(await (await fetch(new URL('/site/site.webmanifest',s.url))).text(),'{}');
+  }finally{await s.stop()}
+});
+
+test('project readiness waits for HTTP after a transient port check',async t=>{
+  const {app}=await fixture(t);
+  await writeFile(join(app,'package.json'),JSON.stringify({scripts:{dev:'node app.cjs'}}));
+  await writeFile(join(app,'app.cjs'),`
+    const port=+process.env.PORT;
+    const probe=require('node:net').createServer(s=>s.destroy());
+    probe.listen(port,'127.0.0.1',()=>setTimeout(()=>probe.close(()=>{
+      require('node:http').createServer((q,s)=>s.end('ready')).listen(port,'127.0.0.1');
+    }),250));
+  `);
+  const worker=await launch(app,['--project']);
+  try{assert.equal(await (await fetch(worker.url)).text(),'ready')}
+  finally{await worker.stop()}
+});

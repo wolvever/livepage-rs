@@ -2,7 +2,20 @@
 
 Use [projects.json](../bench/projects.json) for all new comparisons. The manifest selects 30 public GitHub repositories. Each record specifies the full revision, tree digest, stack, app directory, sample file and, for packaged apps, the upstream script names. A monorepo counts once. For example, the React sample in TanStack Query is one app in a much larger checkout. File counts include docs, tests, assets and lockfiles. They are not counts of imported modules.
 
-See the [first measured results](corpus-results.md) and [engine design](engine-design.md). Keep old reports for historical context. The earlier synthetic, example and single-template runs are excluded from this baseline. Do not mix those samples into the new percentiles.
+See the [installed project matrix](matrix.md), [first measured results](corpus-results.md) and [engine design](engine-design.md). Keep old reports for historical context. The earlier synthetic, example and single-template runs are excluded from this baseline. Do not mix those samples into the new percentiles.
+
+## Run the installed project matrix
+
+Use an isolated machine and a clean environment. This executes third-party code, including framework configuration and package scripts. The browser blocks external requests by default. Server processes can still make network requests. Keep credentials out of the environment.
+
+```sh
+node bench/matrix.mjs "$CORPUS" --deps "$DEPS" --edits 5 > matrix.ndjson
+node bench/matrix.mjs "$CORPUS" antfu/vitesse-lite --deps "$DEPS" --local --edits 20
+```
+
+Set up each app as described below. The [selected checks](../bench/checks.mjs) identify a visible label and a real source file. Use the project root from the manifest, including its associated workspace for monorepos. The runner makes independent build and preview directories. For Angular, copy the pinned submodule [assets](https://github.com/realworld-apps/realworld/tree/4248dbe042138a357578c15a655a38c12abba353/assets) into `$DEPS/gothinkster/angular-realworld-example-app/realworld/assets`. Supply Node 26 for Uptime Kuma. To run a subset, give the repository names after the corpus path. Use `--mode build`, `--mode browser`, `--mode cold`, `--mode cached` or `--mode pool` to isolate a stage. Use `--engine project` to compare a framework command. The default follows the per-app choice. The native selection uses normal discovery.
+
+For self-contained apps, `--local` uses an unavailable loopback proxy for external requests. This keeps Chrome HTTP caching active. The standard run intercepts requests so it can supply fixed API responses, which disables the browser HTTP cache. See [measurement details and limitations](matrix.md).
 
 ## Reproduce
 

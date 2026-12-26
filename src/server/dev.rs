@@ -85,6 +85,12 @@ fn open(
     profile.mark("session-lock");
     let (workspace, error) = super::local(project, storage)?;
     profile.mark("workspace-and-render");
+    let prepared = workspace.project.dev.is_some()
+        && workspace
+            .project
+            .frame
+            .as_ref()
+            .is_some_and(|frame| frame.dev_port.is_none());
     let app = App::new(workspace, host.clone(), &secret, None, error)?;
     let watcher = files::local(&app, if dir.is_dir() { &dir } else { &root })?;
     profile.mark("app-and-watch");
@@ -134,7 +140,7 @@ fn open(
     profile.mark("registration");
     let status = app.status();
     let info = json!({"root":root,"pid":std::process::id(),"url":app.preview_url(),
-        "entry":app.entry,"waiting":status.waiting,"error":status.error});
+        "entry":app.entry,"prepared":prepared,"waiting":status.waiting,"error":status.error});
     drop(status);
     Ok((listener, app, watcher, session, info))
 }

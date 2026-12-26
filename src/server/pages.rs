@@ -22,7 +22,7 @@ pub(super) fn direct(app: &App, name: &str) -> Option<Response> {
         return Some(
             (
                 [(header::CONTENT_TYPE, downloads::content(name))],
-                downloads::text_bytes(page),
+                downloads::site_bytes(name, page)?,
             )
                 .into_response(),
         );

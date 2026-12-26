@@ -64,6 +64,8 @@ pub struct Graph {
     shared: Arc<BTreeMap<String, Arc<Unit>>>,
     cache: BTreeMap<String, Arc<Unit>>,
     single: Option<String>,
+    aliases: Arc<BTreeMap<String, String>>,
+    public: Arc<std::collections::BTreeSet<String>>,
 }
 
 // A complete JS module followed by whitespace or a new comment has identical
@@ -93,7 +95,32 @@ impl Graph {
             shared: Arc::default(),
             cache: BTreeMap::new(),
             single: None,
+            aliases: Arc::default(),
+            public: Arc::default(),
         }
+    }
+
+    pub fn configure(
+        &mut self,
+        paths: BTreeMap<String, String>,
+        public: impl Iterator<Item = String>,
+    ) {
+        self.aliases = Arc::new(paths);
+        self.public = Arc::new(public.collect());
+    }
+
+    fn alias(&self, spec: &str) -> Option<String> {
+        self.aliases
+            .iter()
+            .filter_map(|(pattern, to)| {
+                if let Some(prefix) = pattern.strip_suffix('*') {
+                    let tail = spec.strip_prefix(prefix)?;
+                    return Some((prefix.len(), format!("/{}{tail}", to.strip_suffix('*')?)));
+                }
+                (spec == pattern).then(|| (usize::MAX, format!("/{to}")))
+            })
+            .max_by_key(|(len, _)| *len)
+            .map(|(_, path)| path)
     }
 
     /// Move immutable sources and transforms into shared storage. Cloning
@@ -170,14 +197,21 @@ impl Graph {
         spec: &str,
         load: &mut impl FnMut(&mut Self, &str) -> Result<bool>,
     ) -> Result<String> {
-        let mut parts: Vec<_> = if spec.starts_with("@/") {
+        let mut parts: Vec<_> = if spec.starts_with('/') {
+            vec![]
+        } else if spec.starts_with("@/") {
             vec!["src"]
         } else {
             path.rsplit_once('/')
                 .map(|(dir, _)| dir.split('/').collect())
                 .unwrap_or_default()
         };
-        for part in spec.trim_start_matches("@/").split('/') {
+        for part in spec
+            .strip_prefix("@/")
+            .unwrap_or(spec)
+            .trim_start_matches('/')
+            .split('/')
+        {
             match part {
                 "." => {}
                 ".." => {
@@ -235,6 +269,11 @@ impl Graph {
                     ),
                     ..Unit::default()
                 }
+            } else if path.ends_with(".module.css") {
+                crate::css_module::compile(path, &text).unwrap_or_else(|| Unit {
+                    vite: true,
+                    ..Unit::default()
+                })
             } else if path.ends_with(".css") {
                 Unit {
                     css: text.into_owned(),
@@ -312,8 +351,25 @@ impl Graph {
                 css.push('\n');
             }
             for (spec, names) in &unit.imports {
-                if spec.starts_with('.') || spec.starts_with("@/") {
-                    let target = self.resolve(&path, spec, &mut load)?;
+                let alias = self.alias(spec);
+                if let Some(asset) = spec.strip_prefix('/')
+                    && self.public.contains(asset)
+                {
+                    let url = serde_json::to_string(spec)?;
+                    modules.entry(spec.clone()).or_insert_with(|| {
+                        Arc::new(Unit {
+                            code: format!("exports.__esModule=true;exports.default={url};"),
+                            ..Unit::default()
+                        })
+                    });
+                    links
+                        .entry(path.to_owned())
+                        .or_default()
+                        .insert(spec.clone(), spec.clone());
+                } else if alias.is_some() || spec.starts_with(['.', '/']) || spec.starts_with("@/")
+                {
+                    let target =
+                        self.resolve(&path, alias.as_deref().unwrap_or(spec), &mut load)?;
                     links
                         .entry(path.to_owned())
                         .or_default()

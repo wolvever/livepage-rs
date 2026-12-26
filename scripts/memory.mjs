@@ -32,7 +32,9 @@ function sample(roots) {
       cpu+=time.split(':').reduce((sum,v)=>sum*60+Number(v),0);
     }
     assert(rss>0);
-    const physicalMiB = physical(...ids);
-    return {n,physicalMiB,rssMiB:Math.round(rss/1024),cpuMs:Math.round(cpu*1000)};
+    const stats=process.platform==='darwin'
+      ? JSON.parse(execFileSync('python3',[new URL('footprint.py',import.meta.url).pathname,'--account',...ids],{stdio:'pipe'}))
+      : {cpuMs:Math.round(cpu*1000)};
+    return {n,rssMiB:Math.round(rss/1024),...stats};
   });
 }

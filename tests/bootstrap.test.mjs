@@ -14,6 +14,7 @@ async function check(t,entry,component,files){
   const root=await mkdtemp(join(tmpdir(),'livepage-entry-'));
   t.after(()=>rm(root,{recursive:true,force:true}));
   await mkdir(join(root,'src'));
+  await mkdir(join(root,'public'));
   await symlink(resolve('node_modules'),join(root,'node_modules'),'junction');
   await writeFile(join(root,'package.json'),'{"type":"module","scripts":{"dev":"vite"}}');
   for(const [name,source] of Object.entries(files))await writeFile(join(root,name),source);
@@ -39,7 +40,7 @@ async function check(t,entry,component,files){
   const heading=page.locator('h1');
   assert.equal(await heading.innerText(),'Original');
   assert.equal(await heading.evaluate(h=>getComputedStyle(h).color),'rgb(2, 3, 4)');
-  if(files['src/icon.svg']){
+  if(files['src/icon.svg']||files['public/icon.svg']){
     assert.equal(await page.locator('img').evaluate(async img=>{await img.decode();return img.naturalWidth}),12);
   }
   await writeFile(join(root,component),files[component].replace('Original','Updated'));
@@ -117,3 +118,13 @@ test('auto dev keeps extra HTML and scripts in the document',async t=>{
   const [session]=JSON.parse(line);
   assert.equal(session.entry,'index.html');
 });
+
+test('native aliases, lazy import, public asset and CSS modules work together',t=>
+  check(t,'src/index.js','src/Button.js',{
+    'tsconfig.json':JSON.stringify({compilerOptions:{paths:{'~ui/*':['./src/*']}}}),
+    'src/index.js':"import {createRoot} from 'react-dom/client';import {lazy,Suspense} from 'react';import './app.css';const Button=lazy(()=>import('~ui/Button'));createRoot(document.getElementById('root')).render(<Suspense fallback={null}><Button/></Suspense>);",
+    'src/Button.js':"import style from './Button.module.css';import icon from '/icon.svg';export default function Button(){return <h1 className={style.title}><img src={icon}/>Original</h1>}",
+    'src/Button.module.css':'.title:hover{opacity:.9} .title{color:rgb(2, 3, 4)}',
+    'src/app.css':'.title {color:red}',
+    'public/icon.svg':'<svg width="12" height="12" xmlns="http://www.w3.org/2000/svg"></svg>'
+  }));

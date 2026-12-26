@@ -1,0 +1,185 @@
+// A trusted checkout can be an already mounted copy-on-write workspace. Run its
+// own commands there. Never materialize a second tree or execute a remote command.
+use super::*;
+use std::{
+    io::Read,
+    net::{SocketAddr, TcpListener, TcpStream},
+    time::{Duration, Instant},
+};
+
+fn script(root: &Path, choices: &[&str]) -> Result<(Command, String)> {
+    let manifest: Value = serde_json::from_slice(
+        &fs::read(root.join("package.json")).context("missing package.json")?,
+    )?;
+    let (name, script) = choices
+        .iter()
+        .find_map(|name| {
+            manifest["scripts"][name]
+                .as_str()
+                .map(|script| (*name, script))
+        })
+        .context("missing project script")?;
+    // A direct npm alias hides the real CLI and consumes its port arguments.
+    let (name, script) = script
+        .strip_prefix("npm run ")
+        .filter(|alias| !alias.starts_with('-') && !alias.contains(char::is_whitespace))
+        .and_then(|alias| {
+            manifest["scripts"][alias]
+                .as_str()
+                .map(|inner| (alias, inner))
+        })
+        .unwrap_or((name, script));
+    ensure!(
+        !script
+            .split_whitespace()
+            .any(|w| matches!(w, "install" | "ci" | "add")),
+        "install dependencies first and use a separate dev script"
+    );
+    let mut cmd = Command::new("npm");
+    cmd.args(["--offline", "--ignore-scripts", "run", name])
+        .current_dir(root)
+        .env_remove("LIVEPAGE_TOKEN")
+        .env_remove("LIVEPAGE_URL")
+        .env("BROWSER", "none")
+        .env("NG_CLI_ANALYTICS", "false")
+        .env("RAYON_NUM_THREADS", crate::limits::workers().to_string())
+        .env("GOMAXPROCS", crate::limits::workers().to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(io::stderr()));
+    Ok((cmd, script.to_owned()))
+}
+
+pub fn build(root: &Path) -> Result<Value> {
+    let (mut cmd, _) = script(root, &["build", "build:prod"])?;
+    let status = cmd.status()?;
+    ensure!(status.success(), "project build failed ({status})");
+    let output = [
+        "dist",
+        "build",
+        "out",
+        ".output",
+        ".next",
+        ".vitepress/dist",
+        "public/build",
+    ]
+    .iter()
+    .find(|name| root.join(name).is_dir())
+    .copied();
+    Ok(json!({"source":"project","output":output.unwrap_or("project-defined"),"status":"built"}))
+}
+
+// npm can exit while its watcher and build helpers keep running. Own only
+// this script's group, and forward terminal signals even when it runs detached.
+#[cfg(unix)]
+struct Group(rustix::process::Pid);
+
+#[cfg(unix)]
+impl Drop for Group {
+    fn drop(&mut self) {
+        use rustix::process::{Signal, kill_process_group};
+        let _ = kill_process_group(self.0, Signal::KILL);
+    }
+}
+
+#[cfg(unix)]
+fn start(cmd: &mut Command) -> Result<(std::process::Child, Group)> {
+    use rustix::process::{Pid, Signal, kill_process_group};
+    use signal_hook::{
+        consts::{SIGHUP, SIGINT, SIGTERM},
+        iterator::Signals,
+    };
+    use std::os::unix::process::CommandExt;
+
+    let mut signals = Signals::new([SIGHUP, SIGINT, SIGTERM])?;
+    let child = cmd.process_group(0).spawn()?;
+    let group = Pid::from_child(&child);
+    std::thread::spawn(move || {
+        if signals.forever().next().is_some() {
+            let _ = kill_process_group(group, Signal::TERM);
+        }
+    });
+    Ok((child, Group(group)))
+}
+
+// A framework can briefly listen on the selected port to check availability.
+// Wait for an HTTP response before sending a browser to that address.
+fn ready(addr: SocketAddr) -> io::Result<bool> {
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(100))?;
+    stream.set_read_timeout(Some(Duration::from_secs(1)))?;
+    write!(
+        stream,
+        "OPTIONS * HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+    )?;
+    let mut prefix = [0; 5];
+    stream.read_exact(&mut prefix)?;
+    Ok(&prefix == b"HTTP/")
+}
+
+pub fn dev(root: &Path, port: u16, format: Format) -> Result<()> {
+    crate::limits::monitor();
+    let _budget = crate::limits::Framework::acquire()?;
+    let (mut cmd, script) = script(root, &["dev", "start", "serve"])?;
+    let cli = script.split_whitespace().next().unwrap_or("");
+    let fixed = script
+        .split_whitespace()
+        .skip_while(|w| *w != "--port")
+        .nth(1)
+        .or_else(|| {
+            script
+                .split_whitespace()
+                .find_map(|s| s.strip_prefix("PORT="))
+        })
+        .and_then(|s| s.parse::<u16>().ok());
+    let addr = TcpListener::bind(("127.0.0.1", fixed.unwrap_or(port)))?.local_addr()?;
+    ensure!(
+        port == 0 || port == addr.port(),
+        "project specifies port {}",
+        addr.port()
+    );
+    cmd.env("HOST", "127.0.0.1")
+        .env("PORT", addr.port().to_string());
+    if matches!(
+        cli,
+        "vite" | "nuxt" | "next" | "astro" | "vitepress" | "vue-cli-service" | "ng" | "webpack"
+    ) {
+        cmd.arg("--");
+        if fixed.is_none() {
+            cmd.arg("--port").arg(addr.port().to_string());
+        }
+        if cli == "webpack" && script.contains("--open") {
+            cmd.arg("--no-open");
+        }
+        cmd.arg(if cli == "next" {
+            "--hostname"
+        } else {
+            "--host"
+        })
+        .arg("127.0.0.1");
+    }
+    #[cfg(unix)]
+    let (mut child, _group) = start(&mut cmd)?;
+    #[cfg(not(unix))]
+    let mut child = cmd.spawn()?;
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            bail!("project server exited ({status})")
+        }
+        if ready(addr).unwrap_or(false) {
+            break;
+        }
+        if start.elapsed() > Duration::from_secs(90) {
+            child.kill()?;
+            child.wait()?;
+            bail!("project did not listen on {addr}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    started(
+        &json!([{"root":root,"entry":"project","engine":"project","url":format!("http://{addr}/")}]),
+        format,
+    )?;
+    let status = child.wait()?;
+    ensure!(status.success(), "project stopped ({status})");
+    Ok(())
+}

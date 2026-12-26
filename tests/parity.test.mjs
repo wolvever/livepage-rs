@@ -193,10 +193,16 @@ test('local Vite dev runs project transforms, preserves live state on HMR, and b
   await frame.getByText('Config one').waitFor({timeout:8000});
   assert(await connected,'Vite dev client did not connect');
   assert.equal(await frame.locator('body').evaluate(el=>el.ownerDocument.location.pathname),'/site/');
+  const source=new URL('/site/src/main.ts',server.url);
+  const etag=(await fetch(source)).headers.get('etag');
+  assert(etag);
+  const revalidate=()=>fetch(source,{headers:{'If-None-Match':etag}});
+  assert.equal((await revalidate()).status,304);
   await frame.locator('input').fill('keep');
   await update('two');
   await frame.getByText('Config two').waitFor({timeout:8000});
   assert.equal(await frame.locator('input').inputValue(),'keep');
+  assert.equal((await revalidate()).status,200);
   assert.deepEqual(errors,[]);
   const w=JSON.parse(await readFile(join(root,'.livepage/session.json'),'utf8'));
   assert.equal((await rpc(w,'preview',{})).engine,'vite-dev');
@@ -237,7 +243,7 @@ test('a Vue bootstrap loads SFC styles, saves a new component and emits both Vit
   }
 });
 
-test('default preview and release select project Vite for each unsupported native feature',async t=>{
+test('preview and release select native or project Vite for each feature',async t=>{
   const page=await viewer(t);
   const lazy=`import React from "react";import {createRoot} from "react-dom/client";
     import("./lazy").then(m=>createRoot(document.querySelector("#root")).render(<h1>{m.default}</h1>));`;
@@ -249,13 +255,14 @@ test('default preview and release select project Vite for each unsupported nativ
   ]){
     await t.test(feature,async sub=>{
       const {w}=await fixture(sub,{[entry]:source,...extra});
-      assert.equal((await rpc(w,'preview',{})).engine,'vite');
+      const native=feature==='module CSS'||feature==='dynamic import';
+      assert.equal((await rpc(w,'preview',{})).engine,native?'rust':'vite');
       await page.goto(w.previewUrl);
       const inspect=async heading=>{
         assert.equal(await heading.innerText({timeout:6000}),expected);
         if(feature==='module CSS')assert.equal(await heading.evaluate(el=>el.ownerDocument.defaultView.getComputedStyle(el).color),'rgb(10, 20, 30)');
       };
-      await inspect(page.frameLocator('iframe[data-livepage]').locator('h1'));
+      await inspect(native?page.locator('h1'):page.frameLocator('iframe[data-livepage]').locator('h1'));
       await page.goto((await rpc(w,'build',{})).reviewUrl);
       await inspect(page.locator('h1'));
     });

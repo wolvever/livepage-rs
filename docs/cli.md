@@ -72,9 +72,37 @@ livepage -C ./shop preview --screenshot result.png
 livepage -C ./shop build --zip site.zip
 ```
 
-Use `--vite` for a trusted local project with an installed Vite and `index.html`. This starts the project development server. Keep the default engine for prepared templates. The [engine table](web-preview.md) explains how the automatic choice works. Stop the running session before switching to Vite development.
+Use `--vite` for a trusted local project with an installed Vite and `index.html`. This starts the project development server. The [engine table](web-preview.md) explains how the automatic choice works. Stop the running session before switching to Vite development.
 
 `--steps` runs in the sandbox. It accepts a unique CSS selector or an `@` reference from a recent sandbox inspection. If the reference expired, inspect again. Avoid repeating a click when checking the result of a previous action. Use `--expect` or `--route` on a read.
+
+### Prepared previews
+
+For a Vite app with installed dependencies and a lockfile in the app root, prepare once after installing dependencies. Choose a local preview or a pool.
+
+```sh
+livepage serve ./shop --prepare --vite
+livepage dev ./shop --vite
+# Or run a pool for many agents
+livepage serve ./shop --template --vite
+```
+
+Preparation builds a production preview for the `/site/` prefix. A local preview serves it immediately and starts Vite in the background. The first edit switches to the live server with a full reload. Later edits use Vite hot updates. Production and development behavior can differ. Build releases separately. The JSON startup record has a `prepared` field.
+
+A pool shares the first page and starts a separate Vite worker on each workspace's first edit. It rejects a stale or missing prepared page. Local previews fall back to a live start. The cache checks the captured inputs, lockfile, dependency directory path, preview scripts and public environment. A second preparation can reuse the same page. Use `--refresh` after changing installed files in place, other environment variables or external build inputs. Keep the template immutable.
+
+`LIVEPAGE_MAX_FRAMEWORKS` limits live framework workers per process. The default is the smaller of four and the worker count. On cgroup v2, admission also checks `LIVEPAGE_FRAMEWORK_MIB` of free memory, 512 by default. These checks cannot enforce peak usage. Close unused workspaces to free slots.
+
+For a local Vite preview in a sandbox, add `--layer /templates/shop` to preparation. Use a new path outside the source tree. Mount that directory read-only as the lower layer of a fresh writable overlay. Set `LIVEPAGE_VITE_MOUNT` to its private merged directory for one `dev --vite` run. Livepage checks the file index and writes only changes. The sandbox must create and remove the mount. A second worker cannot claim the same view. Without the mount, Livepage uses a temporary snapshot. Pool workers always use private snapshots.
+
+### Project scripts
+
+```sh
+livepage dev ./shop --project
+livepage build ./shop --project
+```
+
+Use these commands for a trusted checkout when the framework owns routing, transforms or the server. Both run the project's npm scripts in place. They can execute arbitrary project code. Install dependencies first. Livepage uses the first of `dev`, `start`, `serve` and the first of `build`, `build:prod`. The server runs in the foreground. Set `--port` for a fixed port in a framework config. The returned URL opens the project's own server. It has no Livepage API, browser connection or template pool. Edit files directly. The build uses the project's output paths.
 
 ## Files, ZIPs and Vite
 

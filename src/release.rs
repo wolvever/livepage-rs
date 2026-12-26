@@ -47,6 +47,14 @@ impl Release {
         Self { files }
     }
 
+    pub fn site(files: &crate::project::Site) -> Result<Self> {
+        let mut release = Self {
+            files: BTreeMap::new(),
+        };
+        release.add_assets(files)?;
+        Ok(release)
+    }
+
     pub fn add_assets(&mut self, assets: &crate::project::Site) -> Result<()> {
         for (name, data) in assets {
             let raw = crate::assets::bytes(name, data)?;

@@ -92,7 +92,11 @@ function createPreview(entry, env, live = true) {
     if (!hydrate) old.replaceWith(next);
     try {
       cache.delete(entry);
-      const capture = value => { element = value; };
+      let pending;
+      const capture = value => {
+        if (pending) pending(value);
+        else element = value;
+      };
       if (packages.vue && !entry.endsWith('.vue')) {
         capture.vue = (...args) => {
           const app = packages.vue.createApp(...args);
@@ -116,11 +120,23 @@ function createPreview(entry, env, live = true) {
         app.config.errorHandler = e => { throw e; };
         cleanup = () => app.unmount();
         app.mount(next);
+      } else if (client && element === undefined && !component && !cleanup) {
+        // A lazy entry can call createRoot only after its import resolves.
+        let root, active = true;
+        pending = value => {
+          if (!active) return;
+          root ??= client.createRoot(next);
+          root.render(value);
+        };
+        cleanup = () => { active = false; root?.unmount(); };
       } else if (element !== undefined || entry.endsWith('x')) {
         const tree = element ?? packages.react.createElement(component);
         const root = hydrate ? client.hydrateRoot(next, tree) : client.createRoot(next);
         cleanup = () => root.unmount();
         if (!hydrate) packages['react-dom'].flushSync(() => root.render(tree));
+      } else if (!component && !cleanup && packages['react-dom']?.default?.unmountComponentAtNode) {
+        // A React 16/17 entry can mount itself with ReactDOM.render().
+        cleanup = () => packages['react-dom'].default.unmountComponentAtNode(next);
       } else if (!cleanup) {
         cleanup = component(next);
       }

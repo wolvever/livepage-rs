@@ -45,15 +45,20 @@ pub struct Draft {
     bytes: usize,
 }
 
-pub fn valid_name(path: &str) -> bool {
+pub fn valid_path(path: &str) -> bool {
     path.len() <= 256
         && path.split('/').all(|part| {
             !part.is_empty()
                 && !part.starts_with('.')
                 && part
                     .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-@".contains(&b))
         })
+}
+
+pub fn valid_name(path: &str) -> bool {
+    valid_path(path)
+        && !path.contains('@')
         && matches!(
             path.rsplit('.').next(),
             Some("tsx" | "jsx" | "js" | "ts" | "css" | "vue" | "html" | "htm" | "svg" | "mjs")

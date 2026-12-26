@@ -2,7 +2,7 @@
 // Keep owner headers, browser cookies and session tokens out of the child.
 use super::*;
 
-pub(super) async fn fetch(port: u16, uri: Uri) -> Response {
+pub(super) async fn fetch(port: u16, uri: Uri, validator: Option<header::HeaderValue>) -> Response {
     let task = tokio::task::spawn_blocking(move || -> Result<Response> {
         static CLIENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
         let client = CLIENT.get_or_init(|| {
@@ -17,32 +17,35 @@ pub(super) async fn fetch(port: u16, uri: Uri) -> Response {
         let path = uri
             .path_and_query()
             .ok_or_else(|| anyhow!("missing development path"))?;
-        let mut response = client
-            .get(format!("http://127.0.0.1:{port}{path}"))
-            .call()?;
+        let mut request = client.get(format!("http://127.0.0.1:{port}{path}"));
+        if let Some(value) = validator {
+            request = request.header(header::IF_NONE_MATCH, value);
+        }
+        let mut response = request.call()?;
         let status = response.status();
-        let mime = response
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .cloned()
-            .unwrap_or_else(|| axum::http::HeaderValue::from_static("application/octet-stream"));
+        let mut headers = HeaderMap::new();
+        // Only reuse an asset while its project validator is current. Never
+        // forward the user's cookies or authorization to the project.
+        for name in [header::CONTENT_TYPE, header::ETAG] {
+            if let Some(value) = response.headers().get(&name) {
+                headers.insert(name, value.clone());
+            }
+        }
+        let policy = if headers.contains_key(header::ETAG) {
+            "private, no-cache"
+        } else {
+            "no-store"
+        };
+        headers.insert(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static(policy),
+        );
         let body = response
             .body_mut()
             .with_config()
             .limit(32 << 20)
             .read_to_vec()?;
-        Ok((
-            status,
-            [
-                (header::CONTENT_TYPE, mime),
-                (
-                    header::CACHE_CONTROL,
-                    axum::http::HeaderValue::from_static("no-store"),
-                ),
-            ],
-            body,
-        )
-            .into_response())
+        Ok((status, headers, body).into_response())
     })
     .await;
     match task {
