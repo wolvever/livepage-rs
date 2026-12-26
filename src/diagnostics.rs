@@ -18,6 +18,12 @@ pub fn page(input: Value) -> Result<Value> {
     let _slot = PAGE
         .try_lock()
         .map_err(|_| anyhow::anyhow!("browser busy"))?;
+    #[cfg(unix)]
+    if input["query"]["screenshot"] != true
+        && let Some(result) = crate::inspector::inspect(&input)
+    {
+        return result;
+    }
     static BROWSER: OnceLock<Tools> = OnceLock::new();
     let worker = BROWSER.get_or_init(|| Tools::worker(Path::new(ROOT), "page.mjs"));
     Ok(serde_json::from_str(&worker.run(input)?)?)

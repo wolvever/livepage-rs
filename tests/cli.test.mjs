@@ -280,6 +280,8 @@ test('owner CLI pairs one Chrome tab for live inspection and revokes the link',a
   const title=page.frameLocator('iframe').locator('h1');
   await title.evaluate(h=>h.textContent='This tab only',{},{timeout:5000});
   assert.match(run(app,'preview','h1','--viewer',viewer),/This tab only/);
+  assert.equal(raw(app,'preview','h1','--sandbox').text,'Start');
+  assert.match(fail(app,'preview','--sandbox','--viewer',viewer),/choose sandbox or viewer/);
   assert.equal(raw(app,'preview','--disconnect',viewer).revoked,true);
   await page.getByText('Disconnected').waitFor({timeout:5000});
   assert.match(fail(app,'preview','h1','--viewer',viewer),/viewer/);

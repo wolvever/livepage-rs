@@ -16,6 +16,12 @@ Run `livepage dev` to start watching and warming a project. Use `dev -d` for bac
 
 See the [complete API, CLI and framework reference](docs/reference.md) for supported builds, previews and visual edits. See [large checkouts and FULL sync](docs/scale.md) for build, preview, memory and recovery results.
 
+## Two browser workflows
+
+Use `livepage preview h1 --sandbox` for an independent quality check. The service opens a clean browser context even when a user is viewing the app. A sandbox that runs frequent checks can set `LIVEPAGE_BROWSER_WARM=1` on the server. That keeps one empty browser context ready for the whole process. It costs memory while idle.
+
+Use `livepage preview --connect` to invite a user's Chrome tab. Read `livepage preview --json` for browser details and recent errors. Inspect one tab with `livepage preview h1 --viewer ID`. The user can disconnect at any time. For remote sandboxes, [configure the public preview origin](docs/api.md#across-the-sandbox-boundary). See the [browser measurements](docs/browser.md).
+
 ## Try it
 
 Use stable Rust with edition 2024 support, SQLite development libraries, Node 22 or later and npm. Run these commands from the checkout. The native binary locates its JS tools in the checkout where it was built.

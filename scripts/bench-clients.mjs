@@ -49,14 +49,14 @@ async function codex(env,steps){
     const server=data.find(s=>s.name==='livepage');
     assert.deepEqual(Object.keys(server?.tools??{}).sort(),['build','lint','preview']);
     const report={client:'codex',setupMs:ms(start)};
-    for(const [tool,args] of steps){
+    for(const [tool,args,key=tool] of steps){
       const at=now();
       const result=await send('mcpServer/tool/call',{threadId:thread.id,server:'livepage',tool,arguments:args});
       const text=result.content?.[0]?.text;
       assert(text,'expected output for '+tool);
       const output=JSON.parse(text);
-      validate(tool,output);
-      report[tool]={ms:ms(at),bytes:Buffer.byteLength(text)};
+      validate(key,output);
+      report[key]={ms:ms(at),bytes:Buffer.byteLength(text)};
     }
     console.log(JSON.stringify(report));
   }finally{
@@ -66,7 +66,18 @@ async function codex(env,steps){
 }
 
 function validate(name,output){
-  if(name==='preview')assert.equal(output.text,title);
+  if(name==='preview'){
+    assert.equal(output.text,title);
+    assert.match(output.environment.version,/^\d+/);
+  }
+  if(name==='sandbox'){
+    assert.equal(output.text,'React preview');
+    assert.equal(output.browserSession,'sandbox');
+  }
+  if(name==='status'){
+    const [id]=output.viewers;
+    assert.match(output.diagnostics[id].environment.version,/^\d+/);
+  }
   if(name==='build')assert(output.id&&output.downloadUrl);
   if(name==='lint')assert.match(output.failures[0].message,/rule files/);
 }
@@ -79,7 +90,8 @@ try{
   await page.goto(url);
   await page.locator('h1').evaluate((h,title)=>h.textContent=title,title);
   const env={HOME:dir,PATH:process.env.PATH,TMPDIR:dir,LIVEPAGE_URL:session.url,LIVEPAGE_TOKEN:session.agentToken};
-  const steps=[['preview',{selector:'h1',viewer}],['lint',{}],['build',{}]];
+  const steps=[['preview',{selector:'h1',viewer}],['preview',{selector:'h1',sandbox:true},'sandbox'],
+    ['preview',{},'status'],['lint',{}],['build',{}]];
   if(!process.argv.includes('--claude'))await codex(env,steps);
   if(!process.argv.includes('--codex'))await claude(env,steps);
   await rpc(session,'DELETE viewers/'+viewer);
@@ -109,10 +121,10 @@ async function claude(env,steps){
       if(issued){
         const block=last.find(b=>b.type==='tool_result');
         const text=typeof block.content==='string'?block.content:block.content[0].text;
-        const tool=steps[issued-1][0];
-        validate(tool,JSON.parse(text));
+        const [tool,,key=tool]=steps[issued-1];
+        validate(key,JSON.parse(text));
         received++;
-        report[tool]={ms:ms(sent),bytes:Buffer.byteLength(text)};
+        report[key]={ms:ms(sent),bytes:Buffer.byteLength(text)};
       }else report.setupMs=ms(start);
       const step=steps[issued++];
       const item=step?{type:'tool_use',id:'toolu_'+issued,name:'mcp__livepage__'+step[0],input:step[1]}:{type:'text',text:'Complete'};

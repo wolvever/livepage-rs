@@ -43,6 +43,8 @@ pub struct Unit {
     pub candidates: u64,
     pub tokens: std::sync::Arc<String>,
     pub shape: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) text: Vec<(usize, usize, usize)>,
 }
 
 #[derive(Default)]
@@ -113,7 +115,7 @@ pub fn compile(name: &str, source: &str) -> Result<Unit> {
     if jsx && !tokens.text.is_empty() {
         let mut shape = DefaultHasher::new();
         let mut start = 0;
-        for (lo, hi) in tokens.text {
+        for &(lo, hi) in &tokens.text {
             source
                 .get(start..lo)
                 .ok_or_else(|| anyhow!("invalid text span"))?
@@ -205,14 +207,116 @@ pub fn compile(name: &str, source: &str) -> Result<Unit> {
     ensure!(!handler.has_errors(), "{name}: invalid JSX or module");
     // Emit compact JS once. Both the patch stream and static builds reuse it.
     let mut bytes = Vec::with_capacity(source.len());
+    let mut map = Vec::new();
+    let capture = jsx && !tokens.text.is_empty() && !cfg!(target_arch = "wasm32");
     program.emit_with(&mut Emitter {
         cfg: Config::default().with_minify(true),
         cm: cm.clone(),
         comments: None,
-        wr: JsWriter::new(cm, "\n", &mut bytes, None),
+        wr: JsWriter::new(cm, "\n", &mut bytes, capture.then_some(&mut map)),
     })?;
     unit.code = String::from_utf8(bytes)?;
+    if capture {
+        unit.record_text(source, &tokens.text, &map);
+    }
     Ok(unit)
+}
+
+// Only reuse a literal if SWC mapped this exact JSX node to an unescaped JS string.
+// The template is immutable. Each workspace compares against those same source bytes.
+impl Unit {
+    fn record_text(
+        &mut self,
+        source: &str,
+        spans: &[(usize, usize)],
+        map: &[(swc_core::common::BytePos, swc_core::common::LineCol)],
+    ) {
+        // Minified code is usually one line. Skip other layouts and ambiguous mappings.
+        if self.code.contains(['\r', '\n']) {
+            return;
+        }
+        let mut chars = self.code.char_indices();
+        let (mut column, mut offset) = (0, 0);
+        for (pos, loc) in map {
+            let Some(start) = (pos.0 as usize).checked_sub(1) else {
+                continue;
+            };
+            let Ok(index) = spans.binary_search_by_key(&start, |&(lo, _)| lo) else {
+                continue;
+            };
+            let raw = &source[start..spans[index].1];
+            let label = raw.trim();
+            if label.is_empty() || loc.line != 0 || loc.col < column {
+                continue;
+            }
+            while column < loc.col {
+                let Some((i, c)) = chars.next() else { return };
+                offset = i + c.len_utf8();
+                column += if c.len_utf16() == 1 { 1 } else { 2 };
+            }
+            let Some(literal) = self.code.get(offset..).and_then(|s| s.strip_prefix('"')) else {
+                continue;
+            };
+            if column == loc.col
+                && literal
+                    .strip_prefix(label)
+                    .is_some_and(|s| s.starts_with('"'))
+            {
+                let at = start + raw.len() - raw.trim_start().len();
+                self.text.push((at, at + label.len(), offset + 1));
+            }
+        }
+    }
+
+    pub(crate) fn relabel(&self, original: &str, edited: &str) -> Option<Self> {
+        if self.text.is_empty() {
+            return None;
+        }
+        let change = original
+            .bytes()
+            .zip(edited.bytes())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let &(lo, hi, out) = self
+            .text
+            .iter()
+            .find(|&&(lo, hi, _)| lo <= change && change <= hi)?;
+        let new = edited.get(lo..)?.strip_suffix(original.get(hi..)?)?;
+        // Entities, JSX, whitespace normalization and escapes require a full transform.
+        if new.is_empty()
+            || new.trim() != new
+            || new.chars().any(|c| {
+                c.is_control()
+                    || matches!(
+                        c,
+                        '<' | '>'
+                            | '{'
+                            | '}'
+                            | '&'
+                            | '"'
+                            | '\''
+                            | '\\'
+                            | '\u{2028}'
+                            | '\u{2029}'
+                            | '\u{feff}'
+                    )
+            })
+        {
+            return None;
+        }
+        let mut code = String::with_capacity(self.code.len() + new.len());
+        code.push_str(self.code.get(..out)?);
+        code.push_str(new);
+        code.push_str(self.code.get(out + hi - lo..)?);
+        Some(Self {
+            code,
+            shape: self.shape.clone(),
+            imports: self.imports.clone(),
+            tokens: self.tokens.clone(),
+            candidates: self.candidates,
+            ..Self::default()
+        })
+    }
 }
 
 struct Environment;
@@ -226,5 +330,23 @@ impl VisitMut for Environment {
             return;
         }
         expr.visit_mut_children_with(self);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn reuses_only_the_mapped_text_node() -> anyhow::Result<()> {
+        let src = "export default ()=> <p>🌍<b>Text</b><i>\n  Text\n</i></p>";
+        let old = super::compile("App.tsx", src)?;
+        let edit = |label: &str| src.replace("  Text", &format!("  {label}"));
+        let fast = old
+            .relabel(src, &edit("New"))
+            .ok_or_else(|| anyhow::anyhow!("no mapped text"))?;
+        assert_eq!(fast.code, super::compile("App.tsx", &edit("New"))?.code);
+        for label in ["", "&amp;", "{value}", "<i/>", " padded", "multi\nline"] {
+            assert!(old.relabel(src, &edit(label)).is_none());
+        }
+        Ok(())
     }
 }

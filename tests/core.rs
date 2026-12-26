@@ -193,3 +193,74 @@ fn source_hash_tracks_edits_tails_and_shared_snapshots() -> anyhow::Result<()> {
     assert_eq!(original.sha256("a.ts"), Some(first));
     Ok(())
 }
+
+#[test]
+fn template_text_edits_match_full_transforms() -> anyhow::Result<()> {
+    use livepage_rs::Graph;
+    let mut graph = Graph::new("App.tsx".into());
+    let source = r#"export default () => <main>🌏<b>First</b><i>
+      First
+    </i><u>First</u></main>"#;
+    let change = |base, text: &str| -> anyhow::Result<Edit> {
+        Ok(serde_json::from_value(
+            serde_json::json!({"base":base,"changes":{"App.tsx":text}}),
+        )?)
+    };
+    graph.apply(&change(0, source)?)?;
+    let view = graph.render(|_, _| anyhow::bail!("unexpected SFC"))?;
+    let old = &view.modules["App.tsx"];
+    graph.freeze()?;
+    for label in [
+        "New title",
+        "不同的文字",
+        "First Edited",
+        "<em>inline</em>",
+        "{42}",
+        "&amp;",
+        "",
+        "next\nline",
+        "we're \"here\"",
+    ] {
+        let mut copy = graph.clone();
+        let edited = source.replace("      First", &format!("      {label}"));
+        copy.apply(&change(1, &edited)?)?;
+        let result = copy.render_next(Some((&view, 1)), |_, _| anyhow::bail!("unexpected SFC"))?;
+        let unit = &result.modules["App.tsx"];
+        let fresh = compile("App.tsx", &edited)?;
+        assert_eq!(unit.code, fresh.code, "{label}");
+        assert_eq!(unit.shape, fresh.shape);
+        assert_eq!(unit.candidates, fresh.candidates);
+        if label == "New title" {
+            assert!(std::sync::Arc::ptr_eq(&unit.tokens, &old.tokens));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn streaming_comments_keep_the_preview_until_code_changes() -> anyhow::Result<()> {
+    let mut graph = livepage_rs::Graph::new("App.tsx".into());
+    graph.apply(&serde_json::from_value(serde_json::json!({
+        "base":0,"changes":{"App.tsx":"export default () => <p>Hello</p>"}
+    }))?)?;
+    let initial = graph.render(|_, _| unreachable!())?;
+    graph.freeze()?;
+    let append = |graph: &mut livepage_rs::Graph, text: &str, tail: &str| {
+        graph.apply(&serde_json::from_value(serde_json::json!({
+            "base":graph.draft.revision,"changes":{"App.tsx":{"append":text,"tail":tail}}
+        }))?)?;
+        graph.render(|_, _| unreachable!())
+    };
+    for (text, tail) in [("  ", ""), ("\n// note", ""), ("\n/* more", " */")] {
+        let view = append(&mut graph, text, tail)?;
+        assert!(view.delta(Some(&initial)).is_empty());
+    }
+    assert!(graph.draft.is_open());
+    let code = append(&mut graph, " */\nexport const x=1;", "")?;
+    assert!(code.modules["App.tsx"].code.contains("x"));
+    assert_eq!(code.delta(Some(&initial)).len(), 1);
+    let more = append(&mut graph, "\n/*ok*/ export const value=2;", "")?;
+    assert!(more.modules["App.tsx"].code.contains("value"));
+    assert!(append(&mut graph, "\n/*unfinished", "").is_err());
+    Ok(())
+}

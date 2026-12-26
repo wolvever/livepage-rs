@@ -15,7 +15,7 @@ The default MCP tools use the same inputs as HTTP. Send `{}` for defaults. A suc
 
 | Request | Optional fields | Result |
 | --- | --- | --- |
-| POST `/v2/preview` | `base`, `selector`, `expect`, `viewer`, `route`, `screenshot`, `waitMs`, `after` | Live URL, revision, browser state and errors. DOM requests add text, controls, bounds, style and issues |
+| POST `/v2/preview` | `base`, `selector`, `expect`, `viewer`, `sandbox`, `route`, `screenshot`, `waitMs`, `after` | Live URL, revision, browser state and errors. DOM requests add text, controls, bounds, style and issues |
 | POST `/v2/lint` | `base`, `path`, `tools`, `config`, `ignore`, `severity`, `limit` | Saved source diagnostics and tool failures. See [filters](inspection.md#check-source-code) |
 | POST `/v2/build` | `base`, `mode`, `since`, `manifest` | Build `id`, `revision`, `changed`, `removed`, `previewUrl`, `reviewUrl` and `downloadUrl` |
 
@@ -117,6 +117,23 @@ A changed revision or source hash invalidates the target. Repeated elements requ
 ## Workspace lifecycle
 
 On the pool port, `POST /v2/workspaces` accepts `{}` or a body such as `{"id":"demo","files":["src/App.tsx"]}`. It returns workspace credentials, ID, preview URL and an optional private directory. `DELETE /v2/workspaces/{id}` closes the listener. Reuse the ID to reopen saved history. A local `dev` session instead supports owner-only `DELETE /v2/session` via `livepage stop`.
+
+## Select the browser for a check
+
+Send the same input to `POST /v2/preview` or the MCP `preview` tool.
+
+| Input | Behavior |
+| --- | --- |
+| `{}` | Read workspace status, active viewer IDs and the latest available `diagnostics` by viewer ID |
+| `{"sandbox":true,"selector":"h1"}` | Start a clean, independent check in the service. The response includes `browserSession:"sandbox"` |
+| `{"viewer":"ID","selector":"h1"}` | Check the specific tab, including its current application state |
+| `{"screenshot":true}` | Capture a PNG in a separate Chrome context |
+
+A selector without a browser choice uses a single connected viewer or a fresh context if none is connected. Choose a viewer when several are available. The API rejects `viewer` with `sandbox:true` or `screenshot:true`. A missing or revoked viewer fails the request. The service never substitutes another tab.
+
+A connected preview sends its latest route path, attempted revision, displayed revision, `environment` and up to eight recent issues. The environment includes browser name, reported version, CSS viewport width and height, pixel ratio, language and online status. Browser privacy settings can limit version details. The page reports console errors, exceptions, unhandled rejections and failed resource loads. It clears issues on the next render. Reports are asynchronous. Compare the report's revision with the source revision.
+
+The service keeps one report per live connection in memory and removes it on disconnect. Automatic reports omit DOM text, screenshots, storage, cookies and query strings from route paths. Error messages can contain application data. Treat all browser reports as untrusted. A user tab's runtime error cannot block build output or an independent sandbox check.
 
 ## Connect the user's Chrome tab
 

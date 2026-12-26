@@ -22,6 +22,8 @@ A short instruction for the coding agent is usually enough.
 
 > Edit files normally. Call Livepage preview with a CSS selector and expected text. If the user has connected a tab, pass its viewer ID. Request a screenshot only for a fresh view. Use lint to check the saved revision. Use build to get a downloadable ZIP and keep its ID for the next build.
 
+Use `{"sandbox":true,"selector":"h1"}` for a clean check. To diagnose a user report, request status first. Match the tab ID and revision in `diagnostics`. Compare the same selector on the connected tab and inside the sandbox. Check the browser version, viewport and issues before editing source.
+
 For a named tab, call `preview` with `{"viewer":"ID","selector":"h1","expect":"Welcome"}`. With no arguments, `preview` lists connected viewers. A DOM result omits duplicate discovery fields. The HTTP interface keeps the full result. A pending MCP lint call allows other requests to complete. Match replies by JSON-RPC ID.
 
 ### Installed client check
@@ -30,7 +32,7 @@ For a named tab, call `preview` with `{"viewer":"ID","selector":"h1","expect":"W
 node scripts/bench-clients.mjs
 ```
 
-This local test uses a disposable project and client profiles. It connects a Chrome tab, changes one heading in that tab alone and checks the result through each client. The test also requires the missing-rule diagnostic from lint and a pinned build link. It revokes the viewer after the test. Codex uses its app server. Claude Code uses a loopback Messages fixture that drives a fixed sequence of real MCP calls. This measures client and tool behavior. It excludes model inference and makes no changes to your client configuration.
+This local test uses a disposable project and client profiles. It changes one heading in a connected Chrome tab. Each client checks the changed heading in that tab, the original heading in a clean sandbox and the reported browser version. The test also requires the missing-rule diagnostic from lint and a pinned build link. It revokes the viewer after the test. Codex uses its app server. Claude Code uses a loopback Messages fixture that drives a fixed sequence of real MCP calls. This measures client and tool behavior. It excludes model inference and makes no changes to your client configuration.
 
 Three runs per client used the same release build on the M1. Times are medians in milliseconds. Setup includes starting the client and discovering the server after the browser connected. Each client uses a different protocol, so compare a client with its own later runs.
 
@@ -41,7 +43,9 @@ Three runs per client used the same release build on the M1. Times are medians i
 
 One Codex build took 165 ms. No tool ran against a personal Chrome profile.
 
-## Five performance changes
+See [the latest browser and CPU comparison](browser.md) for the current implementation.
+
+## Previous five performance changes
 
 1. **Source reads and edits.** Keep a file's SHA-256 until that file changes. Shared files compute the digest once. Page through ASCII directly and retain character offsets for Unicode.
 2. **Builds and downloads.** Reuse a pinned release while its frame is live. SQLite still holds durable pins for older revisions and restarts. Serve the existing HTML and JS buffers and release the project lock before ZIP creation.

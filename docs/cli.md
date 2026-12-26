@@ -20,10 +20,20 @@ Each folder gets a loopback port, watcher and warm cache. The default foreground
 
 `-C DIR` selects a local project and makes output paths relative to that directory. Without it, `LIVEPAGE_URL` and `LIVEPAGE_TOKEN` select a service workspace for remote requests. See [the reference](reference.md#cli) for all seven commands.
 
+## Check a page in the sandbox
+
+```sh
+livepage preview --sandbox h1 --json
+livepage preview --sandbox main --expect Welcome --wait 2000
+```
+
+This selects a clean browser context inside the service. It works while the user has a different state open in Chrome. Use `--viewer ID` separately to check that state. To keep a single blank browser context ready for a sandbox, set `LIVEPAGE_BROWSER_WARM=1` before starting `dev` or `serve`. The service returns `inspectorReady:true` in its JSON status when the native inspector has a clean context available.
+
 ## Connect a Chrome tab
 
 ```sh
 livepage preview --connect
+livepage preview --json
 livepage preview h1 --viewer ID --expect Welcome
 livepage preview --disconnect ID
 ```
@@ -46,6 +56,7 @@ Typical output for a status request, a matching heading and a failed assertion f
 ```text
 http://127.0.0.1:5178/?preview=…  r1 saved
 r1 /  Welcome
+Chrome 159.0.8154.113  1280x720
 error: Expected text missing
 ```
 

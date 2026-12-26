@@ -1,4 +1,4 @@
-// Node 24, Chrome, release binary. ROOT ENTRY MODULE UNIQUE_H1 [COUNT] [--files]
+// Node 24, Chrome, release binary. ROOT ENTRY MODULE UNIQUE_H1 [COUNT] [--files] [--paired]
 import {openBrowser} from './headless.mjs';
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
@@ -11,8 +11,8 @@ import {setTimeout as delay} from 'node:timers/promises';
 import assert from 'node:assert/strict';
 import {memory, physical} from './memory.mjs';
 
-const [root, entry, path, heading, count = '1000', mode] = process.argv.slice(2);
-const direct=mode==='--files';
+const [root, entry, path, heading, count = '1000'] = process.argv.slice(2);
+const direct=process.argv.includes('--files');
 const n = Number(count);
 const concurrency = Math.min(n, 16);
 const source = await readFile(resolve(root, path), 'utf8');
@@ -158,7 +158,8 @@ try {
     });
     observer.observe(document, {subtree:true, childList:true, characterData:true});
   });
-  await page.goto(workspaces[0].url);
+  const pair=process.argv.includes('--paired')?await api(workspaces[0],'viewers','POST',{}):null;
+  await page.goto(pair?.url??workspaces[0].url);
   // Some headless shells do not schedule animation frames. Never substitute a timer for paint.
   await page.waitForFunction(h => window.domMs && (window.frameMs || performance.now()-window.domMs>500) &&
     document.querySelector('h1')?.textContent.trim() === h, heading, {polling:20});
@@ -192,6 +193,20 @@ try {
     const {size,mtimeMs}=await stat(resolve(store,name));
     return {name,size,mtimeMs};
   })));
+  if(pair){
+    const samples=[];
+    for(let i=0;i<30;i++){
+      const start=now();
+      const result=await api(workspaces[0],'preview','POST',{viewer:pair.viewer,selector:'h1'});
+      samples.push(now()-start);
+      assert.equal(result.text,label(0));
+    }
+    samples.sort((a,b)=>a-b);
+    const status=await api(workspaces[0],'preview','POST',{});
+    const diagnostics=status.diagnostics?.[pair.viewer];
+    report.paired={p50Ms:round(samples[14]),p95Ms:round(samples[28]),
+      version:diagnostics?.environment.version,issues:diagnostics?.issues.length};
+  }
   const beforeDraft = await journal();
   report.draftToPatch=await batch(async i=>{
     const next=receive(sockets[i]);

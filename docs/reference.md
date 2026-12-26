@@ -38,7 +38,7 @@ Use `livepage -C DIR COMMAND --json` to select a checkout and get structured out
 | Command | Purpose |
 | --- | --- |
 | `dev [DIR...] [-d] [--entry FILE] [--port N]` | Watch and warm each project. Use `-d` for background work |
-| `preview [CSS]` | Status or a DOM check. Use `--expect TEXT`, `--viewer ID`, `--route PATH`, `--wait MS` or `--screenshot FILE.png`. Use `--connect` or `--disconnect ID` for tab pairing and `--dist DIR [--port N]` for a static server |
+| `preview [CSS]` | Status or a DOM check. Use `--expect TEXT`, `--sandbox`, `--viewer ID`, `--route PATH`, `--wait MS` or `--screenshot FILE.png`. Use `--connect` or `--disconnect ID` for tab pairing and `--dist DIR [--port N]` for a static server |
 | `lint [FILE or DIR]` | Check saved files. See [rule filters](inspection.md#check-source-code) |
 | `build [DIR]` | Write `dist/`, `--outDir DIR` or `--zip FILE`. See [build options](cli.md#files-zips-and-vite) |
 | `stop [DIR]` | Close one dev session |

@@ -34,9 +34,10 @@ fn number() -> Value {
     json!({"type":"integer","minimum":0})
 }
 
-request!(Preview,"preview","Status or CSS inspection. Use viewer for a live tab, screenshot for fresh Chrome, after for a disk write.",
+request!(Preview,"preview","Status and tab errors. Inspect CSS with viewer for a connected tab or sandbox for a clean check. Use after for disk writes.",
     selector:String=>"selector":text(), viewer:String=>"viewer":text(),
     expect:String=>"expect":text(), route:String=>"route":text(),
+    sandbox:bool=>"sandbox":json!({"type":"boolean"}),
     screenshot:bool=>"screenshot":json!({"type":"boolean"}),
     wait_ms:u64=>"waitMs":json!({"type":"integer","minimum":0,"maximum":5000}),
     after:After=>"after":json!({"type":"object","properties":{"path":text(),"sha256":text()},"required":["path","sha256"],"additionalProperties":false}),

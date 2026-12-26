@@ -21,6 +21,7 @@ use std::{
 const HELP: &str = "livepage dev [DIR...] [-d]    Watch and warm projects. -d runs in background
   preview [CSS]               URL and revision, or inspect matching elements
     --expect TEXT             Wait for rendered text
+    --sandbox                 Check a clean page inside the service
     --screenshot FILE.png     Capture fresh Chrome
     --connect                 Invite Chrome. --viewer ID selects a tab
     --disconnect ID           Revoke a paired tab
@@ -211,6 +212,9 @@ fn inspect(client: &Client, mut args: Vec<String>) -> Result<Value> {
     }
     let file = option(&mut args, "--screenshot")?;
     let mut query = json!({});
+    if flag(&mut args, "--sandbox") {
+        query["sandbox"] = json!(true)
+    }
     for (flag, key) in [
         ("--expect", "expect"),
         ("--viewer", "viewer"),

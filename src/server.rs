@@ -116,7 +116,7 @@ struct Pin {
 struct App {
     pin: Mutex<Option<Pin>>,
     access: access::Access,
-    viewers: Mutex<BTreeMap<String, tokio::sync::mpsc::Sender<Probe>>>,
+    viewers: Mutex<BTreeMap<String, viewer::Viewer>>,
     project: Mutex<Workspace>,
     latest: watch::Sender<Option<Arc<Frame>>>,
     status: Mutex<Status>,
@@ -285,17 +285,30 @@ impl App {
                     && !status.waiting
                     && status.displayed == Some(status.revision);
                 if ready || status.error.is_some() || tokio::time::Instant::now() >= deadline {
-                    let viewers: Vec<_> = self
-                        .viewers
-                        .lock()
-                        .map(|v| v.keys().cloned().collect())
-                        .unwrap_or_default();
+                    let mut viewers = Vec::new();
+                    let mut diagnostics = serde_json::Map::new();
+                    if let Ok(tabs) = self.viewers.lock() {
+                        for (id, tab) in tabs.iter() {
+                            viewers.push(id.clone());
+                            if let Some(report) = &tab.report {
+                                diagnostics.insert(id.clone(), report.clone());
+                            }
+                        }
+                    }
                     let frame = self.latest.borrow();
                     let entry = frame.as_ref().map_or(&self.entry, |f| &f.entry);
-                    return json!({"url":self.preview_url(),"viewers":viewers,
+                    let mut result = json!({"url":self.preview_url(),"viewers":viewers,
                         "savedRevision":status.saved,"waiting":status.waiting,"entry":entry,"pid":std::process::id(),
                         "ready":ready,"revision":status.revision,"displayed":status.displayed,
                         "clients":status.clients,"heading":status.heading,"error":status.error});
+                    if !diagnostics.is_empty() {
+                        result["diagnostics"] = Value::Object(diagnostics)
+                    }
+                    #[cfg(unix)]
+                    if crate::inspector::ready() {
+                        result["inspectorReady"] = Value::Bool(true);
+                    }
+                    return result;
                 }
             }
             tokio::select! {
@@ -610,11 +623,8 @@ async fn stream(
                     .map_or(frame.revision, |r| r.max(frame.revision)),
             );
         }
-        if receipt.revision == status.revision
-            && (status.saved == status.revision || status.error.is_none())
-        {
-            status.error = receipt.error;
-        }
+        // Runtime failures belong to one viewer. They must never block another
+        // browser, a fresh sandbox check, or a build of valid source.
         app.changed.notify_waiters();
         previous = Some(frame);
     }
@@ -818,6 +828,8 @@ fn listen(start: impl FnOnce(String, String) -> Result<(Router, Option<Shared>)>
     listener.set_nonblocking(true)?;
     let host = listener.local_addr()?.to_string();
     let token = token()?;
+    #[cfg(unix)]
+    crate::inspector::warm();
     let (router, app) = start(host.to_owned(), token.to_owned())?;
     let _watcher = app
         .as_ref()

@@ -1,4 +1,4 @@
-use crate::{Draft, Edit, Imports, Unit, compile};
+use crate::{Change, Draft, Edit, Imports, Unit, compile};
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc};
@@ -66,6 +66,25 @@ pub struct Graph {
     single: Option<String>,
 }
 
+// A complete JS module followed by whitespace or a new comment has identical
+// output. Require a new line so the preceding token cannot consume the comment.
+fn trivia(append: &str, tail: &str) -> bool {
+    let suffix = format!("{append}{tail}");
+    let text = suffix.trim_ascii();
+    if text.is_empty() {
+        return true;
+    }
+    if !suffix[..suffix.len() - suffix.trim_ascii_start().len()].contains(['\n', '\r']) {
+        return false;
+    }
+    if let Some(line) = text.strip_prefix("//") {
+        return !line.contains(['\r', '\n', '\u{2028}', '\u{2029}']);
+    }
+    text.strip_prefix("/*")
+        .and_then(|body| body.split_once("*/"))
+        .is_some_and(|(_, rest)| rest.is_empty())
+}
+
 impl Graph {
     pub fn new(entry: String) -> Self {
         Self {
@@ -116,13 +135,31 @@ impl Graph {
     }
 
     pub fn apply(&mut self, edit: &Edit) -> Result<()> {
+        let reuse = match edit.changes.first_key_value() {
+            Some((key, Some(Change::Append { append, tail })))
+                if edit.changes.len() == 1
+                    && matches!(
+                        key.rsplit('.').next(),
+                        Some("js" | "mjs" | "ts" | "jsx" | "tsx")
+                    )
+                    && !self.draft.is_open()
+                    && trivia(append, tail) =>
+            {
+                self.cached(key).cloned()
+            }
+            _ => None,
+        };
         self.draft.apply(edit)?;
         self.single = match edit.changes.first_key_value() {
             Some((key, Some(_))) if edit.changes.len() == 1 => Some(key.to_owned()),
             _ => None,
         };
-        for key in edit.changes.keys() {
-            self.cache.remove(key);
+        if let (Some(key), Some(unit)) = (&self.single, reuse) {
+            self.cache.insert(key.clone(), unit);
+        } else {
+            for key in edit.changes.keys() {
+                self.cache.remove(key);
+            }
         }
         Ok(())
     }
@@ -194,6 +231,11 @@ impl Graph {
                     css: text.into_owned(),
                     ..Unit::default()
                 }
+            } else if let Some(unit) = self.shared.get(path)
+                && let Some(original) = self.draft.template_text(path)
+                && let Some(updated) = unit.relabel(original, &text)
+            {
+                updated
             } else {
                 compile(path, &text)?
             };

@@ -130,6 +130,8 @@ pub fn run(
     port: u16,
     json_output: crate::cli::Format,
 ) -> Result<()> {
+    #[cfg(unix)]
+    crate::inspector::warm();
     ensure!(port == 0 || roots.len() == 1, "use --port with one folder");
     ensure!(
         roots.iter().collect::<BTreeSet<_>>().len() == roots.len(),

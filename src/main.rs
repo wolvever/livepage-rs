@@ -4,6 +4,8 @@ mod bundle;
 mod cache;
 mod cli;
 mod diagnostics;
+#[cfg(unix)]
+mod inspector;
 mod interface;
 mod project;
 mod release;

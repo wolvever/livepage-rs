@@ -86,11 +86,16 @@ async fn preview(Extension(app): Extension<Shared>, Json(input): Json<Value>) ->
     let Ok(q) = Preview::deserialize(&input) else {
         return bad("invalid preview parameters");
     };
+    let sandbox = q.sandbox == Some(true);
+    if sandbox && q.viewer.is_some() {
+        return bad("choose sandbox or viewer");
+    }
     let shot = q.screenshot == Some(true);
     if shot && q.viewer.is_some() {
         return bad("screenshots require fresh Chrome. Omit viewer");
     }
-    let inspect = shot
+    let inspect = sandbox
+        || shot
         || q.selector.is_some()
         || q.viewer.is_some()
         || q.expect.is_some()
@@ -157,7 +162,7 @@ async fn preview(Extension(app): Extension<Shared>, Json(input): Json<Value>) ->
     }
     let mut query = input;
     loop {
-        let live = app.status().clients > 0;
+        let live = !sandbox && app.status().clients > 0;
         let receipt = if (!inspect && q.after.is_none())
             || (live && !shot && (q.after.is_some() || q.expect.is_some()))
         {
@@ -227,11 +232,14 @@ async fn examine(app: Shared, mut query: Value, summary: Option<Value>) -> Respo
     query["base"] = json!(revision);
     let result = if summary.is_some() {
         let live = app.viewers.lock().is_ok_and(|v| !v.is_empty());
-        if query["screenshot"] != true && (live || query.get("viewer").is_some()) {
+        if query["sandbox"] != true
+            && query["screenshot"] != true
+            && (live || query.get("viewer").is_some())
+        {
             query["action"] = json!("page");
             verify(&app, query).await
         } else {
-            let url = app.preview_url();
+            let url = format!("http://{}/?sandbox=1", app.host);
             tokio::task::spawn_blocking(move || {
                 crate::diagnostics::page(json!({"url":url,"query":query}))
             })
@@ -275,6 +283,8 @@ async fn examine(app: Shared, mut query: Value, summary: Option<Value>) -> Respo
                 }
                 if value["png"].is_string() {
                     value["browserSession"] = json!("fresh");
+                } else if value["viewer"].is_null() {
+                    value["browserSession"] = json!("sandbox");
                 }
             }
             Json(value).into_response()

@@ -49,6 +49,21 @@ pub fn show(name: &str, v: &Value, machine: super::Format) -> Result<bool> {
                 "draft"
             };
             println!("{}  r{rev} {state}", text(&v["url"]));
+            if let Some(tabs) = v["diagnostics"].as_object() {
+                for (id, tab) in tabs {
+                    let env = &tab["environment"];
+                    println!(
+                        "{id}  {} {}  {}x{}",
+                        short(text(&env["browser"])),
+                        short(text(&env["version"])),
+                        env["width"],
+                        env["height"]
+                    );
+                    for issue in tab["issues"].as_array().into_iter().flatten() {
+                        eprintln!("error: {}", short(text(issue)));
+                    }
+                }
+            }
         }
         "prepare" => println!(
             "{} compiled, {} reused, CSS {}, npm {}",
@@ -59,6 +74,15 @@ pub fn show(name: &str, v: &Value, machine: super::Format) -> Result<bool> {
         ),
         "preview" => {
             println!("r{rev} {}  {}", text(&v["route"]), short(text(&v["text"])));
+            if let Some(browser) = v["environment"]["browser"].as_str() {
+                let env = &v["environment"];
+                println!(
+                    "{browser} {}  {}x{}",
+                    text(&env["version"]),
+                    env["width"],
+                    env["height"]
+                );
+            }
             if let Some(controls) = v["controls"].as_array().filter(|c| !c.is_empty()) {
                 println!(
                     "{} controls  {}",

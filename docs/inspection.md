@@ -63,13 +63,14 @@ Binaries come from the project's `node_modules/.bin` first, then `PATH`. Install
 ## Inspect the rendered page
 
 ```sh
-livepage preview body
-livepage preview h1 --expect Dashboard --wait 250
+livepage preview body --sandbox
 livepage preview --json
+livepage preview body --viewer ID
+livepage preview h1 --expect Dashboard --wait 250
 livepage preview h1 --screenshot heading.png
 ```
 
-A DOM query reuses an open `previewUrl` viewer. When several viewers are open, select a viewer ID from `preview --json` with `--viewer ID`. With no viewer the server opens a temporary browser context and closes it after inspection. Requests in a short burst reuse the browser process. The worker closes stdin after 1.5 seconds of inactivity and the browser exits. Interactive actions require the [owner API](api.md#editor) and a connected viewer. Include `base` for a specific revision. A concurrent revision change can return HTTP 409.
+A DOM query reuses an open `previewUrl` viewer. When several viewers are open, select a viewer ID from `preview --json` with `--viewer ID`. With no viewer the server opens a temporary browser context and closes it after inspection. Requests in a short burst reuse the browser process. By default the browser exits after 1.5 seconds of idle time. On Unix a native worker uses a private DevTools pipe when it finds the Chromium shell or Chrome. There is no debugging port. Set `LIVEPAGE_BROWSER_WARM=1` for a persistent blank context. Each completed check discards its storage. The service uses Playwright for PNGs and when the native worker has no supported executable. Interactive actions require the [owner API](api.md#editor) and a connected viewer. Include `base` for a specific revision. A concurrent revision change can return HTTP 409.
 
 The report includes the route, title, matching count, first match's text, bounds, visibility and computed styles, up to 40 controls, and recent errors. Text is limited to 4,096 characters. `expect` tests for a substring in this text. `route` checks the current pathname. The temporary browser also records HTTP error responses. `waitMs` allows up to five seconds for asynchronous work. Inspect `ok` in the JSON from `livepage preview body --json`. The MCP response marks failures with `isError`.
 

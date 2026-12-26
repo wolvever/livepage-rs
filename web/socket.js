@@ -1,11 +1,12 @@
 const params = new URLSearchParams(location.search);
 const paired = params.get('paired');
-const viewer = paired || params.get('preview');
+const sandbox=params.get('sandbox')==='1';
+const viewer = !sandbox && (paired || params.get('preview'));
 const channel = (location.protocol==='https:'?'wss://':'ws://') + location.host;
 const dataNode=document.getElementById('lp-first');
 if(dataNode){first=JSON.parse(dataNode.textContent);dataNode.textContent='';dataNode.remove()}
 const query = [first?'seen='+first.revision:'',globalThis.__packages?'':'runtime',paired?'paired='+encodeURIComponent(paired):''].filter(Boolean);
-const socket = new WebSocket(channel+'/events'+(query.length?'?'+query.join('&'):''));
+const socket = sandbox && first ? null : new WebSocket(channel+'/events'+(query.length?'?'+query.join('&'):''));
 let bar, download;
 if (viewer) {
   const host = document.createElement('div');
@@ -25,7 +26,7 @@ if (viewer) {
   socket.onclose = () => { bar.textContent = 'Disconnected'; download.hidden = true; };
 }
 let preview;
-socket.onmessage = async ({data}) => {
+if(socket)socket.onmessage = async ({data}) => {
   const message = JSON.parse(data);
   if(first){
     if(message.received!==first.revision)return location.reload();
@@ -53,7 +54,7 @@ async function display(frame){
       if (!globalThis.__packages) return location.reload();
     }
   }
-  if(!frame.site)preview ??= createPreview(frame.entry, frame.env);
+  if(!frame.site)preview ??= createPreview(frame.entry, frame.env, !sandbox);
   attempted=frame.revision;
   issues.length=0;
   let error;
@@ -71,38 +72,48 @@ async function display(frame){
     download.href = '/download/' + encodeURIComponent(viewer) + '/' + frame.revision;
   }
   if(!error)mounted=frame.revision;
+  publish();
   return JSON.stringify({revision:frame.revision, error, heading});
 }
 
 // The write credential stays outside the page. Only an explicit preview opens this channel.
 let mounted, mappedRevision, selected, attempted;
 const issues=[];
-if(viewer){
-  const id=paired||crypto.randomUUID();
-  const actions=new WebSocket(channel+'/actions/'+encodeURIComponent(viewer)+'/'+id);
-  const record=text=>{if(issues.length===8)issues.shift();issues.push(String(text).slice(0,500))};
-  addEventListener('error',e=>record(e.message));
-  addEventListener('unhandledrejection',e=>record(e.reason));
-  const button=document.createElement('button');
-  button.textContent='Select';
-  button.style.cssText='font:inherit;color:white;background:none;border:1px solid #789;border-radius:6px;padding:4px 10px;cursor:pointer';
-  bar.after(button);
-  if(paired){
-    const disconnect=document.createElement('button');
-    disconnect.textContent='Disconnect agent';
-    disconnect.onclick=async()=>{
-      const response=await fetch('/v2/connect',{method:'DELETE',body:paired});
-      if(response.ok){disconnect.remove();actions.close();socket.close()}
-    };
-    button.after(disconnect);
-  }
-  const doc=()=>document.querySelector('iframe[data-livepage]')?.contentDocument??document;
-  const route=()=>doc().location.href==='about:srcdoc'?site.dataset.path:doc().location.pathname;
-  const previousError=console.error;
-  console.error=(...args)=>{record(args.map(String).join(' '));previousError.apply(console,args)};
+let publish=()=>{};
+let fullVersion;
+const environment=()=>{
+  const m=/(?:Edg|Firefox|HeadlessChrome|Chrome|Version)\/([\d.]+)/.exec(navigator.userAgent);
+  const browser=navigator.userAgent.includes('Edg/')?'Edge':m?.[0].split('/')[0]??'Other';
+  return {browser:browser==='Version'?'Safari':browser,version:fullVersion??/Edg\/([\d.]+)/.exec(navigator.userAgent)?.[1]??m?.[1]??'',
+    width:innerWidth,height:innerHeight,dpr:devicePixelRatio,language:navigator.language,online:navigator.onLine};
+};
+const record=message=>{
+  const line=String(message).replace(/Bearer +[^\s]+/gi,'Bearer [redacted]').replace(/(https?:\/\/[^\s?#]+)[?#]\S*/g,'$1').slice(0,500);
+  if(!line||issues.at(-1)===line)return;
+  if(issues.length===8)issues.shift();
+  issues.push(line);
+  publish();
+};
+function observe(win){
+  win.addEventListener('error',e=>{
+    if(e.message)return record(e.message);
+    const path=e.target?.src||e.target?.href;
+    if(path)record('Load failed '+new URL(path,win.location.href).pathname);
+  },true);
+  win.addEventListener('unhandledrejection',e=>record(e.reason));
+  const previous=win.console.error;
+  win.console.error=(...args)=>{
+    previous.apply(win.console,args);
+    record(args.map(v=>typeof v==='string'||v instanceof win.Error?String(v):typeof v).join(' '));
+  };
+}
+const doc=()=>document.querySelector('iframe[data-livepage]')?.contentDocument??document;
+const route=()=>doc().location.href==='about:srcdoc'?site.dataset.path:doc().location.pathname;
+if(viewer || sandbox){
+  observe(window);
   globalThis.livepageInspect=(query={})=>{
     const root=doc();
-    const result={revision:attempted,displayed:mounted,route:route(),title:root.title,issues:[...issues]};
+    const result={environment:environment(),revision:attempted,displayed:mounted,route:route(),title:root.title,issues:[...issues]};
     try{
       if(query.route && query.route!==result.route)throw Error('Wrong route');
       if(attempted!==mounted)throw Error('Render failed');
@@ -122,6 +133,44 @@ if(viewer){
     }catch(e){result.ok=false;result.error=e.message}
     return result;
   };
+}
+if(viewer){
+  const id=paired||crypto.randomUUID();
+  const actions=new WebSocket(channel+'/actions/'+encodeURIComponent(viewer)+'/'+id);
+  let scheduled=false;
+  publish=()=>{
+    if(scheduled||attempted==null||actions.readyState!==WebSocket.OPEN)return;
+    scheduled=true;
+    setTimeout(()=>{
+      scheduled=false;
+      if(actions.readyState===WebSocket.OPEN&&actions.bufferedAmount<32768)
+        actions.send(JSON.stringify({event:'diagnostics',revision:attempted,displayed:mounted,
+          environment:environment(),issues,route:route().slice(0,240)}));
+    },30);
+  };
+  actions.onopen=publish;
+  if(paired&&navigator.userAgentData?.getHighEntropyValues){
+    navigator.userAgentData.getHighEntropyValues(['fullVersionList']).then(info=>{
+      const versions=info.fullVersionList??[];
+      fullVersion=(versions.find(v=>/Google Chrome|Microsoft Edge/.test(v.brand))??
+        versions.find(v=>v.brand==='Chromium'))?.version;
+      if(fullVersion)publish();
+    }).catch(()=>{}); // A browser may expose only its reduced version.
+  }
+  for(const name of ['online','offline','resize','popstate'])addEventListener(name,publish);
+  const button=document.createElement('button');
+  button.textContent='Select';
+  button.style.cssText='font:inherit;color:white;background:none;border:1px solid #789;border-radius:6px;padding:4px 10px;cursor:pointer';
+  bar.after(button);
+  if(paired){
+    const disconnect=document.createElement('button');
+    disconnect.textContent='Disconnect agent';
+    disconnect.onclick=async()=>{
+      const response=await fetch('/v2/connect',{method:'DELETE',body:paired});
+      if(response.ok){disconnect.remove();actions.close();socket.close()}
+    };
+    button.after(disconnect);
+  }
   async function mark(){
     if(mappedRevision===mounted)return;
     const r=await fetch('/mapped/'+encodeURIComponent(viewer)+'/'+mounted+(site?'?'+route().slice(6):''));
@@ -223,6 +272,7 @@ async function showSite(frame){
       if(frame.document)site.srcdoc=frame.document;
       else site.src=url;
     });
+    if(viewer||sandbox)observe(site.contentWindow);
     lastHTML=site.contentDocument.cloneNode(true);
     return;
   }
@@ -255,7 +305,26 @@ async function showSite(frame){
     return;
   }
   await new Promise(resolve=>{site.onload=resolve;site.src=url;site.removeAttribute('srcdoc')});
+  if(viewer||sandbox)observe(site.contentWindow);
 }
 
 // Mount the first frame while the socket connects.
 const initialReceipt=first&&display(first);
+
+// Called only in an isolated sandbox context. Wait for the application instead
+// of polling the full DOM while the browser is still parsing its scripts.
+if(sandbox)globalThis.livepageCheck=async q=>{
+  const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+  await initialReceipt;
+  const deadline=performance.now()+10000;
+  while(attempted==null&&performance.now()<deadline)await pause(10);
+  if(q.waitMs && q.expect==null)await pause(q.waitMs);
+  if(q.expect!=null && q.waitMs)await pause(Math.min(16,q.waitMs));
+  const stop=performance.now()+(q.waitMs??0);
+  let result=livepageInspect(q);
+  while(q.expect!=null&&result.error&&performance.now()<stop){
+    await pause(16);
+    result=livepageInspect(q);
+  }
+  return result;
+};

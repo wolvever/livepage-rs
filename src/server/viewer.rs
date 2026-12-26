@@ -24,12 +24,12 @@ pub(super) async fn actions(
                 if viewers.contains_key(&id) || viewers.len() >= 32 {
                     return;
                 }
-                viewers.insert(id.clone(), tx);
+                viewers.insert(id.clone(), Viewer { tx, report: None });
             }
             tokio::select! {
                 ()=app.shutdown()=>{},
                 ()=access::revoked(session)=>{},
-                ()=probes(socket,&id,rx)=>{}
+                ()=probes(socket,&app,&id,rx)=>{}
             }
             if let Ok(mut viewers) = app.viewers.lock() {
                 viewers.remove(&id);
@@ -37,10 +37,41 @@ pub(super) async fn actions(
         })
 }
 
-async fn probes(mut socket: WebSocket, id: &str, mut rx: tokio::sync::mpsc::Receiver<Probe>) {
+pub(super) struct Viewer {
+    pub tx: tokio::sync::mpsc::Sender<Probe>,
+    pub report: Option<Value>,
+}
+
+// Reports can arrive at any time, including while an agent waits for an assertion.
+// Only keep the last small report for this connection. Disconnect drops its data.
+async fn receive(socket: &mut WebSocket, app: &App, id: &str) -> Option<Value> {
+    loop {
+        let Message::Text(text) = socket.recv().await?.ok()? else {
+            return None;
+        };
+        let value: Value = serde_json::from_str(&text).ok()?;
+        if !value.is_object() {
+            return None;
+        }
+        if value["event"] != "diagnostics" {
+            return Some(value);
+        }
+        if text.len() > 16384 || !value["issues"].is_array() || !value["revision"].is_u64() {
+            continue;
+        }
+        app.viewers.lock().ok()?.get_mut(id)?.report = Some(value);
+    }
+}
+
+async fn probes(
+    mut socket: WebSocket,
+    app: &App,
+    id: &str,
+    mut rx: tokio::sync::mpsc::Receiver<Probe>,
+) {
     loop {
         let (query, reply) = tokio::select! {
-            _message=socket.recv()=>break,
+            _message=receive(&mut socket,app,id)=>break,
             Some(pair)=rx.recv()=>pair
         };
         if socket
@@ -50,17 +81,11 @@ async fn probes(mut socket: WebSocket, id: &str, mut rx: tokio::sync::mpsc::Rece
         {
             break;
         }
-        let Ok(Some(Ok(Message::Text(text)))) =
-            tokio::time::timeout(Duration::from_secs(20), socket.recv()).await
+        let Ok(Some(mut result)) =
+            tokio::time::timeout(Duration::from_secs(20), receive(&mut socket, app, id)).await
         else {
             break;
         };
-        let Ok(mut result) = serde_json::from_str::<Value>(&text) else {
-            break;
-        };
-        if !result.is_object() {
-            break;
-        }
         result["viewer"] = json!(id);
         if reply.send(result).is_err() {
             break;
@@ -77,9 +102,9 @@ pub(super) async fn verify(app: &Shared, query: Value) -> Result<Value> {
             .lock()
             .map_err(|_| anyhow!("viewer unavailable"))?;
         if let Some(name) = query["viewer"].as_str() {
-            viewers.get(name).cloned()
+            viewers.get(name).map(|v| v.tx.clone())
         } else if viewers.len() == 1 {
-            viewers.values().next().cloned()
+            viewers.values().next().map(|v| v.tx.clone())
         } else {
             None
         }

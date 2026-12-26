@@ -46,6 +46,36 @@ test('v2 pairs Chrome once, scopes inspection to its tab and revokes live access
   const inspect=await (await api('preview',{base:0,viewer:pair.viewer,selector:'h1'})).json();
   assert.equal(inspect.text,'Only this tab');
   assert.equal(inspect.viewer,pair.viewer);
+  assert.match(inspect.environment.browser,/Chrome/);
+  assert.match(inspect.environment.version,/^\d+/);
+  assert.equal(inspect.environment.width,1280);
+  assert.equal(inspect.environment.height,720);
+  const anonymous=await (await api('preview',{sandbox:true,selector:'h1'})).json();
+  assert.equal(anonymous.text,'React preview');
+  assert.equal(anonymous.browserSession,'sandbox');
+  assert(!anonymous.viewer);
+  assert.equal((await api('preview',{sandbox:true,viewer:pair.viewer})).status,400);
+  await page.evaluate(()=>{
+    console.error('problem in this tab');
+    setTimeout(()=>{throw Error('user runtime error')},0);
+    const img=new Image();
+    document.body.append(img);
+    img.src='/bad.png?private=do-not-collect';
+  });
+  let report;
+  for(let i=0;i<80;i++){
+    const status=await (await api('preview')).json();
+    report=status.diagnostics?.[pair.viewer];
+    if(report?.issues.some(s=>s.includes('/bad.png')))break;
+    await new Promise(done=>setTimeout(done,25));
+  }
+  assert.equal(report.revision,0);
+  assert.equal(report.environment.version,inspect.environment.version);
+  assert(report.issues.includes('problem in this tab'));
+  assert(report.issues.some(s=>s.includes('user runtime error')));
+  assert(report.issues.some(s=>s.includes('/bad.png')));
+  assert(!JSON.stringify(report).includes('do-not-collect'));
+  assert(!JSON.stringify(report).includes('Only this tab'));
   const following=api('preview',{viewer:pair.viewer,selector:'h1',expect:'New preview',waitMs:3000});
   await new Promise(done=>setTimeout(done,60));
   const response=await api('editor/draft',{base:0,changes:{'App.tsx':{find:'React preview',replace:'New preview'}}});
@@ -54,11 +84,13 @@ test('v2 pairs Chrome once, scopes inspection to its tab and revokes live access
   const found=await (await following).json();
   assert.equal(found.revision,1,JSON.stringify(found));
   assert.equal(found.text,'New preview');
+  assert.deepEqual(found.issues,[]);
   const result=await api('DELETE viewers/'+pair.viewer);
   assert.equal(result.status,200);
   await page.getByText('Disconnected').waitFor({timeout:3000});
   assert.equal((await api('preview',{viewer:pair.viewer})).status,409);
   assert.equal(await page.evaluate(async()=> (await fetch('/vendor.js')).status),403);
+  assert(!(await (await api('preview')).json()).diagnostics?.[pair.viewer]);
   const fresh=await (await api('viewers',{})).json();
   await page.goto(fresh.url);
   await page.getByText('New preview',{exact:true}).waitFor({timeout:4000});
