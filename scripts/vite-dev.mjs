@@ -3,7 +3,7 @@
 import {createServer as http} from 'node:http';
 import {createRequire} from 'node:module';
 import {resolve} from 'node:path';
-import {pathToFileURL} from 'node:url';
+import {projectVite} from './vite-api.mjs';
 import {createInterface} from 'node:readline';
 import {once} from 'node:events';
 import {snapshot} from './snapshot.mjs';
@@ -18,7 +18,7 @@ async function main(){
   const first=await lines.next();
   if(first.done)return;
   const {files,binary}=JSON.parse(first.value);
-  const {createServer,version}=await import(pathToFileURL(project.resolve('vite')));
+  const {createServer,version}=await projectVite(project);
   await snapshot(files,binary,async (root,sync)=>{
     const server=http();
     server.listen(0,'127.0.0.1');

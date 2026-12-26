@@ -1,7 +1,7 @@
 import {snapshot} from './snapshot.mjs';
 import {createRequire} from 'node:module';
 import {resolve} from 'node:path';
-import {pathToFileURL} from 'node:url';
+import {projectVite} from './vite-api.mjs';
 
 // Resolve framework integrations from the installed project. The web preset
 // deliberately ignores vite.config.*. Its options are never supplied by a client.
@@ -30,7 +30,7 @@ function webPreset(project,files){
 
 export async function buildSite(files,base='./',preset=false,binary=[]) {
   const project=createRequire(resolve('package.json'));
-  const {build}=await import(pathToFileURL(project.resolve('vite')));
+  const {build}=await projectVite(project);
   return snapshot(files,binary,async root=>{
     const input=Object.keys(files).filter(name=>!name.includes('/')&&name.endsWith('.html'));
     const results=await build({

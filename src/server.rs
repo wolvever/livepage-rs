@@ -894,6 +894,7 @@ fn preview(router: Router) -> Router {
             }),
         )
         .route("/events", get(events))
+        .route("/site/", get(downloads::site_index))
         .route("/site/{*name}", get(site_file))
         .route("/actions/{key}/{id}", get(actions))
         .route("/mapped/{key}/{rev}", get(mapped))

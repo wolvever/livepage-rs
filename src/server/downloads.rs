@@ -34,6 +34,10 @@ pub(super) fn asset(app: &App, name: &str) -> Response {
     StatusCode::NOT_FOUND.into_response()
 }
 
+pub(super) async fn site_index(app: Extension<Shared>, uri: Uri, headers: HeaderMap) -> Response {
+    site_file(app, Path("index.html".into()), uri, headers).await
+}
+
 pub(super) async fn site_file(
     Extension(app): Extension<Shared>,
     Path(name): Path<String>,

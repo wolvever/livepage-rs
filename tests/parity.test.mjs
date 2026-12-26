@@ -159,6 +159,15 @@ createRoot(document.querySelector('#root')).render(<main>{rows.map(r=><button ke
   await assert.rejects(rpc(w,'editor/draft',change),/conflict/);
 });
 
+test('native React mounts an entry that imports the default client',async t=>{
+  const {w}=await fixture(t,{[entry]:`import React from "react";
+    import ReactDOM from "react-dom/client";
+    ReactDOM.createRoot(document.getElementById('root')).render(<strong>Mounted</strong>);`});
+  const page=await viewer(t);
+  await page.goto(w.url);
+  await page.locator('strong',{hasText:'Mounted'}).waitFor({timeout:4000});
+});
+
 test('local Vite dev runs project transforms, preserves live state on HMR, and builds production bytes',async t=>{
   const root=await mkdtemp(join(tmpdir(),'lp-vite-'));
   await symlink(resolve('node_modules'),join(root,'node_modules'));
@@ -183,6 +192,7 @@ test('local Vite dev runs project transforms, preserves live state on HMR, and b
   const frame=page.frameLocator('iframe[data-livepage]');
   await frame.getByText('Config one').waitFor({timeout:8000});
   assert(await connected,'Vite dev client did not connect');
+  assert.equal(await frame.locator('body').evaluate(el=>el.ownerDocument.location.pathname),'/site/');
   await frame.locator('input').fill('keep');
   await update('two');
   await frame.getByText('Config two').waitFor({timeout:8000});

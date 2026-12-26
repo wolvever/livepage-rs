@@ -280,7 +280,9 @@ async function showSite(frame){
     document.getElementById('root').append(site);
   }
   const location=site.contentWindow.location;
-  const url=location.pathname.startsWith('/site/')?location.href:'/site/'+frame.site;
+  // History routers strip the Vite base and expect the root route on startup.
+  const path=frame.hmr&&frame.site==='index.html'?'':frame.site;
+  const url=location.pathname.startsWith('/site/')?location.href:'/site/'+path;
   if(!lastHTML){
     // Let the browser load the document once. Keep its initial structure for
     // the same incremental comparison used by further edits.

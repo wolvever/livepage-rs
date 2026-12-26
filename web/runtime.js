@@ -36,8 +36,10 @@ function createPreview(entry, env, live = true) {
     try {
       factory(spec => {
         if (links?.[spec]) return load(links[spec]);
-        if (spec === 'react-dom/client' && path === entry)
-          return {...client, createRoot: () => ({render(value) { capture(value); }})};
+        if (spec === 'react-dom/client' && path === entry) {
+          const createRoot = () => ({render(value) { capture(value); }});
+          return {...client, createRoot, default: {...client.default, createRoot}};
+        }
         if (!Object.hasOwn(packages, spec)) throw Error('Missing package ' + spec);
         return packages[spec];
       }, exports, env);
