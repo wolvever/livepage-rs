@@ -21,7 +21,7 @@ assert.equal(source.split(heading).length, 2);
 const bin = resolve(process.env.CARGO_TARGET_DIR ?? 'target', 'release/livepage');
 const now = () => performance.now();
 const round = value => Math.round(value * 1000) / 1000;
-const report = {v1,direct,n, sync:process.env.LIVEPAGE_SYNC_FULL==null?'normal':'full', concurrency, node:process.version, sourceBytes:Buffer.byteLength(source)};
+const report = {v1,direct,n, sync:'full', concurrency, node:process.version, sourceBytes:Buffer.byteLength(source)};
 // Same phase boundaries for wall time and process CPU. The load generator
 // is measured separately, including HTTP and WebSocket verification.
 function checkpoint(pool,browser){

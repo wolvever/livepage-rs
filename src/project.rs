@@ -56,6 +56,7 @@ pub enum Output {
 pub struct Project {
     pub waiting: bool,
     initial_disk: bool,
+    imports_only: bool,
     pub root: PathBuf,
     pub assets: Arc<Site>,
     pub tools: Tools,
@@ -78,6 +79,41 @@ pub fn source_root(root: &Path, entry: &str) -> PathBuf {
     } else {
         root.to_owned()
     }
+}
+
+fn load_import(root: &Path, graph: &mut Graph, name: &str) -> Result<bool> {
+    if !valid_name(name)
+        || name.ends_with(".d.ts")
+        || graph.entry.starts_with("src/") && !name.starts_with("src/")
+        || name
+            .split('/')
+            .any(|p| matches!(p, "node_modules" | "target" | "dist" | "public"))
+    {
+        return Ok(false);
+    }
+    let path = root.join(name);
+    if !path.is_file() {
+        return Ok(false);
+    }
+    for dir in path.ancestors().take_while(|d| *d != root) {
+        ensure!(!dir.is_symlink(), "symlink in {name}");
+        if dir != path && crate::bundle::is_output(root, dir) {
+            return Ok(false);
+        }
+    }
+    ensure!(
+        path.metadata()?.len() <= u64::try_from(MAX_BYTES)?,
+        "source limit exceeded"
+    );
+    graph.draft.apply(&Edit {
+        base: 0,
+        changes: BTreeMap::from([(
+            name.to_owned(),
+            Some(Change::Set(fs::read_to_string(path)?)),
+        )]),
+    })?;
+    graph.draft.revision = 0;
+    Ok(true)
 }
 
 fn load(root: &Path, dir: &Path, edit: &mut Edit, size: &mut usize) -> Result<()> {
@@ -155,7 +191,7 @@ fn runtime(root: &Path, view: &Snapshot) -> Option<Arc<String>> {
     .map(Arc::clone)
 }
 
-fn detect(mut exists: impl FnMut(&str) -> bool) -> Option<String> {
+pub(crate) fn detect(mut exists: impl FnMut(&str) -> bool) -> Option<String> {
     [
         "src/main.tsx",
         "src/main.jsx",
@@ -189,6 +225,26 @@ impl Project {
         Ok(project)
     }
 
+    // Build and warm need the entry graph, not a writable snapshot of every
+    // file. HTML documents can refer to arbitrary paths and still need a scan.
+    pub fn for_build(root: PathBuf, entry: Option<String>) -> Result<Self> {
+        let Some(entry) = entry.or_else(|| detect(|name| root.join(name).is_file())) else {
+            anyhow::bail!("waiting for index.html, App.tsx, App.vue or a main entry");
+        };
+        ensure!(valid_name(&entry), "invalid entry");
+        if entry.ends_with(".html") {
+            return Self::open(root, entry);
+        }
+        let mut project = Self::empty(root, Graph::new(entry))?;
+        project.imports_only = true;
+        let name = project.graph.entry.to_owned();
+        ensure!(
+            load_import(&project.root, &mut project.graph, &name)?,
+            "missing {name}"
+        );
+        Ok(project)
+    }
+
     pub fn open(root: PathBuf, entry: String) -> Result<Self> {
         ensure!(valid_name(&entry), "invalid entry");
         let mut graph = Graph::new(entry);
@@ -205,9 +261,14 @@ impl Project {
             graph.apply(&edit)?;
         }
         graph.draft.revision = 0;
+        Self::empty(root, graph)
+    }
+
+    fn empty(root: PathBuf, graph: Graph) -> Result<Self> {
         Ok(Self {
             waiting: false,
             initial_disk: true,
+            imports_only: false,
             assets: Arc::new(crate::assets::load(&root, &graph.entry)?),
             tools: Tools::new(&root),
             root,
@@ -368,11 +429,24 @@ impl Project {
             .as_ref()
             .filter(|f| f.entry == self.graph.entry && f.site.is_none())
             .map(|f| (&f.view, f.revision));
-        let render = self.graph.render_next(prior, |path, text| {
+        let compile_vue = |path: &str, text: &str| {
             Ok(serde_json::from_str(
                 &tools.run(json!({"vue":path,"source":text}))?,
             )?)
-        });
+        };
+        let render = if self.imports_only {
+            self.graph.render_from(compile_vue, |graph, name| {
+                if !load_import(&self.root, graph, name)? {
+                    return Ok(false);
+                }
+                if let Some(disk) = &cache {
+                    disk.restore(graph, name);
+                }
+                Ok(true)
+            })
+        } else {
+            self.graph.render_next(prior, compile_vue)
+        };
         let mut view = match render {
             Ok(view) => view,
             Err(error)

@@ -222,3 +222,17 @@ test('platform builds use installed tools or explicit project scripts and requir
   assert.match(fail(app,'build','--target','ios','--outDir','ios'),/no artifacts/);
   assert.match(fail(app,'build','--target','other'),/unknown build target/);
 });
+
+test('starting a direct Vue write does not compile the empty create event',async t=>{
+  const {blank}=await setup(t);
+  run(blank,'daemon');
+  const file=join(blank,'App.vue');
+  await writeFile(file,'');
+  await new Promise(done=>setTimeout(done,200));
+  const state=raw(blank,'state');
+  assert.equal(state.revision,0);
+  assert.equal(state.error,null);
+  await writeFile(file,'<template><h1>Ready</h1></template>');
+  for(let n=0;n<100&&raw(blank,'state').savedRevision===0;n++)await new Promise(done=>setTimeout(done,20));
+  assert.equal(raw(blank,'state').savedRevision,1);
+});

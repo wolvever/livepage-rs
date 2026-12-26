@@ -461,3 +461,33 @@ test('v1 separates pool, workspace and browser credentials and pins exports to a
   assert(Buffer.from(await output.arrayBuffer()).includes('updated'));
   assert.equal((await (await call(b,'state')).json()).revision,0);
 });
+
+test('cached previews mount without waiting for the first socket response',async t=>{
+  const {start}=await fixture(t);
+  const {chromium}=await import('playwright-core');
+  const browser=await chromium.launch({channel:'chrome'});
+  t.after(()=>browser.close());
+  const page=await browser.newPage();
+  await page.addInitScript(()=>{window.WebSocket=class {}});
+  const w=await rpc(await start('pool'),'workspaces',{});
+  await page.goto(w.previewUrl);
+  assert.equal(await page.locator('#root').textContent(),'template');
+});
+
+test('one browser inspects a batch with a fresh context for each preview',async t=>{
+  const {start}=await fixture(t,'main.ts',`export default (el:HTMLElement)=>{
+    el.innerHTML='<h1>'+(localStorage.seen?'reused':'fresh')+'</h1>';
+    localStorage.seen='yes';
+  }`);
+  const w=await start();
+  const job={url:w.previewUrl,query:{selector:'h1',waitMs:0}};
+  const child=spawn(process.execPath,['scripts/page.mjs'],{stdio:['pipe','pipe','inherit']});
+  let text='';
+  child.stdout.on('data',chunk=>text+=chunk);
+  const closed=once(child,'close');
+  child.stdin.end(JSON.stringify([job,job]));
+  assert.equal((await closed)[0],0);
+  const rows=text.trim().split('\n').map(JSON.parse);
+  assert.deepEqual(rows.map(r=>r.text),['fresh','fresh']);
+  await until(async()=>(await rpc(w,'state')).clients===0);
+});

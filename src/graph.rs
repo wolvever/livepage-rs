@@ -127,7 +127,12 @@ impl Graph {
         Ok(())
     }
 
-    fn resolve(&self, path: &str, spec: &str) -> Result<String> {
+    fn resolve(
+        &mut self,
+        path: &str,
+        spec: &str,
+        load: &mut impl FnMut(&mut Self, &str) -> Result<bool>,
+    ) -> Result<String> {
         let mut parts: Vec<_> = if spec.starts_with("@/") {
             vec!["src"]
         } else {
@@ -160,7 +165,7 @@ impl Graph {
             "/index.js",
         ] {
             let key = format!("{base}{suffix}");
-            if self.draft.contains(&key) {
+            if self.draft.contains(&key) || load(self, &key)? {
                 return Ok(key);
             }
         }
@@ -230,7 +235,17 @@ impl Graph {
         self.render(sfc)
     }
 
-    pub fn render(&mut self, mut sfc: impl FnMut(&str, &str) -> Result<Sfc>) -> Result<Snapshot> {
+    pub fn render(&mut self, sfc: impl FnMut(&str, &str) -> Result<Sfc>) -> Result<Snapshot> {
+        self.render_from(sfc, |_, _| Ok(false))
+    }
+
+    /// Load missing relative imports on demand for a one-shot disk build.
+    /// The normal editor and browser resolve only against their draft.
+    pub fn render_from(
+        &mut self,
+        mut sfc: impl FnMut(&str, &str) -> Result<Sfc>,
+        mut load: impl FnMut(&mut Self, &str) -> Result<bool>,
+    ) -> Result<Snapshot> {
         let mut modules = BTreeMap::new();
         let mut links = BTreeMap::<String, BTreeMap<String, String>>::new();
         let mut packages = Imports::new();
@@ -247,7 +262,7 @@ impl Graph {
             }
             for (spec, names) in &unit.imports {
                 if spec.starts_with('.') || spec.starts_with("@/") {
-                    let target = self.resolve(&path, spec)?;
+                    let target = self.resolve(&path, spec, &mut load)?;
                     links
                         .entry(path.to_owned())
                         .or_default()

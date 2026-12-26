@@ -3,8 +3,7 @@ const paired = params.get('paired');
 const viewer = paired || params.get('preview');
 const channel = (location.protocol==='https:'?'wss://':'ws://') + location.host;
 const dataNode=document.getElementById('lp-first');
-let first=dataNode&&JSON.parse(dataNode.textContent);
-if(dataNode){dataNode.textContent='';dataNode.remove()}
+if(dataNode){first=JSON.parse(dataNode.textContent);dataNode.textContent='';dataNode.remove()}
 const query = [first?'seen='+first.revision:'',globalThis.__packages?'':'runtime',paired?'paired='+encodeURIComponent(paired):''].filter(Boolean);
 const socket = new WebSocket(channel+'/events'+(query.length?'?'+query.join('&'):''));
 let bar, download;
@@ -25,7 +24,7 @@ if (viewer) {
   download = shadow.querySelector('a');
   socket.onclose = () => { bar.textContent = 'Disconnected'; download.hidden = true; };
 }
-let preview, initialFrame;
+let preview;
 socket.onmessage = async ({data}) => {
   const message = JSON.parse(data);
   if(first){
@@ -34,8 +33,7 @@ socket.onmessage = async ({data}) => {
     socket.send(await initialReceipt);
     return;
   }
-  const frame = message.template ? initialFrame ?? await (await fetch('/template.json')).json() : message;
-  initialFrame = null;
+  const frame = message.template ? await (await fetch('/template.json')).json() : message;
   if (frame.reload) return location.reload();
   const receipt=await display(frame);
   if(receipt)socket.send(receipt);
@@ -250,5 +248,5 @@ async function showSite(frame){
   await new Promise(resolve=>{site.onload=resolve;site.src=url;site.removeAttribute('srcdoc')});
 }
 
-// A small initial frame can mount while the socket connects.
+// Mount the first frame while the socket connects.
 const initialReceipt=first&&display(first);

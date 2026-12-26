@@ -8,8 +8,11 @@ export async function openBrowser(mode=process.env.LIVEPAGE_BROWSER) {
   }
   // A one-tab inspection needs no persistent shader cache. Keep WebGL
   // available and use software compositing for the final page surface.
+  // These profiles are thrown away. Bound their disk caches and use one
+  // raster thread for the single viewport. Attached browsers are untouched.
   return chromium.launch({channel:'chrome',args:[
     '--enable-low-end-device-mode','--disable-gpu-shader-disk-cache',
+    '--disk-cache-size=1','--media-cache-size=1','--num-raster-threads=1',
     '--disable-gpu-compositing','--js-flags=--optimize-for-size',
   ]});
 }

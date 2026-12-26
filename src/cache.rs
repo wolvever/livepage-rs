@@ -145,26 +145,28 @@ impl Cache {
         {
             index.css = Arc::clone(asset);
         }
-        let count = image.modules.len();
-        image.modules.retain(|path, (hash, unit)| {
-            if graph
+        let cache = Self {
+            file,
+            stamp,
+            image,
+            dirty: false,
+            stats: Stats::default(),
+        };
+        for path in cache.image.modules.keys() {
+            cache.restore(graph, path);
+        }
+        Ok(cache)
+    }
+
+    pub fn restore(&self, graph: &mut Graph, path: &str) {
+        if let Some((hash, unit)) = self.image.modules.get(path)
+            && graph
                 .draft
                 .text(path)
                 .is_some_and(|s| digest(s.as_bytes()) == *hash)
-            {
-                graph.restore(path.to_owned(), Arc::clone(unit));
-                true
-            } else {
-                false
-            }
-        });
-        Ok(Self {
-            file,
-            stamp,
-            dirty: count != image.modules.len(),
-            image,
-            stats: Stats::default(),
-        })
+        {
+            graph.restore(path.to_owned(), Arc::clone(unit));
+        }
     }
 
     // Resolve imports again before this step. A missing file, a new extension or a
@@ -173,7 +175,11 @@ impl Cache {
         let mut source = blake3::Hasher::new();
         let modules = &mut self.image.modules;
         self.dirty |= modules.len() != view.modules.len();
-        modules.retain(|path, _| view.modules.contains_key(path));
+        modules.retain(|path, (_, unit)| {
+            view.modules
+                .get(path)
+                .is_some_and(|current| Arc::ptr_eq(unit, current))
+        });
         self.stats.reused = modules.len();
         self.stats.compiled = view.modules.len() - modules.len();
         self.dirty |= self.stats.compiled != 0;

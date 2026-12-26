@@ -168,7 +168,11 @@ fn build(mut args: Vec<String>, url: Option<&str>) -> Result<Value> {
     let (bytes, source) = if let Some(client) = session {
         (client.bundle(&options)?, "memory")
     } else {
-        let mut project = Project::discover(path.clone(), entry)?;
+        let mut project = if vite || web {
+            Project::discover(path.clone(), entry)?
+        } else {
+            Project::for_build(path.clone(), entry)?
+        };
         if !web {
             project.render()?;
         }
@@ -304,7 +308,7 @@ pub fn run(mut args: Vec<String>) -> Result<bool> {
                 crate::cache::Usage::Reuse
             };
             let entry = option(&mut args, "--entry")?;
-            let mut p = Project::discover(root(&args)?, entry)?;
+            let mut p = Project::for_build(root(&args)?, entry)?;
             serde_json::to_value(p.warm(usage)?)?
         }
         "build" if args.len() != 1 || !args[0].starts_with('{') && args[0] != "-" => {

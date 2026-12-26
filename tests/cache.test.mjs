@@ -273,3 +273,24 @@ test('importing a new local component does not start Tailwind',async t=>{
   assert.equal(result.error,null);
   assert.equal(result.savedRevision,1);
 });
+
+test('disk builds read only reachable sources and refresh import resolution',async t=>{
+  const {dir,root}=await project(t);
+  const entry='src/main.ts', output=join(dir,'out');
+  const write=(name,text)=>writeFile(join(root,'src',name),text);
+  await write('main.ts','import {value} from "./part"; export default (el:Element)=>el.textContent=value');
+  await write('part.js','export const value="old-js"');
+  await write('unrelated.ts',' '.repeat(4*1024*1024+1));
+  assert.equal(warm(root,entry,noNode).compiled,2);
+  await write('part.ts','export const value="new-ts"');
+  const stats=warm(root,entry,noNode);
+  assert.equal(stats.compiled,1);
+  assert.equal(stats.reused,1);
+  execFileSync(bin,['build',root,entry,output],{env:noNode});
+  assert.match(await readFile(join(output,'app.js'),'utf8'),/new-ts/);
+  await rm(join(root,'src/part.ts'));
+  await rm(join(root,'src/part.js'));
+  await writeFile(join(dir,'else.ts'),'export const value="external"');
+  await symlink(join(dir,'else.ts'),join(root,'src/part.ts'));
+  assert.throws(()=>warm(root,entry,noNode),/symlink|cannot resolve/);
+});

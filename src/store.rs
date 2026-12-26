@@ -124,9 +124,6 @@ fn connect(
         ")?;
     initialize(&tx)?;
     tx.commit()?;
-    if pool && std::env::var_os("LIVEPAGE_SYNC_FULL").is_none() {
-        db.execute_batch("PRAGMA synchronous=NORMAL;")?;
-    }
     Ok(Mutex::new(db))
 }
 
@@ -658,6 +655,22 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pool_defaults_to_full_sync() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Arc::new(Journal {
+            path: dir.path().join("pool.sqlite"),
+            pool: true,
+            connection: Default::default(),
+        });
+        let conn = lock(&db)?;
+        assert_eq!(
+            conn.query_row("PRAGMA synchronous", [], |row| row.get::<_, i64>(0))?,
+            2
+        );
+        Ok(())
+    }
+
     #[test]
     fn interrupted_first_batch_rolls_back_on_reopen() -> Result<()> {
         let temp = tempfile::tempdir()?;

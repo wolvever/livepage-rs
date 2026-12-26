@@ -12,6 +12,9 @@ import assert from 'node:assert/strict';
 
 const [root,source,heading,mode='native',outDir='dist']=process.argv.slice(2);
 const api=outDir==='--api';
+// Start Chrome alongside the first edit, just as an independent preview
+// client would. Keep the original blank-page-first trial for comparison.
+const parallel=process.argv.includes('--parallel');
 const immediate=outDir==='--immediate'||api;
 assert(['native','vite','react','vue','html','static','preview'].includes(mode));
 const bin=resolve(process.env.CARGO_TARGET_DIR??'target','release/livepage');
@@ -22,6 +25,7 @@ const vite=mode==='vite'||mode==='preview';
 const built=mode==='static'||mode==='preview';
 const file=empty?join(cwd,({html:'index.html',react:'App.tsx',vue:'App.vue'})[mode]):resolve(cwd,source);
 assert(!api||empty);
+assert(!parallel||empty&&immediate);
 let control,saved;
 async function post(path,data){
   const req=request(control.url+'v1/'+path,{method:'POST',headers:{authorization:'Bearer '+control.token,'content-type':'application/json'}});
@@ -41,25 +45,36 @@ if(!empty)assert.equal(original.split(heading).length,2);
 assert(!await stat(component).catch(()=>null));
 const now=()=>performance.now();
 const ms=start=>Number((now()-start).toFixed(2));
-const browser=await openBrowser('chrome');
-const page=await browser.newPage({viewport:{width:1280,height:720}});
-await page.route('**/*',r=>new URL(r.request().url()).hostname==='127.0.0.1'?r.continue():r.abort());
-let active;
-await page.exposeFunction('livepageMeasured',(text,frame)=>{
-  if(!active||active.label!==text)return;
-  if(!frame)active.dom??=ms(active.start);
-  else if(active.dom!=null)active.finish([active.dom,ms(active.start)]);
-});
-await page.addInitScript(()=>{
-  let last;
-  new MutationObserver(()=>{
-    const title=document.querySelector('h1')?.textContent.trim();
-    if(!title||title===last)return;
-    last=title;
-    window.livepageMeasured(title,false);
-    requestAnimationFrame(()=>requestAnimationFrame(()=>window.livepageMeasured(title,true)));
-  }).observe(document,{subtree:true,childList:true,characterData:true});
-});
+let active,browser,page;
+const report={mode,api,parallel};
+const browserStart=now();
+async function open(){
+  browser=await openBrowser('chrome');
+  page=await browser.newPage({viewport:{width:1280,height:720}});
+  await page.route('**/*',r=>new URL(r.request().url()).hostname==='127.0.0.1'?r.continue():r.abort());
+  await page.exposeFunction('livepageMeasured',(text,frame)=>{
+    if(!active||active.label!==text)return;
+    if(!frame)active.dom??=ms(active.start);
+    else if(active.dom!=null){
+      if(immediate)report.frameSignalMs=ms(start);
+      active.finish([active.dom,ms(active.start)]);
+    }
+  });
+  await page.addInitScript(()=>{
+    let last;
+    new MutationObserver(()=>{
+      const title=document.querySelector('h1')?.textContent.trim();
+      if(!title||title===last)return;
+      last=title;
+      window.livepageMeasured(title,false);
+      requestAnimationFrame(()=>requestAnimationFrame(()=>window.livepageMeasured(title,true)));
+    }).observe(document,{subtree:true,childList:true,characterData:true});
+  });
+  report.browser=browser.version();
+  report.blankPageMs=ms(browserStart);
+}
+const ready=open();
+if(!parallel)await ready;
 async function writeTitle(title,first){
   const code=mode==='html'?'<h1>'+title+'</h1>':mode==='vue'?'<template><h1>'+title+'</h1></template>':
     'export default function LivepageBenchTitle(){return <'+(empty?'h1':'span')+'>'+title+'</'+(empty?'h1':'span')+'>}';
@@ -77,9 +92,8 @@ async function writeTitle(title,first){
   if(empty&&immediate)saved=checkpoint(cwd).then(()=>report.launchToSaveMs=ms(start));
   if(!empty&&first)await writeFile(file,'import LivepageBenchTitle from "./LivepageBenchTitle";\n'+original.replace(heading,'<LivepageBenchTitle/>'));
 }
-const report={mode,browser:browser.version(),api};
 const cli=args=>JSON.parse(execFileSync(bin,[...args,'--json'],{cwd,encoding:'utf8',timeout:60000}));
-const start=now();
+const start=parallel?browserStart:now();
 const service=spawn(vite?join(cwd,'node_modules/.bin/vite'):bin,vite?
   [...(built?['preview','--outDir',outDir]:['dev']),'--host','127.0.0.1','--port','0']:
   api?['serve','.']:[...(built?['preview','--outDir',outDir]:['dev']),'--json'],
@@ -108,7 +122,10 @@ try{
   if(immediate&&!built){
     report.openAndEdit=await measure('LivepageTrial0',()=>Promise.all([
       writeTitle('LivepageTrial0',true).then(()=>report.launchToWriteMs=ms(start)),
-      page.goto(url,{waitUntil:'domcontentloaded'}).then(()=>report.launchToDocumentMs=ms(start))
+      ready.then(()=>{
+        report.navigateMs=ms(start);
+        return page.goto(url,{waitUntil:'domcontentloaded'});
+      }).then(()=>report.launchToDocumentMs=ms(start))
     ]));
     report.launchToFrames=ms(start);
     if(empty){
@@ -168,7 +185,7 @@ try{
   }
   console.log(JSON.stringify(report));
 } finally {
-  await browser.close();
+  await browser?.close();
   if(service.exitCode===null){
     const done=once(service,'exit');
     service.kill();await done;

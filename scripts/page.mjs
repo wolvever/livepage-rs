@@ -1,9 +1,12 @@
+import {once} from 'node:events';
 import {readFileSync} from 'node:fs';
 import {openBrowser} from './headless.mjs';
-const {url,query}=JSON.parse(readFileSync(0,'utf8'));
-const browser=await openBrowser(query.screenshot?'chrome':undefined);
-try{
-  const page=await browser.newPage({viewport:{width:1280,height:720}});
+const input=JSON.parse(readFileSync(0,'utf8'));
+const batch=Array.isArray(input);
+const jobs=batch?input:[input];
+const browser=await openBrowser(jobs.some(job=>job.query.screenshot)?'chrome':undefined);
+
+async function inspect(page,{url,query}){
   const errors=[];
   const record=text=>{if(errors.length<12)errors.push(text.slice(0,500))};
   page.on('pageerror',e=>record(e.message));
@@ -25,7 +28,18 @@ try{
   data.issues=[...new Set([...data.issues,...errors])];
   data.ok=!data.error&&!data.issues.length;
   data.browser=browser.version();
-  process.stdout.write(JSON.stringify(data));
+  return data;
+}
+
+// A new isolated context releases the previous app's heap and storage.
+// Write each result before opening the next app, including large screenshots.
+try{
+  for(const job of jobs){
+    const page=await browser.newPage({viewport:{width:1280,height:720}});
+    const result=await inspect(page,job);
+    if(batch)await page.close();
+    if(!process.stdout.write(JSON.stringify(result)+(batch?'\n':'')))await once(process.stdout,'drain');
+  }
 } finally {
   await browser.close();
 }

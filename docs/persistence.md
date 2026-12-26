@@ -1,5 +1,7 @@
 # Save, preview and memory measurements
 
+Historical results for `35e631a`. See the [new FULL default and scale results](scale.md).
+
 26 December 2026. The active editor met the 100 ms target. Launching a new Chrome profile on the same external SSD still caused slow first saves.
 
 ## Where the 600 ms went
@@ -55,7 +57,7 @@ The same read-only template served 1,000 WebSocket clients and **one** real Chro
 | API with FULL | 320 ms | 10.93 / 19.53 ms | 1.00 s | 353 ms |
 | Files with FULL | 553 ms | 14.97 / 26.67 ms | 1.16 s | 323 ms |
 
-The pool default is SQLite WAL with NORMAL synchronization, unchanged from the previous release. A host power failure can lose recent commits. Use `LIVEPAGE_SYNC_FULL=1` for full SQLite synchronization in the pool. Standalone projects always use FULL.
+The historical default rows used WAL with NORMAL synchronization. The FULL rows used the same setting that all pools now use.
 
 | Physical footprint in MiB | Idle service | After saves, service | Chrome | Combined | With Node driver | Combined with 1,000 drafts |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -70,7 +72,7 @@ The harness sums physical process footprints before taking medians. These sample
 
 ## Reproduction
 
-Run in the checkout with a release build, prepared browser dependencies and a disposable project. Supply a unique heading that appears once in the TSX file. Repeat each fresh command five times per entry and each pool command three times. Set `LIVEPAGE_SYNC_FULL=1` for the separate pool durability runs.
+Run in the checkout with a release build, prepared browser dependencies and a disposable project. Supply a unique heading that appears once in the TSX file. Repeat each fresh command five times per entry and each pool command three times. Current releases always use FULL.
 
 ```sh
 node scripts/bench-cold.mjs 5 --api

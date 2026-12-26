@@ -39,8 +39,10 @@ fn explicit(args: &[String]) -> Result<()> {
                 [arg] if arg == "--refresh" => cache::Usage::Refresh,
                 _ => bail!("livepage warm ROOT ENTRY [--refresh]"),
             };
-            let mut project =
-                project::Project::open(Path::new(root).canonicalize()?, entry.to_owned())?;
+            let mut project = project::Project::for_build(
+                Path::new(root).canonicalize()?,
+                Some(entry.to_owned()),
+            )?;
             println!("{}", serde_json::to_string(&project.warm(usage)?)?);
             Ok(())
         }
@@ -57,15 +59,21 @@ fn explicit(args: &[String]) -> Result<()> {
             store::Storage::Local,
         ),
         [command, root, entry, out, mode] if command == "build" => {
-            let mut project =
-                project::Project::open(Path::new(root).canonicalize()?, entry.to_owned())?;
+            let root = Path::new(root).canonicalize()?;
+            let mut project = if matches!(mode.as_str(), "vite" | "web") {
+                project::Project::open(root, entry.to_owned())?
+            } else {
+                project::Project::for_build(root, Some(entry.to_owned()))?
+            };
             project.render()?;
             let release = project.output(0, mode)?;
             release.write(Path::new(out))
         }
         [command, root, entry, out] if matches!(command.as_str(), "build" | "browser") => {
-            let mut project =
-                project::Project::open(Path::new(root).canonicalize()?, entry.to_owned())?;
+            let mut project = project::Project::for_build(
+                Path::new(root).canonicalize()?,
+                Some(entry.to_owned()),
+            )?;
             project.export(
                 Path::new(out),
                 if command == "browser" {

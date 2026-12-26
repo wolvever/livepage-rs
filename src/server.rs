@@ -54,22 +54,25 @@ struct Template {
     files: once_cell::sync::OnceCell<files::Hub>,
 }
 
+const SOCKET: &str = include_str!("../web/socket.js");
+
 fn client() -> String {
-    format!("{RUNTIME}\n{CLIENT}\n{}", include_str!("../web/socket.js"))
+    format!("{RUNTIME}\n{CLIENT}\nlet first;\n{SOCKET}")
 }
 
 // Emit the initial factories as normal JavaScript once. Chrome can parse them lazily.
 // The existing JSON snapshot remains available to protocol clients.
-fn bootstrap(entry: &str, frame: &Frame) -> Result<Bytes> {
+fn bootstrap(frame: &Frame) -> Result<Bytes> {
     use std::fmt::Write;
-    let mut js = client();
-    let metadata = json!({"entry":entry,"revision":0,"env":environment(),"css":frame.css});
-    writeln!(js, "\ninitialFrame={metadata}; initialFrame.changes={{}};")?;
+    let mut js = format!("{RUNTIME}\n{CLIENT}\n");
+    let metadata = json!({"entry":frame.entry,"revision":frame.revision,"incomplete":frame.incomplete,
+            "env":environment(),"css":frame.css});
+    writeln!(js, "let first={metadata}; first.changes={{}};")?;
     for (path, patch) in frame.view.delta(None) {
         if let Some(unit) = patch {
             writeln!(
                 js,
-                "initialFrame.changes[{}]={{shape:{},links:{},factory(require,exports,__env){{\n{}\n}}}};",
+                "first.changes[{}]={{shape:{},links:{},factory(require,exports,__env){{\n{}\n}}}};",
                 serde_json::to_string(path)?,
                 serde_json::to_string(unit.shape)?,
                 serde_json::to_string(&unit.links)?,
@@ -77,29 +80,28 @@ fn bootstrap(entry: &str, frame: &Frame) -> Result<Bytes> {
             )?;
         }
     }
+    js.push_str(SOCKET);
     Ok(Bytes::from(js))
 }
 
 fn client_script(app: &App) -> Bytes {
-    if let Some(template) = &app.template {
-        let latest = app.latest.borrow();
-        if let Some(frame) = latest
-            .as_ref()
-            .filter(|f| f.revision == 0 && f.site.is_none())
-        {
-            return template
-                .script
-                .get_or_init(|| match bootstrap(&app.entry, frame) {
-                    Ok(script) => script,
-                    Err(e) => {
-                        eprintln!("initial script: {e}");
-                        Bytes::from(client())
-                    }
-                })
-                .clone();
+    let frame = app.latest.borrow().clone();
+    let Some(frame) = frame.filter(|f| f.site.is_none()) else {
+        return Bytes::from(client());
+    };
+    let build = || match bootstrap(&frame) {
+        Ok(script) => script,
+        Err(e) => {
+            eprintln!("initial script: {e}");
+            Bytes::from(client())
         }
+    };
+    if let Some(template) = &app.template
+        && frame.revision == 0
+    {
+        return template.script.get_or_init(build).clone();
     }
-    Bytes::from(client())
+    build()
 }
 
 struct App {
@@ -378,6 +380,14 @@ impl App {
                     continue;
                 }
                 let text = fs::read_to_string(&path)?;
+                // A slow editor can yield between creating its first entry
+                // and writing the bytes. Wait for the write notification.
+                if project.waiting
+                    && text.is_empty()
+                    && crate::project::detect(|entry| entry == name).is_some()
+                {
+                    continue;
+                }
                 if !workspace.watch_echo(name, Some(&text))
                     && draft.text(name).as_deref() != Some(&text)
                 {

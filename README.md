@@ -15,7 +15,7 @@ Edit a React, Vue, DOM or HTML page as a stream of source changes. Completed age
 
 **Use trusted code only.** This runs the app in its own top-level page. It provides no execution isolation. Use a separate origin and an isolated process or VM for untrusted projects. Dependency resolution and Tailwind configuration run local code. The editor needs dynamic JavaScript evaluation. Browser exports include source files.
 
-See the [complete API, CLI and framework reference](docs/reference.md) for supported builds, previews and visual edits. See [persistence benchmarks](docs/persistence.md) for timing, memory and recovery tests.
+See the [complete API, CLI and framework reference](docs/reference.md) for supported builds, previews and visual edits. See [large checkouts and FULL sync](docs/scale.md) for build, preview, memory and recovery results.
 
 ## Attach a browser
 
@@ -66,7 +66,7 @@ Use the Vue component path, such as `src/App.vue`, for a Vue starter. The first 
 
 Use `pool` below to share one template across workspaces. For a separate standalone installation, include the hidden `.livepage-cache/` directory in the trusted template archive. A normal Git clone omits it. Keep the same relative source paths, tool versions, dependency manifests and lockfile. The cache contains executable project and dependency code. Keep it private to the project. Do not accept snapshots from untrusted sources.
 
-- Each entry has one snapshot of its reachable modules. Startup still reads source files, checks their contents and resolves imports again. Changed files compile individually. New imports load on demand. Counts include stylesheets.
+- Each entry has one snapshot of its reachable modules. Native disk builds and warmup read the entry and follow its imports. They check file contents and resolve imports again. Unrelated source files stay on disk. HTML and editable sessions still scan their source tree. Changed files compile individually. New imports load on demand. Counts include stylesheets.
 - Reuse of the npm bundle requires the same imported symbols and a frozen install. Without a lockfile, only source transforms persist. After editing installed packages or linked dependencies outside the lockfile, delete `.livepage-cache/` and restart.
 - A prepared template includes CSS and a rule index from the installed Tailwind 3 compiler. JSX text edits reuse CSS. Common utilities and supported pixel lengths can update in Rust. Other changes use Tailwind. See [what the cache covers](docs/inspection.md#prepare-the-template).
 - The cache stores the initial disk revision. The server saves completed edits separately. A restart checks saved files. A failed compile leaves the previous snapshot intact. On a missing or damaged snapshot the next successful build replaces it atomically. Normal previews and builds can run without a writable cache. Explicit `warm` reports write errors. Snapshots are limited to 32 MiB per entry.
@@ -106,6 +106,7 @@ curl -fsS -X POST -H "Authorization: Bearer $ADMIN_TOKEN" \
 The default database is in `.livepage-workspaces` beside the template directory. Set `LIVEPAGE_STORE` to a writable directory if the parent is also read-only. Keep the path, entry and template source fixed to reopen the same history. Changes to the template source select a different database. See [workspace storage and recovery](docs/workspaces.md).
 
 - The pool reads sources and validates the snapshot once at startup. It builds missing output once in memory. It never writes the cache. Each new workspace starts at revision zero and shares the initial sources, compiled modules, npm bundle, CSS and first preview frame. Edits and deletions stay in that workspace. New imports can compile additional files.
+- Each pool uses one embedded SQLite database with WAL and FULL synchronization. See [why SQLite](docs/workspaces.md#why-sqlite).
 - By default a workspace needs no private directory. Supply `files` at creation or call the `files` tool to edit selected files directly. One watcher serves all these directories. All workspaces share the same public `VITE_*` values and one on-demand Node helper. Restart the pool to change the template. Restarting drops unsaved drafts.
 - Startup checks the Tailwind config, lockfile, source and stylesheet inputs. This applies to pools, local previews and exports. If the config reads other files or environment values, run `warm ROOT ENTRY --refresh` when they change. Restart the server after refreshing.
 - Each workspace uses a loopback port so browser routes can start at `/`. Allow enough file descriptors for one listener per workspace plus live connections. The preview URL and assets are readable by local clients. Tokens protect administration and agent operations. Use one trust boundary per pool.
@@ -192,7 +193,7 @@ curl -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
 - `GET /state` returns the draft revision, last saved checkpoint (`savedRevision`), last successful viewer receipt (`displayed`), active client count and latest error. A receipt means a synchronous mount completed. It does not measure display hardware or later network activity.
 - `POST /edit` accepts a batch of replacements, deletions (`null`) or appends. The temporary `tail` completes unfinished syntax for a preview. The next append discards the old tail. A conflict returns HTTP 409 without changing the draft. A syntax error advances the draft and leaves the prior page visible. Inspect `error` and use the returned revision for the next edit.
 - `POST /build` returns a JSON map of static files for the requested revision. It rejects stale revisions, syntax errors and unfinished tails. It does not wait for a viewer or check runtime behavior. Check the viewer receipt first if you need visual confirmation.
-- Completed edits update disk in `serve` and a private overlay in `pool`. Set `draft:true` to defer a valid intermediate edit. Use a temporary tail while streaming incomplete syntax. The CLI build reads disk. The limit is 4,096 files and 4 MiB of source. Send one batch per revision and await the response.
+- Completed edits update disk in `serve` and a private overlay in `pool`. Set `draft:true` to defer a valid intermediate edit. Use a temporary tail while streaming incomplete syntax. The CLI build reads disk. The limit is 4,096 files and 4 MiB of source per editable snapshot or active native build graph. Send one batch per revision and await the response.
 
 ## Browser-only editing
 
