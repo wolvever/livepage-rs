@@ -16,7 +16,7 @@ use swc_core::{
             Expr, Ident, ImportDecl, ImportSpecifier, JSXText, MemberProp, MetaPropKind,
             ModuleDecl, ModuleItem, Program, Str, TplElement,
         },
-        codegen::to_code,
+        codegen::{Config, Emitter, Node, text_writer::JsWriter},
         parser::{Syntax, TsSyntax, parse_file_as_module},
         transforms::{
             base::{
@@ -139,7 +139,7 @@ pub fn compile(name: &str, source: &str) -> Result<Unit> {
                         ..Default::default()
                     };
                     program.mutate(react(
-                        cm,
+                        cm.clone(),
                         None::<SingleThreadedComments>,
                         options,
                         None,
@@ -203,7 +203,15 @@ pub fn compile(name: &str, source: &str) -> Result<Unit> {
         })
     });
     ensure!(!handler.has_errors(), "{name}: invalid JSX or module");
-    unit.code = to_code(&program);
+    // Emit compact JS once. Both the patch stream and static builds reuse it.
+    let mut bytes = Vec::with_capacity(source.len());
+    program.emit_with(&mut Emitter {
+        cfg: Config::default().with_minify(true),
+        cm: cm.clone(),
+        comments: None,
+        wr: JsWriter::new(cm, "\n", &mut bytes, None),
+    })?;
+    unit.code = String::from_utf8(bytes)?;
     Ok(unit)
 }
 

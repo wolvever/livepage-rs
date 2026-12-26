@@ -1,5 +1,8 @@
 // Keep file writes in the CLI. The preview server returns a single immutable archive.
-use crate::{project::Project, release::Release};
+use crate::{
+    project::{Project, ViteConfig},
+    release::Release,
+};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -27,8 +30,21 @@ pub fn archive(project: &mut Project, options: &Value) -> Result<Vec<u8>> {
         format!("{base}/")
     };
     let rev = project.graph.draft.revision;
-    if options["vite"] == true {
-        return project.vite_release(&base)?.archive();
+    if options["vite"] == true || options["web"] == true {
+        ensure!(
+            options["vite"] != true || options["web"] != true,
+            "choose web or vite"
+        );
+        return project
+            .vite_release(
+                &base,
+                if options["web"] == true {
+                    ViteConfig::Web
+                } else {
+                    ViteConfig::Project
+                },
+            )?
+            .archive();
     }
     let output = project.output(rev, "client")?;
     let native = project.frame.as_ref().is_some_and(|f| f.site.is_none());

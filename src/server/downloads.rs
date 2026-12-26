@@ -76,8 +76,9 @@ pub(super) async fn download(
     Extension(app): Extension<Shared>,
     Path((key, base)): Path<(String, u64)>,
     uri: Uri,
+    session: Option<Extension<access::SessionKey>>,
 ) -> Response {
-    if key != app.viewer {
+    if session.as_ref().map_or(key != app.viewer, |s| s.id != key) {
         return StatusCode::NOT_FOUND.into_response();
     }
     let result = tokio::task::spawn_blocking(move || {

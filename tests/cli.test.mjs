@@ -181,3 +181,44 @@ test('blank dev starts without a journal sync and checkpoints the first disk edi
   run(blank,'daemon');
   assert.equal(raw(blank,'state').savedRevision,1);
 });
+
+test('web build uses fixed settings and does not evaluate project Vite config',async t=>{
+  const {app}=await setup(t);
+  await writeFile(join(app,'index.html'),'<h1>Disk</h1>');
+  await writeFile(join(app,'vite.config.js'),'throw Error("unexpected config")');
+  await mkdir(join(app,'node_modules/vite'),{recursive:true});
+  await writeFile(join(app,'node_modules/vite/index.js'),`
+    exports.build=async cfg=>{
+      if(cfg.configFile!==false||cfg.build.target!=='es2022'||!cfg.resolve.alias['@'].endsWith('/src'))throw Error('unexpected web config');
+      return {output:[{type:'asset',fileName:'index.html',source:cfg.plugins[0].transformIndexHtml.handler('')}]};
+    };`);
+  run(app,'build','--web');
+  assert.match(await readFile(join(app,'dist/index.html'),'utf8'),/Disk/);
+  assert.match(fail(app,'build','--web','--vite'),/choose/);
+  run(app,'daemon');
+  run(app,'edit','index.html','Disk','Updated');
+  run(app,'build','--web');
+  assert.match(await readFile(join(app,'dist/index.html'),'utf8'),/Updated/);
+});
+
+test('platform builds use installed tools or explicit project scripts and require output',async t=>{
+  const {app}=await setup(t);
+  await writeFile(join(app,'package.json'),JSON.stringify({scripts:{
+    'build:cocos':'node build.cjs','build:native':'node build.cjs','build:ios':'node -e "process.exit(0)"'
+  }}));
+  await writeFile(join(app,'build.cjs'),`
+    const fs=require('node:fs'),p=process.env.LIVEPAGE_OUT_DIR;
+    fs.mkdirSync(p,{recursive:true});
+    fs.writeFileSync(p+'/bundle',process.argv.slice(2).join(' ')||process.env.LIVEPAGE_TARGET);
+  `);
+  await mkdir(join(app,'node_modules/.bin'),{recursive:true});
+  for(const cmd of ['expo','taro'])await writeFile(join(app,'node_modules/.bin',cmd),'#!/bin/sh\nnode build.cjs "$@"\n',{mode:0o755});
+  for(const [target,prefix] of [['cocos','cocos'],['native','native'],['expo-android','export --platform android'],['taro-h5','build --type h5']]){
+    const out=target==='taro-h5'?'dist':target;
+    const info=raw(app,'build','--target',target,'--outDir',out);
+    assert.equal(info.target,target);
+    assert((await readFile(join(app,out,'bundle'),'utf8')).startsWith(prefix));
+  }
+  assert.match(fail(app,'build','--target','ios','--outDir','ios'),/no artifacts/);
+  assert.match(fail(app,'build','--target','other'),/unknown build target/);
+});

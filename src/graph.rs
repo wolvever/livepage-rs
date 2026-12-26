@@ -31,7 +31,7 @@ impl Snapshot {
             let links = self.links.get(path);
             if previous.is_some_and(|prev| {
                 prev.modules.get(path).is_some_and(|u| Arc::ptr_eq(unit, u))
-                    && links == prev.links.get(path)
+                    && (Arc::ptr_eq(&self.links, &prev.links) || links == prev.links.get(path))
             }) {
                 continue;
             }
@@ -63,6 +63,7 @@ pub struct Graph {
     pub draft: Draft,
     shared: Arc<BTreeMap<String, Arc<Unit>>>,
     cache: BTreeMap<String, Arc<Unit>>,
+    single: Option<String>,
 }
 
 impl Graph {
@@ -72,6 +73,7 @@ impl Graph {
             draft: Draft::default(),
             shared: Arc::default(),
             cache: BTreeMap::new(),
+            single: None,
         }
     }
 
@@ -115,6 +117,10 @@ impl Graph {
 
     pub fn apply(&mut self, edit: &Edit) -> Result<()> {
         self.draft.apply(edit)?;
+        self.single = match edit.changes.first_key_value() {
+            Some((key, Some(_))) if edit.changes.len() == 1 => Some(key.to_owned()),
+            _ => None,
+        };
         for key in edit.changes.keys() {
             self.cache.remove(key);
         }
@@ -161,6 +167,69 @@ impl Graph {
         bail!("{path}: cannot resolve {spec}")
     }
 
+    fn unit(
+        &mut self,
+        path: &str,
+        sfc: &mut impl FnMut(&str, &str) -> Result<Sfc>,
+    ) -> Result<Arc<Unit>> {
+        Ok(if let Some(unit) = self.cached(path) {
+            Arc::clone(unit)
+        } else {
+            let Some(text) = self.draft.text(path) else {
+                bail!("missing {path}")
+            };
+            let mut unit = if path.ends_with(".vue") {
+                let Sfc { code, css } = sfc(path, &text)?;
+                Unit {
+                    css,
+                    ..compile(path, &code)?
+                }
+            } else if path.ends_with(".css") {
+                Unit {
+                    css: text.into_owned(),
+                    ..Unit::default()
+                }
+            } else {
+                compile(path, &text)?
+            };
+            if let Some(base) = self.shared.get(path)
+                && base.tokens == unit.tokens
+            {
+                unit.tokens = Arc::clone(&base.tokens);
+            }
+            let unit = Arc::new(unit);
+            self.cache.insert(path.to_owned(), Arc::clone(&unit));
+            unit
+        })
+    }
+
+    // A single existing module with unchanged imports and CSS cannot alter
+    // resolution, the npm bundle, or stylesheet order. Reuse that snapshot.
+    pub fn render_next(
+        &mut self,
+        previous: Option<(&Snapshot, u64)>,
+        mut sfc: impl FnMut(&str, &str) -> Result<Sfc>,
+    ) -> Result<Snapshot> {
+        if let Some((prev, base)) = previous
+            && base.checked_add(1) == Some(self.draft.revision)
+            && let Some(path) = self.single.take()
+            && let Some(old) = prev.modules.get(&path)
+        {
+            let new = self.unit(&path, &mut sfc)?;
+            if old.imports == new.imports && old.css == new.css {
+                let mut modules = prev.modules.clone();
+                modules.insert(path, new);
+                return Ok(Snapshot {
+                    modules,
+                    packages: Arc::clone(&prev.packages),
+                    links: Arc::clone(&prev.links),
+                    css: Arc::clone(&prev.css),
+                });
+            }
+        }
+        self.render(sfc)
+    }
+
     pub fn render(&mut self, mut sfc: impl FnMut(&str, &str) -> Result<Sfc>) -> Result<Snapshot> {
         let mut modules = BTreeMap::new();
         let mut links = BTreeMap::<String, BTreeMap<String, String>>::new();
@@ -171,35 +240,7 @@ impl Graph {
             if modules.contains_key(&path) {
                 continue;
             }
-            let unit = if let Some(unit) = self.cached(&path) {
-                Arc::clone(unit)
-            } else {
-                let Some(text) = self.draft.text(&path) else {
-                    bail!("missing {path}")
-                };
-                let mut unit = if path.ends_with(".vue") {
-                    let Sfc { code, css } = sfc(&path, &text)?;
-                    Unit {
-                        css,
-                        ..compile(&path, &code)?
-                    }
-                } else if path.ends_with(".css") {
-                    Unit {
-                        css: text.into_owned(),
-                        ..Unit::default()
-                    }
-                } else {
-                    compile(&path, &text)?
-                };
-                if let Some(base) = self.shared.get(&path)
-                    && base.tokens == unit.tokens
-                {
-                    unit.tokens = Arc::clone(&base.tokens);
-                }
-                let unit = Arc::new(unit);
-                self.cache.insert(path.to_owned(), Arc::clone(&unit));
-                unit
-            };
+            let unit = self.unit(&path, &mut sfc)?;
             if !unit.css.is_empty() {
                 css.push_str(&unit.css);
                 css.push('\n');

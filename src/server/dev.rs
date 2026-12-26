@@ -3,11 +3,17 @@ use super::*;
 use anyhow::{Context, ensure};
 use std::path::PathBuf;
 
-struct SessionFile(PathBuf);
+struct SessionFile {
+    path: PathBuf,
+    #[cfg(unix)]
+    _lock: fs::File,
+}
 
 impl Drop for SessionFile {
     fn drop(&mut self) {
-        if let Err(e) = fs::remove_file(&self.0) {
+        if let Err(e) = fs::remove_file(&self.path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
             eprintln!("session cleanup: {e}");
         }
     }
@@ -21,7 +27,7 @@ fn open(
     std::net::TcpListener,
     Shared,
     notify::RecommendedWatcher,
-    SessionFile,
+    Arc<SessionFile>,
     Value,
 )> {
     let listener = std::net::TcpListener::bind(("127.0.0.1", port))
@@ -38,7 +44,20 @@ fn open(
     let dir = source_root(&root, &project.graph.entry);
     let state = root.join(".livepage");
     ensure!(!state.is_symlink(), "symlinked session directory");
-    fs::create_dir_all(&state)?;
+    // Lock the directory before handing out the URL. Two launches cannot
+    // both register a session while the first empty project is starting.
+    #[cfg(unix)]
+    let lease = {
+        let directory = fs::File::open(&root)?;
+        directory
+            .try_lock()
+            .context("already running, use livepage preview or livepage stop")?;
+        directory
+    };
+    let early = cfg!(unix)
+        && project.waiting
+        && !state.exists()
+        && std::env::var_os("LIVEPAGE_DAEMON").is_none();
     let file = state.join("session.json");
     if file.exists()
         && crate::agent::Client::local(&root)
@@ -50,21 +69,54 @@ fn open(
     let (workspace, error) = super::local(project, storage)?;
     let app = App::new(workspace, host.clone(), &secret, None, error)?;
     let watcher = files::local(&app, if dir.is_dir() { &dir } else { &root })?;
-    let mut tmp = tempfile::NamedTempFile::new_in(&state)?;
-    serde_json::to_writer(
-        &mut tmp,
-        &json!({"url":format!("http://{host}/"),"token":secret}),
-    )?;
-    if !state.join(".gitignore").exists() {
-        use std::io::Write;
-        fs::File::create_new(state.join(".gitignore"))?.write_all(b"*\n")?;
+    let session = Arc::new(SessionFile {
+        path: file,
+        #[cfg(unix)]
+        _lock: lease,
+    });
+    let guard = Arc::clone(&session);
+    let register = move || -> Result<()> {
+        fs::create_dir_all(&state)?;
+        ensure!(!state.is_symlink(), "symlinked session directory");
+        let mut tmp = tempfile::NamedTempFile::new_in(&state)?;
+        serde_json::to_writer(
+            &mut tmp,
+            &json!({"url":format!("http://{host}/"),"token":secret}),
+        )?;
+        if !state.join(".gitignore").exists() {
+            use std::io::Write;
+            fs::File::create_new(state.join(".gitignore"))?.write_all(b"*\n")?;
+        }
+        tmp.persist(&guard.path)?;
+        Ok(())
+    };
+    if early {
+        let closed = app.closed.clone();
+        let mut first = app.latest.subscribe();
+        tokio::spawn(async move {
+            // Give the editor's first write priority over metadata on slow disks.
+            // No source yet? Register in time for CLI discovery anyway.
+            if first.borrow().is_none() {
+                tokio::select! {
+                    _=first.changed()=>{},
+                    ()=tokio::time::sleep(Duration::from_millis(120))=>{}
+                }
+            }
+            match tokio::task::spawn_blocking(register).await {
+                Ok(Ok(())) => return,
+                Ok(Err(err)) => eprintln!("cannot register session: {err}"),
+                Err(err) => eprintln!("session task: {err}"),
+            }
+            closed.send_replace(true);
+        });
+    } else {
+        register()?;
     }
-    tmp.persist(&file)?;
     let status = app.status();
     let info = json!({"root":root,"pid":std::process::id(),"url":app.preview_url(),
         "entry":app.entry,"waiting":status.waiting,"error":status.error});
     drop(status);
-    Ok((listener, app, watcher, SessionFile(file), info))
+    Ok((listener, app, watcher, session, info))
 }
 
 async fn stop(Extension(app): Extension<Shared>, headers: HeaderMap) -> Response {

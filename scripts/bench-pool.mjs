@@ -13,6 +13,7 @@ import {memory, physical} from './memory.mjs';
 
 const [root, entry, path, heading, count = '1000', mode] = process.argv.slice(2);
 const direct=mode==='--files';
+const v1=!process.argv.includes('--legacy');
 const n = Number(count);
 const concurrency = Math.min(n, 16);
 const source = await readFile(resolve(root, path), 'utf8');
@@ -20,7 +21,7 @@ assert.equal(source.split(heading).length, 2);
 const bin = resolve(process.env.CARGO_TARGET_DIR ?? 'target', 'release/livepage');
 const now = () => performance.now();
 const round = value => Math.round(value * 1000) / 1000;
-const report = {direct,n, concurrency, node:process.version, sourceBytes:Buffer.byteLength(source)};
+const report = {v1,direct,n, concurrency, node:process.version, sourceBytes:Buffer.byteLength(source)};
 // Same phase boundaries for wall time and process CPU. The load generator
 // is measured separately, including HTTP and WebSocket verification.
 function checkpoint(pool,browser){
@@ -64,7 +65,7 @@ async function api(workspace, route, method = 'GET', body) {
     authorization:'Bearer ' + workspace.token, 'content-type':'application/json',
   };
   // Reuse the control connection. Avoid retaining an HTTP pool for each origin.
-  const req = request(workspace.url + route, {method, headers, agent:workspace.id ? false : undefined});
+  const req = request(workspace.url + (v1 && route!=='template.json'?'v1/':'') + route, {method, headers, agent:workspace.id ? false : undefined});
   const reply = once(req, 'response');
   req.end(body && JSON.stringify(body));
   const [res] = await reply;

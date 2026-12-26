@@ -131,3 +131,39 @@ fn frozen_graph_shares_sources_and_units_but_not_edits() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn reuse_resolution_only_for_single_existing_module_with_stable_imports() -> anyhow::Result<()> {
+    let mut graph = livepage_rs::Graph::new("App.tsx".into());
+    let mut apply = |base, changes: serde_json::Value, prior: Option<&livepage_rs::Snapshot>| {
+        graph.apply(&serde_json::from_value(
+            serde_json::json!({"base":base,"changes":changes}),
+        )?)?;
+        graph.render_next(prior.map(|s| (s, base)), |_, _| unreachable!())
+    };
+    let initial = apply(
+        0,
+        serde_json::json!({"App.tsx":"import n from './n'; export default ()=><h1>{n}</h1>", "n.ts":"export default 1"}),
+        None,
+    )?;
+    let edited = apply(
+        1,
+        serde_json::json!({"n.ts":"export default 2"}),
+        Some(&initial),
+    )?;
+    assert!(std::sync::Arc::ptr_eq(&initial.links, &edited.links));
+    assert_eq!(edited.delta(Some(&initial)).len(), 1);
+    let shadow = apply(
+        2,
+        serde_json::json!({"n.tsx":"export default 3"}),
+        Some(&edited),
+    )?;
+    assert!(shadow.modules.contains_key("n.tsx"));
+    let changed = apply(
+        3,
+        serde_json::json!({"App.tsx":"export default ()=><h1/>"}),
+        Some(&shadow),
+    )?;
+    assert_eq!(changed.modules.len(), 1);
+    Ok(())
+}

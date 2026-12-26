@@ -49,7 +49,9 @@ pub fn open(project: &Project, storage: Storage) -> Result<Database> {
             }
         });
     ensure!(!dir.is_symlink(), "symlinked storage directory");
-    fs::create_dir_all(&dir)?;
+    if storage != Storage::Auto {
+        fs::create_dir_all(&dir)?;
+    }
     let mut hash = blake3::Hasher::new();
     hash.update(root.as_os_str().as_encoded_bytes())
         .update(&[u8::from(pool)])
@@ -93,6 +95,10 @@ fn connect(journal: &Journal) -> Result<Mutex<Connection>> {
     let path = &journal.path;
     let pool = journal.pool;
     ensure!(!path.is_symlink(), "symlinked storage file");
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+        ensure!(!dir.is_symlink(), "symlinked storage directory");
+    }
     let db = Connection::open(path)?;
     if !pool {
         db.execute_batch("PRAGMA locking_mode=EXCLUSIVE;")?;
@@ -119,11 +125,9 @@ pub fn lock(db: &Database) -> Result<std::sync::MutexGuard<'_, Connection>> {
 }
 
 fn head(db: &Connection, id: &str) -> Result<u64> {
-    Ok(db.query_row(
-        "SELECT coalesce(max(rev),0) FROM versions WHERE id=?",
-        [id],
-        |row| row.get(0),
-    )?)
+    Ok(db
+        .prepare_cached("SELECT coalesce(max(rev),0) FROM versions WHERE id=?")?
+        .query_row([id], |row| row.get(0))?)
 }
 
 // A stored span always refers to the immutable template, never a previous edit.
@@ -543,10 +547,8 @@ impl Workspace {
                 head(&tx, &self.id)? == self.saved,
                 "workspace changed in another process"
             );
-            tx.execute(
-                "INSERT INTO versions VALUES(?,?,?,?)",
-                params![self.id, revision, patch, prior],
-            )?;
+            tx.prepare_cached("INSERT INTO versions VALUES(?,?,?,?)")?
+                .execute(params![self.id, revision, patch, prior])?;
             if disk {
                 tx.execute("DELETE FROM recovery WHERE id=?", [&self.id])?;
             }

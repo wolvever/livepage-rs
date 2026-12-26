@@ -1,5 +1,12 @@
-const socket = new WebSocket('ws://' + location.host + (globalThis.__packages?'/events':'/events?runtime'));
-const viewer = new URLSearchParams(location.search).get('preview');
+const params = new URLSearchParams(location.search);
+const paired = params.get('paired');
+const viewer = paired || params.get('preview');
+const channel = (location.protocol==='https:'?'wss://':'ws://') + location.host;
+const dataNode=document.getElementById('lp-first');
+let first=dataNode&&JSON.parse(dataNode.textContent);
+if(dataNode){dataNode.textContent='';dataNode.remove()}
+const query = [first?'seen='+first.revision:'',globalThis.__packages?'':'runtime',paired?'paired='+encodeURIComponent(paired):''].filter(Boolean);
+const socket = new WebSocket(channel+'/events'+(query.length?'?'+query.join('&'):''));
 let bar, download;
 if (viewer) {
   const host = document.createElement('div');
@@ -21,9 +28,19 @@ if (viewer) {
 let preview, initialFrame;
 socket.onmessage = async ({data}) => {
   const message = JSON.parse(data);
+  if(first){
+    if(message.received!==first.revision)return location.reload();
+    first=null;
+    socket.send(await initialReceipt);
+    return;
+  }
   const frame = message.template ? initialFrame ?? await (await fetch('/template.json')).json() : message;
   initialFrame = null;
   if (frame.reload) return location.reload();
+  const receipt=await display(frame);
+  if(receipt)socket.send(receipt);
+};
+async function display(frame){
   if (!globalThis.__packages) {
     if (frame.site) globalThis.__packages={};
     else if(frame.runtime){
@@ -56,15 +73,15 @@ socket.onmessage = async ({data}) => {
     download.href = '/download/' + encodeURIComponent(viewer) + '/' + frame.revision;
   }
   if(!error)mounted=frame.revision;
-  socket.send(JSON.stringify({revision:frame.revision, error, heading}));
-};
+  return JSON.stringify({revision:frame.revision, error, heading});
+}
 
 // The write credential stays outside the page. Only an explicit preview opens this channel.
 let mounted, mappedRevision, selected, attempted;
 const issues=[];
 if(viewer){
-  const id=crypto.randomUUID();
-  const actions=new WebSocket('ws://'+location.host+'/actions/'+encodeURIComponent(viewer)+'/'+id);
+  const id=paired||crypto.randomUUID();
+  const actions=new WebSocket(channel+'/actions/'+encodeURIComponent(viewer)+'/'+id);
   const record=text=>{if(issues.length===8)issues.shift();issues.push(String(text).slice(0,500))};
   addEventListener('error',e=>record(e.message));
   addEventListener('unhandledrejection',e=>record(e.reason));
@@ -72,12 +89,22 @@ if(viewer){
   button.textContent='Select';
   button.style.cssText='font:inherit;color:white;background:none;border:1px solid #789;border-radius:6px;padding:4px 10px;cursor:pointer';
   bar.after(button);
+  if(paired){
+    const disconnect=document.createElement('button');
+    disconnect.textContent='Disconnect agent';
+    disconnect.onclick=async()=>{
+      const response=await fetch('/v1/connect',{method:'DELETE',body:paired});
+      if(response.ok){disconnect.remove();actions.close();socket.close()}
+    };
+    button.after(disconnect);
+  }
   const doc=()=>document.querySelector('iframe[data-livepage]')?.contentDocument??document;
+  const route=()=>doc().location.href==='about:srcdoc'?site.dataset.path:doc().location.pathname;
   const previousError=console.error;
   console.error=(...args)=>{record(args.map(String).join(' '));previousError.apply(console,args)};
   globalThis.livepageInspect=(query={})=>{
     const root=doc();
-    const result={revision:attempted,displayed:mounted,route:root.location.pathname,title:root.title,issues:[...issues]};
+    const result={revision:attempted,displayed:mounted,route:route(),title:root.title,issues:[...issues]};
     try{
       if(query.route && query.route!==result.route)throw Error('Wrong route');
       if(attempted!==mounted)throw Error('Render failed');
@@ -99,7 +126,7 @@ if(viewer){
   };
   async function mark(){
     if(mappedRevision===mounted)return;
-    const r=await fetch('/mapped/'+encodeURIComponent(viewer)+'/'+mounted+(site?'?'+site.contentWindow.location.pathname.slice(6):''));
+    const r=await fetch('/mapped/'+encodeURIComponent(viewer)+'/'+mounted+(site?'?'+route().slice(6):''));
     if(!r.ok)throw Error(await r.text());
     const patch=await r.json();
     if(patch.revision!==mounted)throw Error('View changed');
@@ -127,7 +154,7 @@ if(viewer){
         e.preventDefault();e.stopImmediatePropagation();
         try{
           if(rev!==mounted)throw Error('View changed');
-          selected={...anchor(e.target),base:rev};
+          selected={...anchor(e.target.closest('[data-lp-source]')),base:rev};
           bar.textContent=e.target.tagName.toLowerCase()+' selected';
         }catch(err){bar.textContent=err.message;}
         button.disabled=false;
@@ -136,7 +163,6 @@ if(viewer){
   };
   actions.onmessage=async({data})=>{
     const q=JSON.parse(data);
-    const route=()=>doc().location.pathname;
     const send=result=>actions.send(JSON.stringify({viewer:id,revision:mounted,route:route(),issues,...result}));
     try{
       if(q.action==='page'){
@@ -184,7 +210,12 @@ async function showSite(frame){
   if(!lastHTML){
     // Let the browser load the document once. Keep its initial structure for
     // the same incremental comparison used by further edits.
-    await new Promise(resolve=>{site.onload=resolve;site.src=url;});
+    site.dataset.path=url;
+    await new Promise(resolve=>{
+      site.onload=resolve;
+      if(frame.document)site.srcdoc=frame.document;
+      else site.src=url;
+    });
     lastHTML=site.contentDocument.cloneNode(true);
     return;
   }
@@ -216,5 +247,8 @@ async function showSite(frame){
     }
     return;
   }
-  await new Promise(resolve=>{site.onload=resolve;site.src=url;});
+  await new Promise(resolve=>{site.onload=resolve;site.src=url;site.removeAttribute('srcdoc')});
 }
+
+// A small initial frame can mount while the socket connects.
+const initialReceipt=first&&display(first);

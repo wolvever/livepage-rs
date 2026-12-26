@@ -28,6 +28,8 @@ fn tools() -> Value {
         {"name":"save","description":"Save the complete current draft.","inputSchema":{"type":"object","properties":{"base":revision},"required":["base"]}},
         {"name":"diff","description":"Read pending source changes against the saved revision.","inputSchema":{"type":"object","properties":{"base":revision},"required":["base"]}},
         {"name":"restore","description":"Restore a checkpoint as a new revision or discard drafts if revision is omitted.","inputSchema":{"type":"object","properties":{"base":revision,"revision":revision},"required":["base"]}},
+        {"name":"pair","description":"Open a one-use link for a user to attach a Chrome preview. It expires after 60 seconds.","inputSchema":{"type":"object","properties":{}}},
+        {"name":"unpair","description":"Disconnect and revoke a paired viewer.","inputSchema":{"type":"object","properties":{"viewer":{"type":"string"}},"required":["viewer"]}},
         {"name":"state","description":"Read the draft revision, compiler error and viewer status.",
          "inputSchema":{"type":"object","properties":{}}},
         {"name":"preview","description":"Get the user preview URL and last rendered h1. After edits use waitMs 2000 to await the current browser receipt. Ready is false without a connected viewer.",
@@ -35,15 +37,32 @@ fn tools() -> Value {
         {"name":"inspect","description":"List workspace files and npm imports. Give a path to read its current source and resolved imports. Use offset to continue a long file.",
          "inputSchema":{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","minimum":0}}}},
         {"name":"build","description":"Build the exact current revision and return the user preview URL, downloadable static ZIP URL and file manifest. Review and ZIP links are pinned for this session. Pass known filename-to-hash pairs to see changed files.",
-         "inputSchema":{"type":"object","properties":{"base":revision,"mode":{"enum":["client","chunks","static","hydrate","vite"]},"known":{"type":"object","additionalProperties":{"type":"string"}}},"required":["base"]}},
+         "inputSchema":{"type":"object","properties":{"base":revision,"mode":{"enum":["client","chunks","static","hydrate","web","vite"]},"known":{"type":"object","additionalProperties":{"type":"string"}}},"required":["base"]}},
         {"name":"edit","description":"Apply an atomic file batch at base revision. For small edits use {find,replace} with one exact match. You can also send full source, null to delete, or {append,tail} to stream. Check error before building.",
-         "inputSchema":{"type":"object","properties":{"base":revision,"target":{"type":"object"},"scope":{"enum":["all"]},"field":{"enum":["text","class","href","src"]},"value":{"type":"string"},"draft":{"type":"boolean"},"dryRun":{"type":"boolean"},"changes":{"type":"object","additionalProperties":{"anyOf":[{"type":"string"},{"type":"null"},{"type":"object","properties":{"find":{"type":"string"},"replace":{"type":"string"}},"required":["find","replace"]},{"type":"object","properties":{"append":{"type":"string"},"tail":{"type":"string"}},"required":["append"]}]}}},"required":["base"],"oneOf":[{"required":["changes"]},{"required":["target","field","value"]}]}}
+         "inputSchema":{"type":"object","properties":{"base":revision,"target":{"type":"object"},"scope":{"enum":["all"]},"field":{"enum":["text","class","href","src","style","image","link","icon","video","map","copy","delete"]},"value":{"type":["string","object"]},"draft":{"type":"boolean"},"dryRun":{"type":"boolean"},"changes":{"type":"object","additionalProperties":{"anyOf":[{"type":"string"},{"type":"null"},{"type":"object","properties":{"find":{"type":"string"},"replace":{"type":"string"}},"required":["find","replace"]},{"type":"object","properties":{"append":{"type":"string"},"tail":{"type":"string"}},"required":["append"]}]}}},"required":["base"],"oneOf":[{"required":["changes"]},{"required":["target","field"]}]}}
     ])
 }
 
 impl Client {
     pub fn local(root: &std::path::Path) -> Result<Self> {
         let file = root.join(".livepage/session.json");
+        // An empty foreground project can announce its browser URL before
+        // it finishes writing the local credentials. Only wait on a live lock.
+        #[cfg(unix)]
+        if !file.exists()
+            && let Ok(dir) = std::fs::File::open(root)
+            && matches!(
+                dir.try_lock_shared(),
+                Err(std::fs::TryLockError::WouldBlock)
+            )
+        {
+            for _ in 0..100 {
+                if file.is_file() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
         ensure!(
             file.is_file(),
             "no preview in {}. Run livepage dev",
@@ -110,16 +129,20 @@ impl Client {
             q["screenshot"] = json!(true);
             return self.call("page", &q);
         }
-        let path = if name == "build" { "release" } else { name };
-        let url = format!("{}{path}", self.base);
+        let url = if name == "stop" {
+            format!("{}stop", self.base)
+        } else {
+            format!("{}v1/{name}", self.base)
+        };
         let mut response = match name {
             "state" => self
                 .http
                 .get(url)
                 .header("Authorization", &self.auth)
                 .call()?,
-            "stop" | "check" | "page" | "files" | "inspect" | "edit" | "preview" | "build"
-            | "locate" | "verify" | "comments" | "source" | "diff" | "restore" | "save" => self
+            "pair" | "unpair" | "stop" | "check" | "page" | "files" | "inspect" | "edit"
+            | "preview" | "build" | "locate" | "verify" | "comments" | "source" | "diff"
+            | "restore" | "save" => self
                 .http
                 .post(url)
                 .header("Authorization", &self.auth)

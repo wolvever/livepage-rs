@@ -3,32 +3,69 @@ pub(super) async fn actions(
     Extension(app): Extension<Shared>,
     Path((key, id)): Path<(String, String)>,
     headers: HeaderMap,
+    session: Option<Extension<access::SessionKey>>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    if key != app.viewer
-        || id.len() > 48
-        || headers.get(header::ORIGIN).and_then(|v| v.to_str().ok())
-            != Some(&format!("http://{}", app.host))
-    {
+    let allowed = match &session {
+        Some(Extension(session)) => key == session.id && id == session.id,
+        None => key == app.viewer && !id.starts_with('p') && id.len() <= 48,
+    };
+    if !allowed || !headers.contains_key(header::ORIGIN) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    ws.on_upgrade(move |mut socket| async move{
-        let(tx,mut rx)=tokio::sync::mpsc::channel::<Probe>(4);
-        if let Ok(mut viewers)=app.viewers.lock(){viewers.insert(id.clone(),tx);}
-        loop{
-            tokio::select!{
-                ()=app.shutdown()=>break,
-                _message=socket.recv()=>break,
-                Some((query,reply))=rx.recv()=>{
-                    if socket.send(Message::Text(query.to_string().into())).await.is_err(){break;}
-                    let Ok(Some(Ok(Message::Text(text))))=tokio::time::timeout(Duration::from_secs(20),socket.recv()).await else{break};
-                    let Ok(result)=serde_json::from_str(&text) else{break};
-                    if reply.send(result).is_err(){break;}
+    ws.max_message_size(128 * 1024)
+        .max_frame_size(128 * 1024)
+        .on_upgrade(move |socket| async move {
+            let (tx, rx) = tokio::sync::mpsc::channel::<Probe>(4);
+            {
+                let Ok(mut viewers) = app.viewers.lock() else {
+                    return;
+                };
+                if viewers.contains_key(&id) || viewers.len() >= 32 {
+                    return;
                 }
+                viewers.insert(id.clone(), tx);
             }
+            tokio::select! {
+                ()=app.shutdown()=>{},
+                ()=access::revoked(session)=>{},
+                ()=probes(socket,&id,rx)=>{}
+            }
+            if let Ok(mut viewers) = app.viewers.lock() {
+                viewers.remove(&id);
+            }
+        })
+}
+
+async fn probes(mut socket: WebSocket, id: &str, mut rx: tokio::sync::mpsc::Receiver<Probe>) {
+    loop {
+        let (query, reply) = tokio::select! {
+            _message=socket.recv()=>break,
+            Some(pair)=rx.recv()=>pair
+        };
+        if socket
+            .send(Message::Text(query.to_string().into()))
+            .await
+            .is_err()
+        {
+            break;
         }
-        if let Ok(mut viewers)=app.viewers.lock(){viewers.remove(&id);}
-    })
+        let Ok(Some(Ok(Message::Text(text)))) =
+            tokio::time::timeout(Duration::from_secs(20), socket.recv()).await
+        else {
+            break;
+        };
+        let Ok(mut result) = serde_json::from_str::<Value>(&text) else {
+            break;
+        };
+        if !result.is_object() {
+            break;
+        }
+        result["viewer"] = json!(id);
+        if reply.send(result).is_err() {
+            break;
+        }
+    }
 }
 
 pub(super) async fn verify(app: &Shared, query: Value) -> Result<Value> {
@@ -74,8 +111,9 @@ pub(super) async fn mapped(
     Extension(app): Extension<Shared>,
     Path((key, rev)): Path<(String, u64)>,
     uri: Uri,
+    session: Option<Extension<access::SessionKey>>,
 ) -> Response {
-    if key != app.viewer {
+    if session.as_ref().map_or(key != app.viewer, |s| s.id != key) {
         return StatusCode::NOT_FOUND.into_response();
     }
     let result = tokio::task::spawn_blocking(move || -> Result<Value> {

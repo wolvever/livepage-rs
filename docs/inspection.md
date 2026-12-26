@@ -82,7 +82,40 @@ node node_modules/playwright-core/cli.js install chromium --only-shell
 
 If the shell is missing, the default uses installed Google Chrome. Set `LIVEPAGE_BROWSER=chrome` on the **service** for animation or frame-dependent checks. Use `LIVEPAGE_BROWSER=shell` to require the smaller browser. An existing viewer uses no additional browser process. The HTTP calls are authenticated POST requests to `/files`, `/check` and `/page` with the same JSON as the CLI and MCP tools.
 
+## v1 CPU and memory with 1,000 workspaces
+
+On 26 December 2026, three runs per column used one read-only React 18 template with 40 reachable modules, Tailwind 3.4.17, React Router, Lucide and Supabase. The machine was an Apple M1 with 16 GiB of memory, macOS 26.5.1, an external SSD and Node 24.22.2. Each binary reused its own compatible snapshot. Preparation, package installation and the initial compile are outside the measurements.
+
+Each run created 1,000 workspace URLs and connected 1,000 WebSocket clients plus **one rendering browser tab**. The driver saved a distinct heading in each workspace with up to 16 concurrent requests. Chrome checked a 30 px heading, 42 SVGs and one input. The browser blocked external HTTP. Each run added 1,000 unfinished drafts, closed the sessions, killed the process, reopened the saved IDs and checked all source contents and revisions.
+
+| Median | Previous API + Chrome | v1 API + Chrome | v1 files + Chrome | v1 API + shell |
+| --- | ---: | ---: | ---: | ---: |
+| Launch to 1,000 URLs | 274 ms | 281 ms | 453 ms | 279 ms |
+| Idle service | 13.3 MiB | 13.0 MiB | 14.9 MiB | 13.5 MiB |
+| Save to patch p50 / p95 | 14.77 / 23.08 ms | 12.84 / 21.20 ms | 11.09 / 27.58 ms | 13.96 / 22.22 ms |
+| All 1,000 saves and patches | 992 ms | 822 ms | 802 ms | 957 ms |
+| Save and verify, elapsed | 1.35 s | 1.25 s | 1.21 s | 1.39 s |
+| Save and verify, service + browser CPU | 1.30 s | 0.90 s | 1.01 s | 0.89 s |
+| Save and verify, including driver CPU | 2.03 s | 1.69 s | 1.68 s | 1.59 s |
+| Service after saves | 73.3 MiB | 59.5 MiB | 60.8 MiB | 59.9 MiB |
+| Browser after saves | 191.3 MiB | 197.4 MiB | 202.0 MiB | 49.4 MiB |
+| Service + browser after saves | 264.9 MiB | 256.9 MiB | 262.2 MiB | 109.0 MiB |
+| Including Node driver after saves | 636.3 MiB | 625.5 MiB | 630.6 MiB | 464.9 MiB |
+| Service + browser with 1,000 drafts | 304.2 MiB | 287.3 MiB | 293.7 MiB | 122.8 MiB |
+| Including Node driver with drafts | 690.1 MiB | 670.3 MiB | 668.9 MiB | 488.4 MiB |
+| Restart to 1,000 reopened IDs | 535 ms | 373 ms | 349 ms | 513 ms |
+
+The previous binary was `247fc02`. For matched API + Chrome runs, service and browser CPU fell 31%, service memory fell 19%, and combined memory fell 3%. Chrome itself used 6.1 MiB more at the median. The 1,000 URLs took 7 ms longer to create. The three measurements per case are too few to establish tail guarantees.
+
+CPU measures cumulative process time between connecting the clients and finishing the state checks. The memory values are macOS physical footprint samples and can miss peaks. Totals are sums per run before taking medians. The driver includes the protocol clients and Playwright. The Chromium 158 shell is for DOM checks. Use Chrome 159 for frame timing. Patch timings end at delivery and exclude paint.
+
+All 12,000 saved edits across the 12 trials survived restart. All unfinished drafts disappeared. Direct writes exposed 62 intermediate revisions across 3,000 saves. Each first valid patch contained the intended heading. A temporary file followed by an atomic rename avoids exposing a partial write.
+
+Reproduce with [the pool commands](../README.md#checks). The script uses v1 by default. Pass `--legacy` as the final argument to measure the earlier binary. Verify the warm command reports 40 reused modules plus CSS and npm cache hits for this fixture.
+
 ## CPU and memory with 1,000 workspaces
+
+The following earlier results used `247fc02`.
 
 Each run started a fresh pool with one read-only snapshot of the React and Tailwind app described [below](#benchmark). There were 1,000 connected WebSocket clients and **one rendering tab**. Each workspace saved a different heading, with at most 16 saves in flight. The file test exposed just the edited TSX file in each workspace. Preparation and installation ran once, before the test.
 

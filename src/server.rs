@@ -1,4 +1,5 @@
 use crate::store::{Origin, Session, Storage};
+mod access;
 pub mod dev;
 mod downloads;
 mod files;
@@ -102,6 +103,7 @@ fn client_script(app: &App) -> Bytes {
 }
 
 struct App {
+    access: access::Access,
     viewers: Mutex<BTreeMap<String, tokio::sync::mpsc::Sender<Probe>>>,
     project: Mutex<Workspace>,
     latest: watch::Sender<Option<Arc<Frame>>>,
@@ -131,6 +133,7 @@ impl App {
         let waiting = project.waiting;
         let revision = project.graph.draft.revision;
         Ok(Arc::new(Self {
+            access: access::Access::new(&host)?,
             viewers: Mutex::default(),
             assets: Arc::clone(&project.assets),
             entry: project.graph.entry.to_owned(),
@@ -431,7 +434,18 @@ fn update(entry: &str, frame: &Frame, prev: Option<&Frame>, runtime: Option<&str
         } else {
             "index.html"
         };
-        return json!({"revision":frame.revision,"incomplete":frame.incomplete,"site":entry,"scripts":scripts}).to_string();
+        // Small standalone documents can render in srcdoc. Keep ordinary
+        // navigation for scripts, links, assets and full documents.
+        let inline = site.get(entry).filter(|html| {
+            if prev.is_some() || site.len() != 1 || html.len() > 65536 || html.contains('=') {
+                return false;
+            }
+            let lower = html.to_ascii_lowercase();
+            !["<script", "<base", "<link", "<form", "<style", "<!doctype"]
+                .iter()
+                .any(|tag| lower.contains(tag))
+        });
+        return json!({"revision":frame.revision,"incomplete":frame.incomplete,"site":entry,"scripts":scripts,"document":inline}).to_string();
     }
     let css = prev
         .is_none_or(|last| !Arc::ptr_eq(&frame.css, &last.css))
@@ -443,7 +457,12 @@ fn update(entry: &str, frame: &Frame, prev: Option<&Frame>, runtime: Option<&str
 
 const INLINE_LIMIT: usize = 256 * 1024;
 
-async fn stream(app: &App, mut socket: WebSocket, runtime_limit: usize) -> Result<()> {
+async fn stream(
+    app: &App,
+    mut socket: WebSocket,
+    runtime_limit: usize,
+    seen: Option<u64>,
+) -> Result<()> {
     let mut rx = app.latest.subscribe();
     let mut previous: Option<Arc<Frame>> = None;
     rx.mark_changed();
@@ -464,7 +483,9 @@ async fn stream(app: &App, mut socket: WebSocket, runtime_limit: usize) -> Resul
         }
         // The socket retains its largest output buffer. Serve the common
         // initial payload as shared HTTP bytes and keep only deltas here.
-        let msg = if app.template.is_some() && frame.revision == 0 {
+        let msg = if prev.is_none() && seen == Some(frame.revision) {
+            Message::Text(json!({"received":frame.revision}).to_string().into())
+        } else if app.template.is_some() && frame.revision == 0 {
             Message::Text(r#"{"template":true}"#.into())
         } else {
             let runtime = (prev.is_none() && frame.vendor.len() <= runtime_limit)
@@ -510,27 +531,36 @@ async fn events(
     Extension(app): Extension<Shared>,
     headers: HeaderMap,
     uri: Uri,
+    session: Option<Extension<access::SessionKey>>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    if headers.get(header::ORIGIN).and_then(|v| v.to_str().ok())
-        != Some(&format!("http://{}", app.host))
-    {
+    if !headers.contains_key(header::ORIGIN) {
         return StatusCode::FORBIDDEN.into_response();
     }
     // Keep the request URI and its backing HTTP buffer out of the socket task.
-    let runtime_limit = if uri.query() == Some("runtime") {
+    let runtime_limit = if uri
+        .query()
+        .is_some_and(|q| q.split('&').any(|s| s == "runtime"))
+    {
         INLINE_LIMIT
     } else {
         0
     };
-    ws.read_buffer_size(1024)
+    let seen = uri.query().and_then(|q| {
+        q.split('&')
+            .find_map(|s| s.strip_prefix("seen=")?.parse::<u64>().ok())
+    });
+    ws.max_message_size(8192)
+        .max_frame_size(8192)
+        .read_buffer_size(1024)
         .write_buffer_size(0)
         .on_upgrade(move |socket| async move {
             app.status().clients += 1;
             tokio::select! {
-                result = stream(&app, socket, runtime_limit) => if let Err(err) = result {
+                result = stream(&app, socket, runtime_limit,seen) => if let Err(err) = result {
                     eprintln!("viewer: {err}");
                 },
+                () = access::revoked(session) => {},
                 () = app.shutdown() => {}
             }
             let mut status = app.status();
@@ -570,6 +600,83 @@ fn authorized(headers: &HeaderMap, bearer: &str) -> bool {
         == Some(bearer)
 }
 
+async fn api(
+    Extension(app): Extension<Shared>,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let path = uri.path().strip_prefix("/v1/").unwrap_or_default();
+    if path == "state" {
+        return Json(&*app.status()).into_response();
+    }
+    if !headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|h| h.to_str().ok())
+        .is_some_and(|s| s.split(';').next() == Some("application/json"))
+    {
+        return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+    }
+    if path == "pair" {
+        if body.len() > 1024 || !serde_json::from_slice::<Value>(&body).is_ok_and(|v| v.is_object())
+        {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        return access::pair(&app).into_response();
+    }
+    if path == "unpair" {
+        return access::unpair(&app, &body).into_response();
+    }
+    let operation = match path {
+        "build" => "/release",
+        "bundle" => "/bundle",
+        "edit" => "/edit",
+        "inspect" => "/inspect",
+        "page" => "/page",
+        "check" => "/check",
+        "preview" => "/preview",
+        "locate" => "/locate",
+        "verify" => "/verify",
+        "save" => "/save",
+        "restore" => "/restore",
+        "diff" => "/diff",
+        "source" => "/source",
+        "files" => "/files",
+        "comments" => "/comments",
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    let bad =
+        |message: &str| (StatusCode::BAD_REQUEST, Json(json!({"error":message}))).into_response();
+    if path == "edit" {
+        let Ok(input) = serde_json::from_slice::<Value>(&body) else {
+            return bad("invalid JSON");
+        };
+        if !input["base"].is_u64()
+            || input.get("target").is_some() == input.get("changes").is_some()
+        {
+            return bad("expected base and either changes or target");
+        }
+        let result = tokio::task::spawn_blocking(move || app.change("/edit", input)).await;
+        return answer(result);
+    }
+    if matches!(
+        path,
+        "verify"
+            | "locate"
+            | "save"
+            | "restore"
+            | "diff"
+            | "source"
+            | "comments"
+            | "bundle"
+            | "build"
+    ) && !serde_json::from_slice::<Value>(&body).is_ok_and(|v| v["base"].is_u64())
+    {
+        return bad("missing base revision");
+    }
+    agent(Extension(app), Uri::from_static(operation), headers, body).await
+}
+
 async fn agent(
     Extension(app): Extension<Shared>,
     uri: Uri,
@@ -593,7 +700,9 @@ async fn agent(
                     anyhow::bail!("{error}")
                 }
                 anyhow::ensure!(
-                    w.latest() && !w.project.waiting,
+                    w.latest()
+                        && !w.project.waiting
+                        && options.get("base").is_none_or(|v| v == w.saved),
                     "save a complete entry before building"
                 );
                 w.project.clone()
@@ -843,7 +952,11 @@ async fn agent(
         };
         tokio::task::spawn_blocking(move || app.change(uri.path(), edit))
     };
-    match work.await {
+    answer(work.await)
+}
+
+fn answer(work: std::result::Result<Result<Value>, tokio::task::JoinError>) -> Response {
+    match work {
         Ok(Ok(result)) => Json(result).into_response(),
         Ok(Err(err)) => {
             (StatusCode::CONFLICT, Json(json!({"error":err.to_string()}))).into_response()
@@ -858,26 +971,46 @@ fn token() -> Result<String> {
     Ok(random.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-fn document(app: &App) -> &'static str {
-    // An empty project has no vendor yet. Start the socket in the document
-    // and request the small runtime with its first patch instead of two GETs.
-    static SHELL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    if app.template.is_none()
-        && app
-            .latest
-            .borrow()
-            .as_ref()
-            .is_none_or(|f| f.vendor.len() <= INLINE_LIMIT)
-    {
-        SHELL.get_or_init(|| {
-            HTML.replace(
-                r#"<script src="./vendor.js"></script><script src="./app.js"></script>"#,
-                &format!("<script>{}</script>", client()),
-            )
-        })
-    } else {
-        HTML
+async fn document(app: &App) -> Html<Bytes> {
+    const TAGS: &str = r#"<script src="./vendor.js"></script><script src="./app.js"></script>"#;
+    static SHELL: std::sync::OnceLock<Bytes> = std::sync::OnceLock::new();
+    if app.template.is_some() {
+        return Html(Bytes::from_static(HTML.as_bytes()));
     }
+    let mut latest = app.latest.subscribe();
+    // The first edit and navigation can arrive together. A short wait can
+    // save an entire socket handshake before the first module runs.
+    if latest.borrow().is_none() {
+        tokio::select! {
+            _=latest.changed()=>{},
+            ()=tokio::time::sleep(Duration::from_millis(8))=>{}
+        }
+    }
+    if let Some(frame) = latest.borrow().as_ref() {
+        if frame.vendor.len() > INLINE_LIMIT {
+            return Html(Bytes::from_static(HTML.as_bytes()));
+        }
+        if frame.site.is_some() || frame.view.modules.len() <= 8 {
+            let payload = update(&frame.entry, frame, None, Some(&frame.vendor));
+            if payload.len() <= INLINE_LIMIT {
+                // JSON lives in a data element. Even literal script end tags
+                // in the user's module cannot terminate this element.
+                let data = payload.replace('<', "\\u003c");
+                let scripts = format!(
+                    r#"<script id="lp-first" type="application/json">{data}</script><script>{}</script>"#,
+                    client()
+                );
+                return Html(Bytes::from(HTML.replace(TAGS, &scripts)));
+            }
+        }
+    }
+    Html(
+        SHELL
+            .get_or_init(|| {
+                Bytes::from(HTML.replace(TAGS, &format!("<script>{}</script>", client())))
+            })
+            .clone(),
+    )
 }
 
 fn preview() -> Router {
@@ -887,11 +1020,26 @@ fn preview() -> Router {
     ];
     Router::new()
         .route(
+            "/connect",
+            get(|| async { Html(include_str!("../web/connect.html")) }),
+        )
+        .route(
+            "/v1/connect",
+            post(access::connect)
+                .delete(access::disconnect)
+                .layer(DefaultBodyLimit::max(128)),
+        )
+        .route("/v1/state", get(api))
+        .route("/v1/{operation}", post(api))
+        .route(
             "/",
             get(|Extension(app): Extension<Shared>| async move {
                 (
-                    [(header::REFERRER_POLICY, "no-referrer")],
-                    Html(document(&app)),
+                    [
+                        (header::REFERRER_POLICY, "no-referrer"),
+                        (header::CACHE_CONTROL, "no-store"),
+                    ],
+                    document(&app).await,
                 )
             }),
         )
@@ -957,6 +1105,7 @@ fn preview() -> Router {
             },
         ))
         .layer(DefaultBodyLimit::max(MAX_BYTES * 2))
+        .layer(axum::middleware::from_fn(access::guard))
 }
 
 fn listen(start: impl FnOnce(String, String) -> Result<(Router, Option<Shared>)>) -> Result<()> {
@@ -1004,8 +1153,8 @@ fn local(mut project: Project, storage: Storage) -> Result<(Workspace, Option<St
     Ok((workspace, error))
 }
 
-pub fn serve(project: Project) -> Result<()> {
-    let (workspace, error) = local(project, Storage::Local)?;
+pub fn serve(project: Project, storage: Storage) -> Result<()> {
+    let (workspace, error) = local(project, storage)?;
     listen(|host, token| {
         let app = App::new(workspace, host, &token, None, error)?;
         Ok((preview().layer(Extension(Arc::clone(&app))), Some(app)))
@@ -1167,6 +1316,8 @@ pub fn pool(template: Project) -> Result<()> {
             sessions: Mutex::default(),
         });
         let router = Router::new()
+            .route("/v1/workspaces", post(create))
+            .route("/v1/workspaces/{id}", delete(remove))
             .route("/workspaces", post(create))
             .route("/workspaces/{id}", delete(remove))
             .with_state(pool);

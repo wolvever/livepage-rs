@@ -2,7 +2,7 @@
 import {chromium} from 'playwright-core';
 import {spawn,execFileSync} from 'node:child_process';
 import {once} from 'node:events';
-import {createServer} from 'node:http';
+import {createServer,request} from 'node:http';
 import {mkdtemp,readFile,writeFile,rm,stat} from 'node:fs/promises';
 import {resolve,join,dirname} from 'node:path';
 import {tmpdir} from 'node:os';
@@ -10,7 +10,8 @@ import {setTimeout as delay} from 'node:timers/promises';
 import assert from 'node:assert/strict';
 
 const [root,source,heading,mode='native',outDir='dist']=process.argv.slice(2);
-const immediate=outDir==='--immediate';
+const api=outDir==='--api';
+const immediate=outDir==='--immediate'||api;
 assert(['native','vite','react','vue','html','static','preview'].includes(mode));
 const bin=resolve(process.env.CARGO_TARGET_DIR??'target','release/livepage');
 const temp=await mkdtemp(join(tmpdir(),'lp-start-'));
@@ -19,6 +20,20 @@ const cwd=empty?temp:resolve(root);
 const vite=mode==='vite'||mode==='preview';
 const built=mode==='static'||mode==='preview';
 const file=empty?join(cwd,({html:'index.html',react:'App.tsx',vue:'App.vue'})[mode]):resolve(cwd,source);
+assert(!api||empty);
+let control,saved;
+async function post(path,data){
+  const req=request(control.url+'v1/'+path,{method:'POST',headers:{authorization:'Bearer '+control.token,'content-type':'application/json'}});
+  const pending=once(req,'response');
+  req.end(JSON.stringify(data));
+  const [response]=await pending;
+  assert.equal(response.statusCode,200);
+  let body='';
+  for await(const chunk of response)body+=chunk;
+  const result=JSON.parse(body);
+  assert.equal(result.error,null);
+  return result;
+}
 const component=join(dirname(file),'LivepageBenchTitle.tsx');
 const original=empty?'':await readFile(file,'utf8');
 if(!empty)assert.equal(original.split(heading).length,2);
@@ -47,15 +62,23 @@ await page.addInitScript(()=>{
 async function writeTitle(title,first){
   const code=mode==='html'?'<h1>'+title+'</h1>':mode==='vue'?'<template><h1>'+title+'</h1></template>':
     'export default function LivepageBenchTitle(){return <'+(empty?'h1':'span')+'>'+title+'</'+(empty?'h1':'span')+'>}';
+  if(api){
+    const result=await post('edit',{base:0,changes:{[file.slice(cwd.length+1)]:code},draft:true});
+    saved=post('save',{base:result.revision}).then(value=>{
+      report.launchToSaveMs=ms(start);
+      assert.equal(value.savedRevision,1);
+    });
+    return;
+  }
   await writeFile(empty?file:component,code);
   if(!empty&&first)await writeFile(file,'import LivepageBenchTitle from "./LivepageBenchTitle";\n'+original.replace(heading,'<LivepageBenchTitle/>'));
 }
-const report={mode,browser:browser.version()};
+const report={mode,browser:browser.version(),api};
 const cli=args=>JSON.parse(execFileSync(bin,[...args,'--json'],{cwd,encoding:'utf8',timeout:60000}));
 const start=now();
 const service=spawn(vite?join(cwd,'node_modules/.bin/vite'):bin,vite?
   [...(built?['preview','--outDir',outDir]:['dev']),'--host','127.0.0.1','--port','0']:
-  [...(built?['preview','--outDir',outDir]:['dev']),'--json'],
+  api?['serve','.']:[...(built?['preview','--outDir',outDir]:['dev']),'--json'],
   {cwd,stdio:['ignore','pipe','inherit'],env:{...process.env,NO_COLOR:'1'}});
 async function measure(label,change){
   const done=new Promise(finish=>{active={label,start:now(),finish}});
@@ -74,14 +97,17 @@ try{
   const ended=once(service,'exit',{signal}).then(([code])=>{throw Error('server exited '+code)});
   do{
     const [message]=await Promise.race([once(service.stdout,'data',{signal}),ended]);
-    url=vite?message.toString().match(/http:\/\/127\.0\.0\.1:\d+\//)?.[0]:(built?JSON.parse(message):JSON.parse(message)[0]).url;
+    if(api)control=JSON.parse(message);
+    url=api?control.previewUrl:vite?message.toString().match(/http:\/\/127\.0\.0\.1:\d+\//)?.[0]:(built?JSON.parse(message):JSON.parse(message)[0]).url;
   }while(!url);
   report.startup=ms(start);
   if(immediate&&!built){
     report.openAndEdit=await measure('LivepageTrial0',()=>Promise.all([
-      writeTitle('LivepageTrial0',true),page.goto(url,{waitUntil:'domcontentloaded'})
+      writeTitle('LivepageTrial0',true).then(()=>report.launchToWriteMs=ms(start)),
+      page.goto(url,{waitUntil:'domcontentloaded'}).then(()=>report.launchToDocumentMs=ms(start))
     ]));
     report.launchToFrames=ms(start);
+    if(api){await saved;assert((await readFile(file,'utf8')).includes('LivepageTrial0'))}
   }else if(empty){
     await page.goto(url);
     await page.waitForFunction(()=>document.querySelector('[data-livepage-toolbar]'));

@@ -1,4 +1,5 @@
 mod output;
+mod platform;
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum Format {
@@ -20,6 +21,7 @@ use std::{
 const HELP: &str = "livepage [dev] [dirs...]    Watch and preview projects
   daemon [dirs...]          Start in the background
   preview [--outDir DIR]    Show the live URL or serve a built directory
+  pair | unpair VIEWER      Attach or disconnect a Chrome tab
   state | stop              Show status or stop this project
   edit FILE [OLD NEW]       Replace once, or read full source from stdin
   inspect [FILE]            Show project or source
@@ -27,7 +29,8 @@ const HELP: &str = "livepage [dev] [dirs...]    Watch and preview projects
   screenshot [FILE.png]     Capture Chrome. --selector CSS crops the image
   lint [FILE]               Check project rules. --tool NAME --ignore RULE
   build [DIR]               Write dist. --outDir DIR | --zip FILE.zip
-                            --base /path/ or URL, --vite for project config
+                            --base /path/ or URL, --web fixed preset | --vite project config
+  build --target NAME       Expo, Taro, Cocos or native project build
   warm [DIR]                Prepare the cache. --refresh forces a rebuild
   mcp                       Serve tools on stdio
 
@@ -36,7 +39,7 @@ Dev accepts --entry FILE and --port N. Start in an empty folder, then write
 index.html, App.tsx or App.vue. No package script changes are required.
 Other tools accept a JSON object or - for stdin:
   files verify locate save restore diff source comments
-Explicit entries: serve ROOT ENTRY, pool ROOT ENTRY, browser ROOT ENTRY OUT";
+Service: serve ROOT [ENTRY], pool ROOT ENTRY, browser ROOT ENTRY OUT";
 
 fn flag(args: &mut Vec<String>, name: &str) -> bool {
     if let Some(i) = args.iter().position(|x| x == name) {
@@ -97,6 +100,7 @@ fn daemon(args: &[String], json_output: Format) -> Result<()> {
         cmd.process_group(0);
     }
     let mut child = cmd
+        .env("LIVEPAGE_DAEMON", "1")
         .arg("dev")
         .args(args)
         .arg("--json")
@@ -136,9 +140,24 @@ fn build(mut args: Vec<String>, url: Option<&str>) -> Result<Value> {
     let output = out.or(zip).unwrap_or_else(|| "dist".into());
     let base = option(&mut args, "--base")?;
     let vite = flag(&mut args, "--vite");
+    let web = flag(&mut args, "--web");
+    ensure!(!vite || !web, "choose --web or --vite");
     let entry = option(&mut args, "--entry")?;
+    let target = option(&mut args, "--target")?;
     let path = root(&args)?;
-    let options = json!({"baseUrl":base,"vite":vite});
+    if let Some(target) = target {
+        ensure!(
+            url.is_none()
+                && archive == bundle::Target::Directory
+                && entry.is_none()
+                && !web
+                && !vite
+                && base.is_none(),
+            "platform builds need a local checkout and --outDir"
+        );
+        return platform::build(&path, &target, &output);
+    }
+    let options = json!({"baseUrl":base,"vite":vite,"web":web});
     let session = if entry.is_some() {
         None
     } else if let Some(url) = url.filter(|_| args.is_empty()) {
@@ -150,7 +169,9 @@ fn build(mut args: Vec<String>, url: Option<&str>) -> Result<Value> {
         (client.bundle(&options)?, "memory")
     } else {
         let mut project = Project::discover(path.clone(), entry)?;
-        project.render()?;
+        if !web {
+            project.render()?;
+        }
         (bundle::archive(&mut project, &options)?, "disk")
     };
     let dest = path.join(&output);
@@ -198,6 +219,8 @@ fn query(client: &Client, cmd: &str, args: &[String]) -> Result<Value> {
             json!({"base":base,"changes":{(name):change}})
         }
         ("edit", []) => bail!("usage: livepage edit FILE [OLD NEW]"),
+        ("pair", []) => json!({}),
+        ("unpair", [id]) => json!({"viewer":id}),
         ("inspect", [name]) => json!({"path":name}),
         ("files", paths) => json!({"paths":paths}),
         ("page", [selector]) => json!({"selector":selector}),
@@ -350,10 +373,9 @@ pub fn run(mut args: Vec<String>) -> Result<bool> {
         "state" | "stop" if args.len() == 1 && Path::new(&args[0]).is_dir() => {
             query(&Client::local(&folder(&args[0])?)?, name, &[])?
         }
-        "preview" | "state" | "stop" | "page" | "files" | "edit" | "inspect" | "build"
-        | "verify" | "locate" | "save" | "restore" | "diff" | "source" | "comments" => {
-            query(&client()?, name, &args)?
-        }
+        "pair" | "unpair" | "preview" | "state" | "stop" | "page" | "files" | "edit"
+        | "inspect" | "build" | "verify" | "locate" | "save" | "restore" | "diff" | "source"
+        | "comments" => query(&client()?, name, &args)?,
         _ => bail!("unknown command {name}. Run livepage --help"),
     };
     output::show(name, &value, machine)

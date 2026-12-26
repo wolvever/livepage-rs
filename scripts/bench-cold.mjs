@@ -62,7 +62,11 @@ async function trial([mode,name,source],open){
     // The first local checkpoint may still be flushing after a direct write.
     const mounted=await page.evaluate(()=>window.livepageInspect());
     assert(mounted.ok&&mounted.displayed>0);
-    const session=JSON.parse(await readFile(join(cwd,'.livepage/session.json'),'utf8'));
+    let session;
+    for(let attempt=0;!session;attempt++){
+      try{session=JSON.parse(await readFile(join(cwd,'.livepage/session.json'),'utf8'))}
+      catch(e){if(e.code!=='ENOENT'||attempt>=100)throw e;await delay(10)}
+    }
     const signal=AbortSignal.timeout(10000);
     while(true){
       const response=await fetch(session.url+'state',{headers:{authorization:'Bearer '+session.token},signal});

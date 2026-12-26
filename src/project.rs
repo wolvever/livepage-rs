@@ -36,6 +36,12 @@ pub struct Frame {
     vite_output: Mutex<Option<(String, Arc<Release>)>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViteConfig {
+    Project,
+    Web,
+}
+
 enum Backend {
     Document,
     Vite,
@@ -113,19 +119,30 @@ fn runtime(root: &Path, view: &Snapshot) -> Option<Arc<String>> {
     if root.join("package.json").exists() || root.join("node_modules").exists() {
         return None;
     }
-    let (slot, name) = if view.packages.keys().all(|p| {
+    let (slot, name, bundled) = if view.packages.keys().all(|p| {
         matches!(
             p.as_str(),
             "react" | "react-dom" | "react-dom/client" | "react/jsx-runtime"
         )
     }) {
-        (&REACT, "react.js")
+        (
+            &REACT,
+            "react.js",
+            include_str!(concat!(env!("OUT_DIR"), "/react.js")),
+        )
     } else if view.packages.len() == 1 && view.packages.contains_key("vue") {
-        (&VUE, "vue.js")
+        (
+            &VUE,
+            "vue.js",
+            include_str!(concat!(env!("OUT_DIR"), "/vue.js")),
+        )
     } else {
         return None;
     };
     slot.get_or_init(|| {
+        if !bundled.is_empty() {
+            return Some(Arc::new(bundled.to_owned()));
+        }
         fs::read_to_string(
             Path::new(ROOT)
                 .join("node_modules/.cache/livepage")
@@ -228,7 +245,7 @@ impl Project {
 
     fn site(&mut self, backend: Backend) -> Result<Arc<Frame>> {
         let files = if matches!(backend, Backend::Vite) {
-            self.vite("./")?
+            self.vite("./", ViteConfig::Project)?
         } else {
             let mut files = self.sources();
             files.retain(|p, _| {
@@ -265,7 +282,16 @@ impl Project {
         Ok(frame)
     }
 
-    pub fn vite_release(&self, base: &str) -> Result<Arc<Release>> {
+    pub fn vite_release(&self, base: &str, preset: ViteConfig) -> Result<Arc<Release>> {
+        let build = || -> Result<Arc<Release>> {
+            let mut release = Release::new(self.vite(base, preset)?, None);
+            release.add_assets(&self.assets)?;
+            Ok(Arc::new(release))
+        };
+        if preset == ViteConfig::Web && self.frame.is_none() && self.graph.draft.revision == 0 {
+            return build();
+        }
+        let key = format!("{preset:?}:{base}");
         let frame = self
             .frame
             .as_ref()
@@ -275,22 +301,18 @@ impl Project {
             .vite_output
             .lock()
             .map_err(|_| anyhow::anyhow!("build unavailable"))?;
-        if let Some((_, release)) = slot.as_ref().filter(|(url, _)| url == base) {
+        if let Some((_, release)) = slot.as_ref().filter(|(url, _)| url == &key) {
             return Ok(Arc::clone(release));
         }
-        let mut release = Release::new(self.vite(base)?, None);
-        release.add_assets(&self.assets)?;
-        let release = Arc::new(release);
-        *slot = Some((base.to_owned(), Arc::clone(&release)));
+        let release = build()?;
+        *slot = Some((key, Arc::clone(&release)));
         Ok(release)
     }
 
-    fn vite(&self, base: &str) -> Result<Site> {
-        let site: Site = serde_json::from_str(
-            &self
-                .tools
-                .run(json!({"vite":self.sources(),"entry":self.graph.entry,"base":base}))?,
-        )?;
+    fn vite(&self, base: &str, preset: ViteConfig) -> Result<Site> {
+        let site: Site = serde_json::from_str(&self.tools.run(
+            json!({"vite":self.sources(),"entry":self.graph.entry,"base":base,"preset":preset==ViteConfig::Web}),
+        )?)?;
         ensure!(
             site.contains_key("index.html") && site.keys().all(|p| valid_name(p)),
             "unsupported Vite output"
@@ -341,7 +363,12 @@ impl Project {
 
     fn render_inner(&mut self, mut cache: Option<&mut Cache>) -> Result<Arc<Frame>> {
         let tools = &self.tools;
-        let render = self.graph.render(|path, text| {
+        let prior = self
+            .frame
+            .as_ref()
+            .filter(|f| f.entry == self.graph.entry && f.site.is_none())
+            .map(|f| (&f.view, f.revision));
+        let render = self.graph.render_next(prior, |path, text| {
             Ok(serde_json::from_str(
                 &tools.run(json!({"vue":path,"source":text}))?,
             )?)
@@ -553,8 +580,15 @@ impl Project {
             .as_ref()
             .filter(|f| f.revision == base && !f.incomplete)
             .ok_or_else(|| anyhow::anyhow!("incomplete or invalid draft"))?;
-        if mode == "vite" {
-            return self.vite_release("./");
+        if matches!(mode, "vite" | "web") {
+            return self.vite_release(
+                "./",
+                if mode == "web" {
+                    ViteConfig::Web
+                } else {
+                    ViteConfig::Project
+                },
+            );
         }
         if let Some(site) = &frame.site {
             ensure!(mode == "client", "choose client mode for an HTML entry");

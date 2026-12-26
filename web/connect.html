@@ -1,0 +1,12 @@
+<!doctype html><meta charset="utf-8"><meta name="referrer" content="no-referrer">
+<title>Livepage</title><p>Connecting to Livepage…</p>
+<script>
+(async()=>{
+  const ticket=location.hash.slice(1);
+  history.replaceState(null,'','/connect');
+  const response=await fetch('/v1/connect',{method:'POST',body:ticket});
+  if(!response.ok)throw Error();
+  const {viewer}=await response.json();
+  location.replace('/?paired='+encodeURIComponent(viewer));
+})().catch(()=>document.querySelector('p').textContent='Invalid or expired link. Request a new preview link.');
+</script>

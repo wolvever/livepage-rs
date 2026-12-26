@@ -3,6 +3,18 @@
 use rquickjs::{Context, Module, Runtime, WriteOptions};
 use std::{env, fs, path::PathBuf};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // An empty project can start without reading npm files from the SSD.
+    // The linker shares read-only pages across service processes.
+    let out = PathBuf::from(env::var("OUT_DIR")?);
+    for name in ["react.js", "vue.js"] {
+        let file = PathBuf::from("node_modules/.cache/livepage").join(name);
+        println!("cargo:rerun-if-changed={}", file.display());
+        if file.is_file() && env::var("CARGO_CFG_TARGET_ARCH")? != "wasm32" {
+            fs::copy(file, out.join(name))?;
+        } else {
+            fs::write(out.join(name), [])?;
+        }
+    }
     let src = "node_modules/.cache/livepage/sfc.js";
     println!("cargo:rerun-if-changed={src}");
     let dest = PathBuf::from(env::var("OUT_DIR")?).join("sfc.bin");

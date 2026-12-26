@@ -48,10 +48,14 @@ fn explicit(args: &[String]) -> Result<()> {
             project::Project::open(Path::new(root).canonicalize()?, entry.to_owned())?
                 .template()?,
         ),
-        [command, root, entry] if command == "serve" => server::serve(project::Project::open(
-            Path::new(root).canonicalize()?,
-            entry.to_owned(),
-        )?),
+        [command, root] if command == "serve" => server::serve(
+            project::Project::discover(Path::new(root).canonicalize()?, None)?,
+            store::Storage::Auto,
+        ),
+        [command, root, entry] if command == "serve" => server::serve(
+            project::Project::open(Path::new(root).canonicalize()?, entry.to_owned())?,
+            store::Storage::Local,
+        ),
         [command, root, entry, out, mode] if command == "build" => {
             let mut project =
                 project::Project::open(Path::new(root).canonicalize()?, entry.to_owned())?;

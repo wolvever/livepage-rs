@@ -24,7 +24,8 @@ pub fn show(name: &str, v: &Value, machine: super::Format) -> Result<bool> {
         return Ok(false);
     }
     match name {
-        "preview" => println!("{}", text(&v["url"])),
+        "pair" | "preview" => println!("{}", text(&v["url"])),
+        "unpair" => println!("revoked {}", v["revoked"]),
         "stop" => println!("stopped"),
         "state" if v["waiting"] == true => println!("waiting for entry"),
         "edit" | "state" | "save" | "restore"

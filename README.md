@@ -15,6 +15,10 @@ Edit a React, Vue, DOM or HTML page as a stream of source changes. Completed age
 
 **Use trusted code only.** This runs the app in its own top-level page. It provides no execution isolation. Use a separate origin and an isolated process or VM for untrusted projects. Dependency resolution and Tailwind configuration run local code. The editor needs dynamic JavaScript evaluation. Browser exports include source files.
 
+## Attach a browser
+
+Use [the v1 control API](docs/api.md) inside the sandbox. Run `livepage serve ROOT` for an API workspace with automatic entry detection, including an empty folder. For local CLI work, run `livepage daemon .` then `livepage pair --json`. A one-use link connects a Chrome tab to the workspace. Select that tab with `livepage page '{"viewer":"ID","selector":"h1"}'`. The user can disconnect at any time. See [routing a sandbox preview](docs/api.md#across-the-sandbox-boundary) for the HTTPS proxy settings.
+
 ## Try it
 
 Use stable Rust with edition 2024 support, SQLite development libraries, Node 22 or later and npm. Run these commands from the checkout. The native binary locates its JS tools in the checkout where it was built.
@@ -167,6 +171,8 @@ The response maps changed filenames to their full contents. Identical files prod
 
 ## Agent API
 
+For new integrations use [v1](docs/api.md). The following unversioned routes serve earlier Livepage clients. In v1, `POST /v1/build` returns the manifest and download link. `POST /v1/bundle` returns a ZIP.
+
 Use the workspace URL and token returned by the pool, or the pair printed by `serve`. Each request uses an Authorization header of the form `Bearer TOKEN`. The URL ends in a slash.
 
 ```sh
@@ -217,7 +223,7 @@ Run `npm ci` before the release build to embed the Vue single-file component com
 
 Supported entries include a default React component, a React 18 entry that calls `createRoot(...).render(...)`, a default Vue 3 component with an inline template and plain styles, and a default DOM function that receives the root element. DOM functions can return a cleanup function.
 
-The native compiler expects static imports and a single entry. For a configured Vite app use `index.html` with a typed module script, or the explicit Vite build mode. Prerendering needs a default React or Vue component that can run on the server. Use `check` to run the installed type checker on demand. Install dependencies and deploy separately. Module-level effects and asynchronous browser failures cannot be rolled back. Restart after changing dependencies or configuration.
+The native compiler expects static imports and a single entry. For a fixed production build use `livepage build --web`. See [build modes and SDK commands](docs/cli.md#production-web-builds). For a configured Vite app use `index.html` with a typed module script, or the explicit Vite build mode. Prerendering needs a default React or Vue component that can run on the server. Use `check` to run the installed type checker on demand. Install dependencies and deploy separately. Module-level effects and asynchronous browser failures cannot be rolled back. Restart after changing dependencies or configuration.
 
 ## Checks
 
@@ -252,7 +258,7 @@ The JSON report separates process startup, workspace creation, HTTP verification
 
 ### Measurements with 1,000 workspaces
 
-See the [CPU and physical memory measurements](docs/inspection.md#cpu-and-memory-with-1000-workspaces), [empty-folder startup](docs/cli.md#empty-folder-latency) and [earlier Tailwind measurements](docs/inspection.md#benchmark).
+See the [CPU and physical memory measurements](docs/inspection.md#v1-cpu-and-memory-with-1000-workspaces), [empty-folder startup](docs/cli.md#fresh-chrome-and-an-empty-folder) and [earlier Tailwind measurements](docs/inspection.md#benchmark).
 
 #### Earlier cache comparison at `c8b5691`
 

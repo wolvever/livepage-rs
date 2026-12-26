@@ -7,15 +7,27 @@ import {createHash} from 'node:crypto';
 function elements(path, source) {
   const items=[];
   const react=/\.[jt]sx$/.test(path);
+  function options(attr){
+    const obj=attr.value?.expression;
+    if(attr.name?.name!=='option'||obj?.type!=='ObjectExpression')return;
+    const extra=[];
+    for(const prop of obj.properties){
+      if(prop.type!=='ObjectProperty'||prop.computed)return;
+      const key=prop.key.name??prop.key.value;
+      if(!['lat','lng','address','zoom'].includes(key))extra.push(source.slice(prop.start,prop.end));
+      else if(!['NumericLiteral','StringLiteral'].includes(prop.value.type)&&!(prop.value.operator==='-'&&prop.value.argument?.type==='NumericLiteral'))return;
+    }
+    return {range:[attr.value.start,attr.value.end],extra};
+  }
   function walk(node,repeated=false) {
     if(!node||typeof node!=='object') return;
     if(react){
       repeated ||= node.type==='CallExpression' && node.callee?.property?.name==='map';
-      if(node.type==='JSXElement' && /^[a-z]/.test(node.openingElement.name.name??'')){
+      if(node.type==='JSXElement' && node.openingElement.name.type==='JSXIdentifier'){
         const {name,attributes}=node.openingElement;
         items.push({start:node.start,end:node.end,tag:name.name,at:name.end,repeated,
           texts:node.children.filter(c=>c.type==='JSXText'&&c.value.trim()).map(c=>[c.start,c.end]),
-          attrs:attributes.map(a=>[a.name?.name,a.value?.type==='StringLiteral'?[a.value.start,a.value.end]:null])});
+          attrs:attributes.map(a=>[a.name?.name,a.value?.type==='StringLiteral'?[a.value.start,a.value.end]:null,source.slice(a.start,a.end),options(a)])});
       }
       for (const value of Object.values(node)) {
         if(Array.isArray(value)) for(const v of value) walk(v,repeated);
@@ -28,7 +40,7 @@ function elements(path, source) {
         const [start,end]=span(node);
         if(node.tagType===0)items.push({start,end,tag:node.tag,at:start+1+node.tag.length,repeated,
           texts:node.children.filter(c=>c.type===2&&c.content.trim()).map(span),
-          attrs:node.props.map(p=>p.type===6?[p.name,p.value?span(p.value):null]:[p.arg?.content,null])});
+          attrs:node.props.map(p=>p.type===6?[p.name,p.value?span(p.value):null,p.loc.source]:[p.arg?.content,null,p.loc.source])});
       }
       for(const child of node.children??[])walk(child,repeated);
     }
@@ -67,24 +79,68 @@ export function select({path,source,query}){
   if(target.base!==query.base||target.hash!==hash||target.tag!==item.tag||target.end!==end)throw Error('Stale source target');
   if((item.repeated||target.instances>1)&&query.scope!=='all')throw Error('Shared element. Choose scope all or edit the data source.');
   const {value,field}=query;
-  if(!['text','class','href','src'].includes(field)||typeof value!=='string')throw Error('Unsupported edit');
-  if((field==='href'||field==='src')&&/^\s*(javascript|vbscript|data):/i.test(value))throw Error('Unsupported URL');
   const escape=s=>s.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;').replaceAll('{','&#123;').replaceAll('}','&#125;');
-  let from,to,insert;
-  if(field==='text'){
-    if(texts.length!==1)throw Error('Select one literal text node. Dynamic values require a source edit.');
-    [from,to]=texts[0];
-    const old=source.slice(from,to);
-    insert=old.match(/^\s*/)[0]+escape(value)+old.match(/\s*$/)[0];
-  }else{
-    const key=field==='class'&&path.endsWith('x')?'className':field;
-    const found=attrs.filter(([name])=>key===name);
-    if(found.length>1||attrs.some(([name])=>!name)||found.some(([,span])=>!span))
-      throw Error('Dynamic or ambiguous attribute. Edit the expression in source.');
-    [from,to]=found[0]?.[1]??[at,at];
-    insert=(found.length?'':' '+key+'=')+'"'+escape(value)+'"';
+  const replace=(from,to,insert)=>{
+    const updated=source.slice(0,from)+insert+source.slice(to);
+    if(updated===source)throw Error('No change');
+    elements(path,updated);
+    return {updated};
+  };
+  if(field==='delete')return replace(start,end,'');
+  if(field==='copy'){
+    const node=source.slice(start,end);
+    if(/\s(?:id|key)\s*=/.test(node))throw Error('Copy would duplicate an id or key');
+    return replace(end,end,node);
   }
-  const updated=source.slice(0,from)+insert+source.slice(to);
+  const url=s=>{
+    if(typeof s!=='string'||!s.trim()||/[\x00-\x1f\x7f\\]/.test(s)||
+       !['http:','https:'].includes(new URL(s,'https://local.invalid/').protocol))throw Error('Unsupported URL');
+    return escape(s);
+  };
+  if(field==='text'){
+    if(typeof value!=='string'||texts.length!==1)throw Error('Select one literal text node. Dynamic values require a source edit.');
+    const [from,to]=texts[0];
+    const old=source.slice(from,to);
+    return replace(from,to,old.match(/^\s*/)[0]+escape(value)+old.match(/\s*$/)[0]);
+  }
+  if(field==='icon'&&item.tag!=='img'){
+    if(!/^(svg|i|[A-Z]\w*)$/.test(item.tag))throw Error('Select an icon');
+    // Keep presentation and accessibility attributes when replacing an icon.
+    const keep=attrs.filter(([name,,raw])=>raw&&/^(className|class|width|height|style|title|aria-label)$/.test(name)).map(a=>a[2]);
+    return replace(start,end,'<img alt="" '+[...keep,'src="'+url(value)+'"'].join(' ')+'/>');
+  }
+  const changes=[];
+  function attribute(key,encoded,object=false){
+    const found=attrs.filter(([name])=>key===name);
+    if(found.length>1||attrs.some(([name])=>!name)||found.some(([,span,,props])=>!span&&!(object&&props)))
+      throw Error('Dynamic or ambiguous attribute. Edit the expression in source.');
+    const [from,to]=found[0]?.[1]??found[0]?.[3]?.range??[at,at];
+    changes.push([from,to,(found.length?'':' '+key+'=')+encoded]);
+  }
+  const src=s=>attribute('src','"'+url(s)+'"');
+  if(field==='class'||field==='style'){
+    if(typeof value!=='string')throw Error('Expected a class list');
+    attribute(path.endsWith('x')?'className':'class','"'+escape(value)+'"');
+  }else if(field==='href'||field==='link'){
+    attribute('href','"'+url(value)+'"');
+  }else if(field==='src'||field==='icon'||field==='image'&&item.tag==='img'){
+    src(value);
+  }else if(field==='video'&&item.tag==='video'){
+    src(typeof value==='string'?value:value?.src);
+    if(value?.poster!=null)attribute('poster','"'+url(value.poster)+'"');
+  }else if(field==='map'&&item.tag==='iframe'){
+    src(value);
+  }else if(field==='map'&&path.endsWith('x')&&/Map$/.test(item.tag)){
+    const {lat,lng,address,zoom=15}=value??{};
+    if(!Number.isFinite(lat)||Math.abs(lat)>90||!Number.isFinite(lng)||Math.abs(lng)>180||
+      !Number.isFinite(zoom)||zoom<0||zoom>24||typeof address!=='string'||!address.trim())throw Error('Invalid map location');
+    const opts=attrs.find(a=>a[0]==='option');
+    if(opts&&!opts[3])throw Error('Dynamic map options. Edit the expression in source.');
+    const extra=opts?.[3].extra??[];
+    attribute('option','{{'+[...extra,JSON.stringify({lat,lng,address,zoom}).slice(1,-1)].join(',')+'}}',true);
+  }else throw Error('Unsupported edit for '+item.tag);
+  let updated=source;
+  for(const [from,to,insert] of changes.sort((a,b)=>b[0]-a[0]))updated=updated.slice(0,from)+insert+updated.slice(to);
   if(updated===source)throw Error('No change');
   elements(path,updated);
   return {updated};

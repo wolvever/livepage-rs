@@ -28,6 +28,10 @@ Keep the URLs private. They include read access for the preview. The client read
 
 Livepage detects common React entries, HTML, Vue components and DOM scripts. For unusual layouts use `livepage dev --entry src/Start.tsx`. For an entry under `src/`, keep edited modules there. A project with dependencies needs its normal installation. An empty folder can start with `index.html`, `App.tsx` or `App.vue`. Running `npm ci` in the Livepage checkout prepares shared React and Vue runtimes for bare folders. The first Vue component initializes an embedded compiler when the binary was built after dependency preparation.
 
+Use `livepage serve ROOT` for a private, machine-readable control session. It returns the API credentials directly. It supports an empty folder without registering a local CLI session. In an interactive shell, use `daemon` for automatic CLI discovery. A foreground `dev` on Unix can print the browser URL before its first session file is written. The CLI waits briefly for that file if the project directory is locked.
+
+Use `livepage pair --json` to invite a user's Chrome tab. Use `livepage unpair VIEWER_ID` to end its session. See [v1 API and pairing](api.md).
+
 ## Short results and visual checks
 
 Run these in the empty project after starting the daemon.
@@ -67,8 +71,8 @@ livepage preview --outDir dist
 The first command writes `dist/`. A live session supplies a snapshot of the saved revision. Without a session the CLI builds from disk. A draft blocks a live export. The native component build reuses compiled modules, CSS and npm code. It writes hashed JS and CSS, supported public assets and finally `index.html`. It skips identical files and leaves other files in place. Reserve custom output folders for builds. Livepage records these folders under `.livepage/outputs` so their contents stay out of source scans. Use a fresh directory or a ZIP for an exact file set. No command uploads files.
 
 ```text
-dist  1034679 B  16 changed  memory
-dist  1034679 B  0 changed  memory
+dist  891878 B  16 changed  memory
+dist  891878 B  0 changed  memory
 ```
 
 `--base` sets generated asset URLs. Root-relative URLs written inside app code still point at the root. Configure the host for client routes as needed. The preview's **Download ZIP** link remains tied to the displayed revision. The CLI adds deployment filenames and base options.
@@ -81,11 +85,62 @@ For a coding assistant, add this instruction to the project workflow if desired.
 
 > Use `livepage dev` for previews. Edit files directly, then run `livepage page` and `livepage lint`. Use `livepage screenshot` for layout. Use `livepage build --vite` when deployment needs the project's Vite configuration.
 
+## Production web builds
+
+```sh
+livepage build --web --outDir web-release
+livepage build --web --base /public/app/ --zip app.zip
+```
+
+The default native build reuses compact JS modules, CSS and the browser runtime from the preview. Use `--web` to run a fixed Vite build from an installed web project with an HTML entry. The preset ignores the project Vite config, targets ES2022 and maps `@` to `src`. It uses installed React or Vue support, named SVG components, and optional source and error-reporting transforms. Output remains in memory until requested. The revision, preset and base URL determine reuse. The frame retains the most recent Vite result. Use `--vite` when a project needs its own config. Both modes can execute installed code. Neither performs deployment.
+
+## Platform builds
+
+```sh
+livepage build --target expo-android --outDir android-export
+livepage build --target taro-h5
+livepage build --target cocos --outDir game
+livepage build --target native --outDir native-release
+```
+
+Use these local commands on a saved project with its SDK installed. Choose a new or empty directory. A `build:NAME` script in package.json takes precedence. It receives `LIVEPAGE_TARGET` and the absolute `LIVEPAGE_OUT_DIR`. The CLI checks for generated files and reports the byte count. It never accepts SDK commands from the HTTP API.
+
+| Target | Behavior without a matching script |
+| --- | --- |
+| expo, expo-web, expo-android, expo-ios | Run installed `expo export` for all platforms or the selected platform. These are JS bundles and assets. |
+| taro, taro-h5, taro-weapp | Run installed `taro build` for H5 or WeChat using the default dist directory. |
+| cocos, native, android, ios | Require a project script to select the installed SDK, export settings and artifacts. |
+
+The CLI does not install SDKs, sign applications, publish files or emulate devices. Keep project scripts inside the sandbox. Write ordinary files and directories to the requested output. Symlinks are rejected.
+
+## Fresh Chrome and an empty folder
+
+Each sample used a new Chrome 159 process, blank page, Livepage process, port and empty folder. A trial starts when the harness launches Livepage, after Chrome opens the blank page. Browser startup can still overlap the test. The timer excludes launching Chrome itself. The harness opens the preview and writes source concurrently. It measures two animation frames after the expected heading appears. The machine was a 16 GiB M1 Mac with a T7 SSD. Other processes were active.
+
+| Five-run median | Previous direct file | Current direct file | v1 API draft | v1 save complete |
+| --- | ---: | ---: | ---: | ---: |
+| React | 201.0 ms | 120.6 ms | 92.0 ms | 660.7 ms |
+| Vue template | 205.0 ms | 107.5 ms | 97.5 ms | 643.4 ms |
+| HTML | 233.3 ms | 122.2 ms | 95.7 ms | 567.2 ms |
+
+The previous binary was `247fc02`. The v1 test uses `livepage serve ROOT`, sends a complete first file as an in-memory draft and immediately calls save. It checks the saved revision and source on disk. The last column measures from launch to the save response, including disk sync. A normal edit without `draft:true` waits for persistence before responding. The direct test uses `livepage dev` and an ordinary file write.
+
+All three API medians reached the 100 ms target. Twelve of the 15 individual API samples were below 100 ms. The slowest took 114 ms. Direct writes missed the target. Filesystem latency varied while Chrome initialized its profile on the same drive. The first direct React sample on the previous binary took 2.74 seconds and is included.
+
+The server now registers a new empty project's CLI session in the background on Unix. Small initial frames can render in the document while the socket connects. A matching receipt avoids resending the first frame. Small standalone HTML fragments can load in the preview frame without another HTTP request. The build embeds the bare React and Vue runtimes when prepared by `npm ci`. Projects with installed dependencies retain their own versions.
+
+Run each command five times, changing `react` to `vue` or `html`. Use the same timer for each binary.
+
+```sh
+node scripts/bench-start.mjs . - - react --immediate
+node scripts/bench-start.mjs . - - react --api
+```
+
 ## Empty-folder latency
 
 There are three different clocks. **URL** starts before spawning `livepage dev`. **Launch to display** starts at the same time, then opens the URL and writes the first source file in parallel. **First edit** starts at the file write with a preview tab already open. Display is the second animation frame after the expected heading appears in the DOM. This approximates when a user sees the edit.
 
-Each trial used a fresh project, port, server process and page. One Chrome 159 process served five rounds on an M1 Mac with 16 GiB of RAM and an external SSD. The table shows medians. The reference binary was `0ff566a`. Neither binary had a project cache or local dependencies in the new folders.
+The following earlier comparison ended at `247fc02`. Each trial used a fresh project, port, server process and page. One Chrome 159 process served five rounds on an M1 Mac with 16 GiB of RAM and an external SSD. The table shows medians. The reference binary was `0ff566a`. Neither binary had a project cache or local dependencies in the new folders.
 
 | Entry | URL | Previous launch to display | New launch to display | Previous first edit | New first edit |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -94,7 +149,7 @@ Each trial used a fresh project, port, server process and page. One Chrome 159 p
 | Vue setup, typed ref and scoped CSS | 18 ms | 329 ms | 81 ms | 245 ms | 63 ms |
 | HTML | 16 ms | 135 ms | 93 ms | 62 ms | 52 ms |
 
-The target of 100 ms applies to the medians in this setup. Individual launches took longer. The very first React run took 409 ms.
+These medians met the 100 ms target in this setup. Individual launches took longer. The very first React run took 409 ms.
 
 **A new Chrome process for every trial gives different results.** In the earlier 644 ms React run, 482 ms elapsed before the URL appeared. Opening the URL and displaying the edit took another 161 ms. A new project initialized SQLite on disk. A prepared project reused its journal. Paired traces of the previous binary showed additional waits between creating the journal and announcing the URL. Browser startup and disk contention varied across runs.
 

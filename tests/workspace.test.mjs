@@ -409,3 +409,30 @@ test('Chrome page inspection starts clean and reports missing application resour
   assert.equal(next.ok,false);
   assert(next.issues.includes('404 /missing.json'));
 });
+
+test('v1 separates pool, workspace and browser credentials and pins exports to a revision',async t=>{
+  const {start}=await fixture(t);
+  const admin=await start('pool');
+  const call=(app,name,body,token=app.token)=>fetch(app.url+'v1/'+name,{
+    method:body?'POST':'GET',headers:{authorization:'Bearer '+token,'content-type':'application/json'},
+    body:body?JSON.stringify(body):undefined,
+  });
+  const a=await (await call(admin,'workspaces',{})).json();
+  const b=await (await call(admin,'workspaces',{})).json();
+  const invitation=await (await call(a,'pair',{})).json();
+  for(const key of [admin.token,b.token,invitation.viewer,new URL(invitation.url).hash.slice(1)]){
+    assert.equal((await call(a,'state',null,key)).status,401);
+  }
+  assert.equal((await call(admin,'workspaces',{},a.token)).status,401);
+  const draft=await (await call(a,'edit',{base:0,draft:true,changes:{'main.ts':original.replace('template','updated')}})).json();
+  assert.equal(draft.savedRevision,0);
+  assert.equal((await call(a,'bundle',{base:1})).status,409);
+  assert.equal((await (await call(a,'save',{base:1})).json()).savedRevision,1);
+  const release=await (await call(a,'build',{base:1})).json();
+  assert.equal(release.revision,1);
+  assert.equal((await call(a,'bundle',{base:0})).status,409);
+  const output=await call(a,'bundle',{base:1});
+  assert.equal(output.headers.get('content-type'),'application/zip');
+  assert(Buffer.from(await output.arrayBuffer()).includes('updated'));
+  assert.equal((await (await call(b,'state')).json()).revision,0);
+});
