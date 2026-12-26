@@ -6,8 +6,8 @@ Use [the v2 API](api.md) from a sandbox and [the CLI](cli.md) from a checkout. F
 
 | Source or target | Build output | Preview | Visual editing |
 | --- | --- | --- | --- |
-| React JSX or TSX | Native client and chunks. Static or hydrated output for renderable components. Vite options below | Live components or a supported `createRoot` entry | JSX source ranges, including components that forward the source marker to the DOM |
-| Vue 3 single-file component | Native client and chunks. Static and hydration for a component entry. Vite options below | Live `.vue` entry with inline template, script or script setup, plain or scoped CSS | Native elements inside the template |
+| React JSX, TSX or JSX in JavaScript | Native client and chunks. Static or hydrated output for renderable components. Vite options below | Live components or a supported `createRoot` entry | JSX source ranges, including components that forward the source marker to the DOM |
+| Vue 3 single-file component | Native client and chunks. Static and hydration for a component entry. Vite options below | Live `.vue` or [simple Vue bootstrap](startup.md) with inline template, script or script setup, plain or scoped CSS | Native elements inside the template |
 | DOM JavaScript or TypeScript | Native client and chunks | A default function that receives the mount element and can return cleanup code | Inspect the DOM. Edit the script directly |
 | Full HTML and multipage sites | Client mode copies documents, scripts, styles and supported assets | Browser frame. Text and attributes can update in place. Script or structural changes can reload the document | Literal HTML elements and attributes |
 | Tailwind 3 and npm dependencies | CSS and vendor assets shared by template. New imports or unindexed utilities can run the full tools | Live in the supported entries above | Edit class lists or source. No general CSS rule editor |

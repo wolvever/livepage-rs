@@ -64,6 +64,7 @@ fn stamp() -> blake3::Hasher {
             hash.update(b"livepage-2");
             hash.update(include_bytes!("styles.rs"));
             hash.update(include_bytes!("compiler.rs"));
+            hash.update(include_bytes!("vendor.rs"));
             hash.update(include_bytes!("graph.rs"));
             hash.update(include_bytes!("../Cargo.lock"));
             hash.update(include_bytes!("../package-lock.json"));

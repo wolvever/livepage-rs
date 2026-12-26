@@ -9,12 +9,14 @@ mod inputs;
 mod inspector;
 mod interface;
 mod limits;
+mod profile;
 mod project;
 mod release;
 mod server;
 mod store;
 mod styles;
 mod tools;
+mod vendor;
 mod vue;
 use std::env;
 

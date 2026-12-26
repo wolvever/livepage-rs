@@ -37,6 +37,7 @@ fn open(
     Arc<SessionFile>,
     Value,
 )> {
+    let mut profile = crate::profile::Startup::start();
     let listener = std::net::TcpListener::bind(("127.0.0.1", port))
         .with_context(|| format!("port {port} unavailable, omit --port for a free port"))?;
     listener.set_nonblocking(true)?;
@@ -48,7 +49,8 @@ fn open(
         Storage::Auto
     };
     let mut project = Project::discover(root.clone(), entry)?;
-    if engine == Engine::Vite {
+    profile.mark("discovery");
+    if engine == Engine::Vite || storage == Storage::Auto && project.prefers_vite_dev() {
         ensure!(
             root.join("node_modules/vite").is_dir(),
             "install project Vite first"
@@ -80,9 +82,12 @@ fn open(
     {
         anyhow::bail!("already running, use livepage preview or livepage stop")
     }
+    profile.mark("session-lock");
     let (workspace, error) = super::local(project, storage)?;
+    profile.mark("workspace-and-render");
     let app = App::new(workspace, host.clone(), &secret, None, error)?;
     let watcher = files::local(&app, if dir.is_dir() { &dir } else { &root })?;
+    profile.mark("app-and-watch");
     let session = Arc::new(SessionFile {
         path: file,
         #[cfg(unix)]
@@ -126,6 +131,7 @@ fn open(
     } else {
         register()?;
     }
+    profile.mark("registration");
     let status = app.status();
     let info = json!({"root":root,"pid":std::process::id(),"url":app.preview_url(),
         "entry":app.entry,"waiting":status.waiting,"error":status.error});

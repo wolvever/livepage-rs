@@ -83,7 +83,16 @@ export async function measure(p,app,engine,bin) {
     });
     async function launch(){
       child=start(engine,app,bin,p.stack);
-      child.stderr.on('data',line=>{log=(log+line).slice(-1800)});
+      const timings={};
+      if(process.env.LIVEPAGE_PROFILE==='1'&&engine.startsWith('livepage')){
+        if(row.startup)row.restart=timings;
+        else row.startup=timings;
+      }
+      createInterface({input:child.stderr}).on('line',line=>{
+        const stage=/^livepage ([a-z-]+) ([0-9.]+) ms$/.exec(line);
+        if(stage)timings[stage[1]]=Number(stage[2]);
+        else log=(log+line+'\n').slice(-1800);
+      });
       const lines=createInterface({input:child.stdout});
       const [line]=await Promise.race([
         once(lines,'line',{signal:AbortSignal.timeout(30000)}),
@@ -140,7 +149,7 @@ export async function measure(p,app,engine,bin) {
     row.editP50Ms=sorted[9];
     row.editP95Ms=sorted[18];
     row.server=memory(child.pid)[0];
-    if(engine==='vite'||engine==='bun-vite'){
+    if(engine!=='bun'){
       row.stage='restart';
       await page.goto('about:blank');
       await stop(child);

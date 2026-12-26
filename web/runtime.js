@@ -36,6 +36,8 @@ function createPreview(entry, env, live = true) {
     try {
       factory(spec => {
         if (links?.[spec]) return load(links[spec]);
+        if (spec === 'vue' && path === entry && capture?.vue)
+          return {...packages.vue, createApp: capture.vue};
         if (spec === 'react-dom/client' && path === entry) {
           const createRoot = () => ({render(value) { capture(value); }});
           return {...client, createRoot, default: {...client.default, createRoot}};
@@ -90,7 +92,25 @@ function createPreview(entry, env, live = true) {
     if (!hydrate) old.replaceWith(next);
     try {
       cache.delete(entry);
-      const component = load(entry, value => { element = value; }).default;
+      const capture = value => { element = value; };
+      if (packages.vue && !entry.endsWith('.vue')) {
+        capture.vue = (...args) => {
+          const app = packages.vue.createApp(...args);
+          const mount = app.mount;
+          app.mount = (target, ...rest) => {
+            if (target === '#app') {
+              target = document.createElement('div');
+              target.id = 'app';
+              next.appendChild(target);
+            }
+            const vm = mount.call(app, target, ...rest);
+            cleanup = () => app.unmount();
+            return vm;
+          };
+          return app;
+        };
+      }
+      const component = load(entry, capture).default;
       if (entry.endsWith('.vue')) {
         const app = hydrate ? packages.vue.createSSRApp(component) : packages.vue.createApp(component);
         app.config.errorHandler = e => { throw e; };
@@ -101,7 +121,7 @@ function createPreview(entry, env, live = true) {
         const root = hydrate ? client.hydrateRoot(next, tree) : client.createRoot(next);
         cleanup = () => root.unmount();
         if (!hydrate) packages['react-dom'].flushSync(() => root.render(tree));
-      } else {
+      } else if (!cleanup) {
         cleanup = component(next);
       }
     } catch (err) {

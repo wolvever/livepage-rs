@@ -946,6 +946,7 @@ fn listen(start: impl FnOnce(String, String) -> Result<(Router, Option<Shared>)>
 }
 
 fn local(mut project: Project, storage: Storage) -> Result<(Workspace, Option<String>)> {
+    let mut profile = crate::profile::Startup::start();
     let db = store::open(&project, storage)?;
     if store::recover(&db, &project.root)? {
         let dev = project.dev.take();
@@ -953,6 +954,7 @@ fn local(mut project: Project, storage: Storage) -> Result<(Workspace, Option<St
         project.dev = dev;
     }
     let mut workspace = Workspace::new(project, db, "local".into(), Session::Local)?;
+    profile.mark("journal");
     let error = if workspace.project.waiting {
         None
     } else {

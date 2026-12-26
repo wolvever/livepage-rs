@@ -220,6 +220,7 @@ pub(crate) fn detect(mut exists: impl FnMut(&str) -> bool) -> Option<String> {
         "src/index.jsx",
         "index.html",
         "index.htm",
+        "src/index.js",
         "App.tsx",
         "App.jsx",
         "App.vue",
@@ -238,9 +239,73 @@ pub(crate) fn detect(mut exists: impl FnMut(&str) -> bool) -> Option<String> {
     .map(str::to_owned)
 }
 
+// A simple Vue shell can use the same native SFC graph as a standalone App.vue.
+// An explicit HTML entry always retains document and project-config semantics.
+fn disk_entry(root: &Path) -> Option<String> {
+    let entry = detect(|name| root.join(name).is_file())?;
+    if entry != "index.html" || !root.join("src/App.vue").is_file() {
+        return Some(entry);
+    }
+    let small_text = |name: &str| {
+        let path = root.join(name);
+        let meta = path.symlink_metadata().ok()?;
+        (meta.is_file() && meta.len() <= 16384)
+            .then(|| fs::read_to_string(path).ok())
+            .flatten()
+    };
+    let html = small_text("index.html").unwrap_or_default();
+    if html.matches("<script").count() != 1
+        || html.contains("<style")
+        || html.contains("stylesheet")
+        || html.contains("<base")
+    {
+        return Some(entry);
+    }
+    // Keep authored markup in the HTML engine. Only replace a bare mount shell.
+    let body = if let Some((_, tail)) = html.split_once("<body>") {
+        tail.split_once("</body>").map_or(tail, |(body, _)| body)
+    } else {
+        html.trim_start().trim_start_matches("<!doctype html>")
+    };
+    let body = body
+        .split_whitespace()
+        .collect::<String>()
+        .replace('\'', "\"");
+    for ext in ["js", "ts", "mjs", "mts", "cjs", "cts"] {
+        let name = format!("vite.config.{ext}");
+        if root.join(&name).exists()
+            && !small_text(&name).is_some_and(|text| {
+                let compact: String = text
+                    .trim()
+                    .trim_end_matches(';')
+                    .split_whitespace()
+                    .collect();
+                text.contains("@vitejs/plugin-vue")
+                    && (compact.ends_with("defineConfig({plugins:[vue()],})")
+                        || compact.ends_with("defineConfig({plugins:[vue()]})")
+                        || compact.ends_with("default{plugins:[vue()]}"))
+            })
+        {
+            return Some(entry);
+        }
+    }
+    for main in ["src/main.ts", "src/main.js"] {
+        if body == format!(r#"<divid="app"></div><scripttype="module"src="/{main}"></script>"#)
+            && small_text(main).is_some_and(|text| {
+                text.contains("createApp")
+                    && text.contains("./App.vue")
+                    && (text.contains(".mount('#app')") || text.contains(r##".mount("#app")"##))
+            })
+        {
+            return Some(main.into());
+        }
+    }
+    Some(entry)
+}
+
 impl Project {
     pub fn discover(root: PathBuf, entry: Option<String>) -> Result<Self> {
-        let selected = entry.or_else(|| detect(|name| root.join(name).is_file()));
+        let selected = entry.or_else(|| disk_entry(&root));
         let waiting = selected.is_none();
         let mut project = Self::open(root, selected.unwrap_or_else(|| "index.html".to_owned()))?;
         project.waiting = waiting;
@@ -254,7 +319,7 @@ impl Project {
     // Build and warm need the entry graph, not a writable snapshot of every
     // file. HTML documents can refer to arbitrary paths and still need a scan.
     pub fn for_build(root: PathBuf, entry: Option<String>) -> Result<Self> {
-        let Some(entry) = entry.or_else(|| detect(|name| root.join(name).is_file())) else {
+        let Some(entry) = entry.or_else(|| disk_entry(&root)) else {
             let project = Self::discover(root, None)?;
             ensure!(
                 !project.waiting,
@@ -491,6 +556,45 @@ impl Project {
         Ok(site)
     }
 
+    fn vite_document(&self) -> bool {
+        let html = self.graph.draft.text(&self.graph.entry).unwrap_or_default();
+        self.configured
+            || html.contains("<script")
+                && [".tsx", ".jsx", ".vue", ".ts\"", ".ts'"]
+                    .iter()
+                    .any(|suffix| html.contains(suffix))
+    }
+
+    // Only local dev may keep a server. Pools and builds must pin exact revisions.
+    pub fn prefers_vite_dev(&self) -> bool {
+        if !(self.configured || self.graph.entry == "index.html" && self.vite_document()) {
+            return false;
+        }
+        self.inputs
+            .get("package.json")
+            .and_then(|manifest| serde_json::from_str::<serde_json::Value>(manifest).ok())
+            .is_some_and(|manifest| {
+                manifest["scripts"]["dev"].as_str().is_some_and(|cmd| {
+                    let mut words = cmd.split_whitespace();
+                    if words.next() != Some("vite") {
+                        return false;
+                    }
+                    // The adapter owns host, port and browser launch. Preserve the
+                    // explicit path for scripts with custom modes or config files.
+                    while let Some(arg) = words.next() {
+                        match arg {
+                            "--open" | "--strictPort" => {}
+                            "--port" if words.next().is_some_and(|v| v.parse::<u16>().is_ok()) => {}
+                            _ => return false,
+                        }
+                    }
+                    true
+                })
+            })
+            && (self.inputs.contains_key("index.html") || self.graph.draft.contains("index.html"))
+            && self.root.join("node_modules/vite").is_dir()
+    }
+
     pub fn render(&mut self) -> Result<Arc<Frame>> {
         let disk = std::mem::take(&mut self.initial_disk) && !self.waiting;
         if self.waiting {
@@ -511,13 +615,7 @@ impl Project {
             return self.site(Backend::Vite);
         }
         if document(&self.graph.entry) {
-            let html = self.graph.draft.text(&self.graph.entry).unwrap_or_default();
-            let vite = self.configured
-                || html.contains("<script")
-                    && [".tsx", ".jsx", ".vue", ".ts\"", ".ts'"]
-                        .iter()
-                        .any(|suffix| html.contains(suffix));
-            return self.site(if vite {
+            return self.site(if self.vite_document() {
                 Backend::Vite
             } else {
                 Backend::Document
@@ -615,6 +713,8 @@ impl Project {
             Arc::new("globalThis.__packages={};".into())
         } else if let Some(runtime) = runtime(&self.root, &view) {
             runtime
+        } else if let Some(js) = crate::vendor::bundle(&self.root, &view.packages)? {
+            Arc::new(js)
         } else {
             Arc::new(tools.run(json!({"packages":view.packages}))?)
         };

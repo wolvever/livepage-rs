@@ -93,7 +93,7 @@ pub fn compile(name: &str, source: &str) -> Result<Unit> {
     ensure!(!source.trim().is_empty(), "{name}: empty source");
     let cm: Lrc<SourceMap> = Default::default();
     let file = cm.new_source_file(FileName::Custom(name.into()).into(), source.to_owned());
-    let jsx = name.ends_with('x');
+    let jsx = name.ends_with('x') || name.ends_with(".js");
     let syntax = Syntax::Typescript(TsSyntax {
         tsx: jsx,
         ..Default::default()

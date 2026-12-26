@@ -226,6 +226,15 @@ impl Graph {
                     css,
                     ..compile(path, &code)?
                 }
+            } else if path.ends_with(".svg") {
+                // The same self-contained asset works in the live graph and offline builds.
+                let svg = serde_json::to_string(text.as_ref())?;
+                Unit {
+                    code: format!(
+                        "exports.__esModule=true;exports.default='data:image/svg+xml;charset=utf-8,'+encodeURIComponent({svg});"
+                    ),
+                    ..Unit::default()
+                }
             } else if path.ends_with(".css") {
                 Unit {
                     css: text.into_owned(),

@@ -16,6 +16,8 @@ Run `livepage dev` to start watching and warming a project. Use `dev -d` for bac
 
 See the [complete API, CLI and framework reference](docs/reference.md) for supported builds, previews and visual edits. See [large checkouts and FULL sync](docs/scale.md) for build, preview, memory and recovery results.
 
+See [startup profiling and the new native entry support](docs/startup.md).
+
 See [web preview and release checks](docs/web-preview.md) for engine selection, local Vite hot updates, task pages, source archives and the 1,000-workspace results.
 
 ## Two browser workflows
