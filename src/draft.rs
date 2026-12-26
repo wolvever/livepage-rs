@@ -28,7 +28,7 @@ pub enum Change {
 
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 struct File {
-    text: String,
+    text: Arc<String>,
     tail: String,
 }
 
@@ -53,7 +53,7 @@ pub fn valid_name(path: &str) -> bool {
         })
         && matches!(
             path.rsplit('.').next(),
-            Some("tsx" | "jsx" | "js" | "ts" | "css" | "vue")
+            Some("tsx" | "jsx" | "js" | "ts" | "css" | "vue" | "html" | "svg" | "mjs")
         )
 }
 
@@ -133,20 +133,27 @@ impl Draft {
                     self.files.insert(
                         path.to_owned(),
                         Some(File {
-                            text: text.to_owned(),
+                            text: Arc::new(text.to_owned()),
                             tail: String::new(),
                         }),
                     );
                 }
                 Some(Change::Replace { find, replace }) => {
                     let at = replacements[path];
-                    self.local(path)
-                        .text
+                    Arc::make_mut(&mut self.local(path).text)
                         .replace_range(at..at + find.len(), replace);
                 }
                 Some(Change::Append { append, tail }) => {
                     let file = self.local(path);
-                    file.text.push_str(append);
+                    if let Some(text) = Arc::get_mut(&mut file.text) {
+                        text.push_str(append);
+                    } else if !append.is_empty() {
+                        // A fork needs one allocation. Cloning then growing doubles the buffer.
+                        let mut text = String::with_capacity(file.text.len() + append.len());
+                        text.push_str(&file.text);
+                        text.push_str(append);
+                        file.text = Arc::new(text);
+                    }
                     file.tail.clone_from(tail);
                 }
             }
@@ -175,6 +182,19 @@ impl Draft {
         } else {
             Cow::Owned(format!("{}{}", f.text, f.tail))
         })
+    }
+
+    pub fn shared_text(&self, path: &str) -> Option<Arc<String>> {
+        let f = self.file(path)?;
+        Some(if f.tail.is_empty() {
+            Arc::clone(&f.text)
+        } else {
+            Arc::new(format!("{}{}", f.text, f.tail))
+        })
+    }
+
+    pub fn template_text(&self, path: &str) -> Option<&str> {
+        Some(self.base.get(path)?.as_ref()?.text.as_str())
     }
 
     pub fn contains(&self, path: &str) -> bool {

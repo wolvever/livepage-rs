@@ -1,3 +1,4 @@
+import {exampleCopy} from '../scripts/example.mjs';
 // --check only tests Claude Code's stdio connection. --run sends example code to the configured model.
 import assert from 'node:assert/strict';
 import {spawn, execFile} from 'node:child_process';
@@ -29,7 +30,8 @@ async function benchmark([name,example,entry,task], browser) {
   const dir = await mkdtemp(join(tmpdir(),'livepage-claude-'));
   const local = {HOME:dir, CLAUDE_CONFIG_DIR:join(dir,'.claude'), PATH:process.env.PATH, TMPDIR:dir,
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC:'1', DISABLE_AUTOUPDATER:'1'};
-  const server = spawn(bin,['serve','examples/'+example,entry],{env:local,stdio:['ignore','pipe','inherit']});
+  const fixture=await exampleCopy('examples/'+example);
+  const server = spawn(bin,['serve',fixture.root,entry],{env:local,stdio:['ignore','pipe','inherit']});
   let page;
   try {
     const [data] = await once(server.stdout,'data',{signal:AbortSignal.timeout(60000)});
@@ -95,6 +97,7 @@ async function benchmark([name,example,entry,task], browser) {
   } finally {
     await page?.close();
     server.kill();
+    await fixture.remove();
     await rm(dir,{recursive:true,force:true});
   }
 }

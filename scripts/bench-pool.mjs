@@ -4,7 +4,8 @@ import {spawn} from 'node:child_process';
 import {once} from 'node:events';
 import {request} from 'node:http';
 import {json} from 'node:stream/consumers';
-import {readFile, readdir, stat} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {mkdtemp, rm, readFile, readdir, stat} from 'node:fs/promises';
 import {resolve} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 import assert from 'node:assert/strict';
@@ -85,6 +86,7 @@ async function edit(i) {
     base:0, changes:{[path]:source.replace(heading, label(i))},
   });
   assert.equal(response.error, null);
+  assert.equal(response.savedRevision,1);
   const patch = await next;
   assert.equal(patch.revision, 1);
   assert.deepEqual(Object.keys(patch.changes), [path]);
@@ -94,8 +96,10 @@ async function edit(i) {
 }
 
 report.cache = await snapshot();
+const store=await mkdtemp(resolve(tmpdir(),'livepage-pool-'));
+const launch=()=>spawn(bin,['pool',root,entry],{env:{...process.env,LIVEPAGE_STORE:store},stdio:['ignore','pipe','inherit']});
 const start = now();
-const pool = spawn(bin, ['pool', root, entry], {stdio:['ignore','pipe','inherit']});
+let pool=launch();
 let browser;
 try {
   const [data] = await Promise.race([
@@ -155,6 +159,27 @@ try {
     assert.equal(state.error, null);
   });
   report.edited = memory(pool.pid, pid);
+  report.driverAfterSavesMiB=physical(String(process.pid));
+  const journal = async () => (await Promise.all((await readdir(store)).filter(f=>!f.endsWith('-shm')).sort().map(async name=>{
+    const {size,mtimeMs}=await stat(resolve(store,name));
+    return {name,size,mtimeMs};
+  })));
+  const beforeDraft = await journal();
+  report.draftToPatch=await batch(async i=>{
+    const next=receive(sockets[i]);
+    const result=await api(workspaces[i],'edit','POST',{
+      base:1,changes:{[path]:{append:'\n/* transient',tail:' */'}}
+    });
+    assert.equal(result.revision,2);
+    assert.equal(result.savedRevision,1);
+    assert.equal(result.error,null);
+    const patch=await next;
+    assert.equal(patch.incomplete,true);
+    sockets[i].send('{"revision":2}');
+  });
+  assert.deepEqual(await journal(),beforeDraft);
+  report.drafting=memory(pool.pid,pid);
+  report.poolPeakMiB=physical('--peak', String(pool.pid));
   report.driverPhysicalMiB = physical(String(process.pid));
   report.driverRssMiB = round(process.memoryUsage().rss / 1048576);
   await browser.close();
@@ -164,9 +189,29 @@ try {
   await closed;
   await delay(400);
   [report.released] = memory(pool.pid);
+  const stopped=once(pool,'exit');
+  pool.kill('SIGKILL');
+  await stopped;
+  report.storeBytes=(await Promise.all((await readdir(store)).map(async name=>(await stat(resolve(store,name))).size))).reduce((a,b)=>a+b,0);
+  const resumeStart=now();
+  pool=launch();
+  const restarted=JSON.parse((await once(pool.stdout,'data',{signal:AbortSignal.timeout(60000)}))[0]);
+  report.restartMs=round(now()-resumeStart);
+  report.reopen=await batch(async i=>{
+    const workspace=await api(restarted,'workspaces','POST',{id:workspaces[i].id});
+    workspaces[i]=workspace;
+  });
+  report.restartToAllReopenedMs=round(now()-resumeStart);
+  report.recoveredCheck=await batch(async i=>{
+    const inspected=await api(workspaces[i],'inspect','POST',{path});
+    assert.equal(inspected.compiledRevision,1);
+    assert.equal(inspected.source,source.replace(heading,label(i)));
+  });
+  [report.recovered]=memory(pool.pid);
   assert.deepEqual(await snapshot(), report.cache);
   console.log(JSON.stringify(report));
 } finally {
   await browser?.close();
-  pool.kill();
+  if(pool.exitCode===null&&!pool.killed){const ended=once(pool,'exit');pool.kill();await ended;}
+  await rm(store,{recursive:true,force:true});
 }

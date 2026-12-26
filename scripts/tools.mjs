@@ -62,7 +62,36 @@ function style({css, content, isolated}) {
   return processor.process(css, {from:undefined}).then(result => result.css);
 }
 
+// Render the pinned module graph. Never resolve a local import from the working tree.
+async function render({render:entry, modules, env}) {
+  const cache=new Map();
+  function load(path) {
+    if(cache.has(path)) return cache.get(path);
+    const unit=modules[path], exports={};
+    if(!unit) throw Error('Missing module '+path);
+    cache.set(path,exports);
+    new Function('require','exports','__env',unit.code)(spec => {
+      if(unit.links?.[spec]) return load(unit.links[spec]);
+      const pkg=project(spec);
+      return pkg?.__esModule ? pkg : {...pkg, default:pkg, __esModule:true};
+    },exports,env);
+    return exports;
+  }
+  const component=load(entry).default;
+  if(entry.endsWith('.vue')) {
+    return project('vue/server-renderer').renderToString(project('vue').createSSRApp(component));
+  }
+  if(!entry.endsWith('x') || !component) throw Error('Use a default React or Vue component for prerendering');
+  return project('react-dom/server').renderToString(project('react').createElement(component));
+}
+
 async function run(request) {
+  if(request.vite)return (await import('./site.mjs')).buildSite(request.vite);
+  if(request.select||request.mark){
+    const {mark,select}=await import('./selection.mjs');
+    return JSON.stringify(request.mark?mark(request.mark):select(request.select));
+  }
+  if (request.render) return render(request);
   if (request.vue) {
     const {compileVue} = await import('../web/sfc.mjs');
     return JSON.stringify(compileVue(request.vue, request.source));

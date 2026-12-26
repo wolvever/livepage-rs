@@ -80,24 +80,25 @@ function createPreview(entry, env, live = true) {
     }
   }
 
-  function mount() {
+  function mount(hydrate = false) {
     const old = document.getElementById('root');
-    const next = document.createElement('div');
+    const next = hydrate ? old : document.createElement('div');
     next.id = 'root';
     let cleanup, element;
-    old.replaceWith(next);
+    if (!hydrate) old.replaceWith(next);
     try {
       cache.delete(entry);
       const component = load(entry, value => { element = value; }).default;
       if (entry.endsWith('.vue')) {
-        const app = packages.vue.createApp(component);
+        const app = hydrate ? packages.vue.createSSRApp(component) : packages.vue.createApp(component);
         app.config.errorHandler = e => { throw e; };
         cleanup = () => app.unmount();
         app.mount(next);
       } else if (element !== undefined || entry.endsWith('x')) {
-        const root = client.createRoot(next);
+        const tree = element ?? packages.react.createElement(component);
+        const root = hydrate ? client.hydrateRoot(next, tree) : client.createRoot(next);
         cleanup = () => root.unmount();
-        packages['react-dom'].flushSync(() => root.render(element ?? packages.react.createElement(component)));
+        if (!hydrate) packages['react-dom'].flushSync(() => root.render(tree));
       } else {
         cleanup = component(next);
       }

@@ -1,0 +1,501 @@
+// One journal per template. No SQL writes or private file trees at workspace creation.
+use crate::project::Project;
+use anyhow::{Context, Result, ensure};
+use livepage_rs::{Change, Draft, Edit, valid_name};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::Write,
+    path::Path,
+    sync::{Arc, Mutex},
+};
+
+type Files = BTreeMap<String, Option<Arc<String>>>;
+pub type Database = Arc<Mutex<Connection>>;
+#[derive(Clone, Copy, PartialEq)]
+pub enum Storage {
+    Local,
+    Pool,
+}
+pub enum Session {
+    Local,
+    New,
+    Reopen,
+}
+#[derive(Clone, Copy, PartialEq)]
+pub enum Origin {
+    Agent,
+    Watcher,
+}
+pub fn open(project: &Project, storage: Storage) -> Result<Database> {
+    let pool = storage == Storage::Pool;
+    let root = &project.root;
+    let dir = std::env::var_os("LIVEPAGE_STORE")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            if pool {
+                root.parent().unwrap_or(root).join(".livepage-workspaces")
+            } else {
+                root.join(".livepage")
+            }
+        });
+    ensure!(!dir.is_symlink(), "symlinked storage directory");
+    fs::create_dir_all(&dir)?;
+    let mut hash = blake3::Hasher::new();
+    hash.update(root.as_os_str().as_encoded_bytes())
+        .update(&[u8::from(pool)])
+        .update(project.graph.entry.as_bytes());
+    if pool {
+        for name in project.graph.draft.names() {
+            hash.update(name.as_bytes()).update(&[0]);
+            hash.update(
+                blake3::hash(
+                    project
+                        .graph
+                        .draft
+                        .text(name)
+                        .context("missing source")?
+                        .as_bytes(),
+                )
+                .as_bytes(),
+            );
+        }
+    }
+    let path = dir.join(format!("{}.sqlite", hash.finalize()));
+    ensure!(!path.is_symlink(), "symlinked storage file");
+    let db = Connection::open(path)?;
+    if !pool {
+        db.execute_batch("PRAGMA locking_mode=EXCLUSIVE;")?;
+    }
+    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA wal_autocheckpoint=8192;
+        CREATE TABLE IF NOT EXISTS versions(id TEXT,rev INTEGER,patch TEXT,prior TEXT,PRIMARY KEY(id,rev)) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS recovery(id TEXT PRIMARY KEY,prior TEXT,patch TEXT);
+        CREATE TABLE IF NOT EXISTS assets(hash TEXT PRIMARY KEY,content TEXT);
+        CREATE TABLE IF NOT EXISTS pins(id TEXT, rev INTEGER, mode TEXT, manifest TEXT, PRIMARY KEY(id,rev,mode));
+        CREATE TABLE IF NOT EXISTS notes(id TEXT,rev INTEGER,body TEXT);")?;
+    if pool && std::env::var_os("LIVEPAGE_SYNC_FULL").is_none() {
+        db.execute_batch("PRAGMA synchronous=NORMAL;")?;
+    }
+    Ok(Arc::new(Mutex::new(db)))
+}
+
+pub fn lock(db: &Database) -> Result<std::sync::MutexGuard<'_, Connection>> {
+    db.lock().map_err(|_| anyhow::anyhow!("store unavailable"))
+}
+
+fn head(db: &Connection, id: &str) -> Result<u64> {
+    Ok(db.query_row(
+        "SELECT coalesce(max(rev),0) FROM versions WHERE id=?",
+        [id],
+        |row| row.get(0),
+    )?)
+}
+
+// A stored span always refers to the immutable template, never a previous edit.
+// The last record for each path is sufficient, including after a restore.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+enum Stored<'a> {
+    Full(std::borrow::Cow<'a, str>),
+    Span(usize, usize, std::borrow::Cow<'a, str>),
+}
+
+impl<'a> Stored<'a> {
+    fn between(original: Option<&str>, new: &'a str) -> Self {
+        let Some(old) = original else {
+            return Self::Full(new.into());
+        };
+        let mut start = old
+            .bytes()
+            .zip(new.bytes())
+            .take_while(|(a, b)| a == b)
+            .count();
+        while !new.is_char_boundary(start) {
+            start -= 1;
+        }
+        let mut common = old[start..]
+            .bytes()
+            .rev()
+            .zip(new[start..].bytes().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        while !new.is_char_boundary(new.len() - common) {
+            common -= 1;
+        }
+        if start + common < 24 {
+            return Self::Full(new.into());
+        }
+        Self::Span(
+            start,
+            old.len() - common,
+            new[start..new.len() - common].into(),
+        )
+    }
+
+    fn expand(self, original: Option<&str>) -> Result<String> {
+        match self {
+            Self::Full(text) => Ok(text.into_owned()),
+            Self::Span(start, end, text) => {
+                let old = original.context("missing template source")?;
+                ensure!(
+                    start <= end && old.is_char_boundary(start) && old.is_char_boundary(end),
+                    "invalid stored range"
+                );
+                Ok(format!("{}{}{}", &old[..start], text, &old[end..]))
+            }
+        }
+    }
+}
+
+fn overlay(db: &Connection, id: &str, rev: u64, draft: &Draft) -> Result<Files> {
+    let mut state = BTreeMap::new();
+    let mut statement =
+        db.prepare("SELECT patch FROM versions WHERE id=? AND rev<=? ORDER BY rev")?;
+    for row in statement.query_map(params![id, rev], |r| r.get::<_, String>(0))? {
+        state.extend(serde_json::from_str::<BTreeMap<String, Option<Stored>>>(
+            &row?,
+        )?);
+    }
+    state
+        .into_iter()
+        .map(|(key, record)| {
+            let source = record
+                .map(|v| v.expand(draft.template_text(&key)))
+                .transpose()?;
+            Ok((key, source.map(Arc::new)))
+        })
+        .collect()
+}
+
+fn edit(base: u64, files: Files) -> Edit {
+    Edit {
+        base,
+        changes: files
+            .into_iter()
+            .map(|(k, v)| (k, v.map(Arc::unwrap_or_clone).map(Change::Set)))
+            .collect(),
+    }
+}
+
+fn read(root: &Path, name: &str) -> Result<Option<Arc<String>>> {
+    ensure!(
+        valid_name(name)
+            && !name.ends_with(".d.ts")
+            && !name
+                .split('/')
+                .any(|p| matches!(p, "node_modules" | "dist" | "public" | "target")),
+        "invalid source path {name}"
+    );
+    let mut path = root.to_owned();
+    for part in name.split('/') {
+        path.push(part);
+        ensure!(!path.is_symlink(), "symlink in {name}");
+    }
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(Arc::new(text))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+// Only replace the bytes we inspected. The journal allows an interrupted batch to be reversed.
+fn write(root: &Path, expected: &Files, changes: &Files) -> Result<()> {
+    for (name, value) in changes {
+        let current = read(root, name)?;
+        if current == *value {
+            continue;
+        }
+        ensure!(
+            expected.get(name) == Some(&current),
+            "external change in {name}"
+        );
+        let path = root.join(name);
+        if let Some(text) = value {
+            let dir = path.parent().context("missing parent")?;
+            fs::create_dir_all(dir)?;
+            let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+            if let Ok(old) = path.metadata() {
+                tmp.as_file().set_permissions(old.permissions())?;
+            }
+            tmp.write_all(text.as_bytes())?;
+            tmp.as_file().sync_all()?;
+            tmp.persist(path)?;
+        } else {
+            fs::remove_file(path)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn recover(db: &Database, root: &Path) -> Result<bool> {
+    let db = lock(db)?;
+    let record = db
+        .query_row(
+            "SELECT prior,patch FROM recovery WHERE id='local'",
+            [],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    if let Some((prior, patch)) = record {
+        write(
+            root,
+            &serde_json::from_str(&patch)?,
+            &serde_json::from_str(&prior)?,
+        )?;
+        db.execute("DELETE FROM recovery WHERE id='local'", [])?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+#[derive(Clone)]
+pub struct Workspace {
+    pub project: Project,
+    pub db: Database,
+    pub id: String,
+    pub saved: u64,
+    pub pool: bool,
+    prior: Files,
+}
+
+impl Workspace {
+    pub fn new(mut project: Project, db: Database, id: String, session: Session) -> Result<Self> {
+        let pool = !matches!(session, Session::Local);
+        let resume = !matches!(session, Session::New);
+        let mut saved = 0;
+        if resume {
+            let conn = lock(&db)?;
+            saved = head(&conn, &id)?;
+            if saved > 0 {
+                if pool {
+                    project
+                        .graph
+                        .apply(&edit(0, overlay(&conn, &id, saved, &project.graph.draft)?))?;
+                }
+                project.graph.draft.revision = saved;
+            }
+        }
+        if pool && saved > 0 {
+            project.render()?;
+        }
+        Ok(Self {
+            project,
+            db,
+            id,
+            saved,
+            pool,
+            prior: Files::new(),
+        })
+    }
+
+    pub fn latest(&self) -> bool {
+        self.project.graph.draft.revision == self.saved
+    }
+
+    pub fn watch_echo(&self, name: &str, bytes: Option<&str>) -> bool {
+        self.prior
+            .get(name)
+            .is_some_and(|prior| prior.as_deref().map(String::as_str) == bytes)
+    }
+
+    pub fn diff(&self) -> Files {
+        self.prior
+            .iter()
+            .filter_map(|(name, old)| {
+                let new = self.project.graph.draft.shared_text(name);
+                (new != *old).then(|| (name.to_owned(), new))
+            })
+            .collect()
+    }
+
+    pub fn apply(&mut self, edit: &Edit) -> Result<()> {
+        let original = &self.project.graph.draft;
+        for name in edit.changes.keys() {
+            ensure!(
+                valid_name(name)
+                    && (!self.project.graph.entry.starts_with("src/") || name.starts_with("src/")),
+                "invalid source path {name}"
+            );
+        }
+        let before: Files = edit
+            .changes
+            .keys()
+            .filter(|name| !self.prior.contains_key(*name))
+            .map(|name| (name.clone(), original.shared_text(name)))
+            .collect();
+        self.project.graph.apply(edit)?;
+        self.prior.extend(before);
+        Ok(())
+    }
+
+    pub fn restore(&self, revision: u64) -> Result<Edit> {
+        let mut changes = self.prior.clone();
+        let db = lock(&self.db)?;
+        if revision != 0 {
+            ensure!(
+                db.prepare("SELECT 1 FROM versions WHERE id=? AND rev=?")?
+                    .exists(params![self.id, revision])?,
+                "unknown checkpoint"
+            );
+        }
+        if self.pool {
+            let old = overlay(&db, &self.id, revision, &self.project.graph.draft)?;
+            for key in overlay(&db, &self.id, self.saved, &self.project.graph.draft)?.keys() {
+                let value = old.get(key).cloned().unwrap_or_else(|| {
+                    self.project
+                        .graph
+                        .draft
+                        .template_text(key)
+                        .map(|s| Arc::new(s.to_owned()))
+                });
+                changes.insert(key.clone(), value);
+            }
+        } else {
+            let mut stmt =
+                db.prepare("SELECT prior FROM versions WHERE id=? AND rev>? ORDER BY rev DESC")?;
+            for row in stmt.query_map(params![self.id, revision], |r| r.get::<_, String>(0))? {
+                changes.extend(serde_json::from_str::<Files>(&row?)?);
+            }
+        }
+        Ok(edit(self.project.graph.draft.revision, changes))
+    }
+
+    // A syntactically broken, as-yet unimported module must not be persisted
+    // just because the entry still compiles. Only inspect pending source paths.
+    pub fn render_checked(&mut self) -> Result<Arc<crate::project::Frame>> {
+        let previous = self.project.frame.clone();
+        let frame = self.project.render()?;
+        if !frame.incomplete && frame.site.is_none() {
+            for name in self.prior.keys() {
+                if frame.view.modules.contains_key(name) {
+                    continue;
+                }
+                if let Some(text) = self.project.graph.draft.text(name) {
+                    let result = if name.ends_with(".vue") {
+                        self.project
+                            .tools
+                            .run(json!({"vue":name,"source":text}))
+                            .map(|_| ())
+                    } else if name.ends_with(".js") || name.ends_with(".ts") || name.ends_with("sx")
+                    {
+                        livepage_rs::compile(name, &text).map(|_| ())
+                    } else {
+                        Ok(())
+                    };
+                    if let Err(error) = result {
+                        self.project.frame = previous;
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        Ok(frame)
+    }
+
+    pub fn save(&mut self, origin: Origin) -> Result<()> {
+        let revision = self.project.graph.draft.revision;
+        ensure!(
+            self.project
+                .frame
+                .as_ref()
+                .is_some_and(|f| !f.incomplete && f.revision == revision),
+            "incomplete or invalid draft"
+        );
+        if revision == self.saved {
+            return Ok(());
+        }
+        let changes = self.diff();
+        let patch = if self.pool {
+            let spans: BTreeMap<_, _> = changes
+                .iter()
+                .map(|(name, text)| {
+                    let old = self.project.graph.draft.template_text(name);
+                    (name, text.as_deref().map(|s| Stored::between(old, s)))
+                })
+                .collect();
+            serde_json::to_string(&spans)?
+        } else {
+            serde_json::to_string(&changes)?
+        };
+        let disk = !self.pool && origin == Origin::Agent && !changes.is_empty();
+        let mut db = lock(&self.db)?;
+        let prior = if self.pool {
+            String::new()
+        } else {
+            serde_json::to_string(&self.prior)?
+        };
+        let root = &self.project.root;
+        if disk {
+            for (name, old) in &self.prior {
+                ensure!(read(root, name)? == *old, "external change in {name}");
+            }
+            db.execute(
+                "INSERT INTO recovery VALUES(?,?,?)",
+                params![self.id, prior, patch],
+            )?;
+        }
+        let mut commit = || -> Result<()> {
+            if disk {
+                write(root, &self.prior, &changes)?;
+            }
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            ensure!(
+                head(&tx, &self.id)? == self.saved,
+                "workspace changed in another process"
+            );
+            tx.execute(
+                "INSERT INTO versions VALUES(?,?,?,?)",
+                params![self.id, revision, patch, prior],
+            )?;
+            if disk {
+                tx.execute("DELETE FROM recovery WHERE id=?", [&self.id])?;
+            }
+            tx.commit()?;
+            Ok(())
+        };
+
+        if let Err(error) = commit() {
+            if disk {
+                write(root, &changes, &self.prior)?;
+                db.execute("DELETE FROM recovery WHERE id=?", [&self.id])?;
+            }
+            return Err(error);
+        }
+        self.saved = revision;
+        self.prior.clear();
+        Ok(())
+    }
+
+    pub fn changes(&self, base: u64) -> Result<Value> {
+        ensure!(
+            self.project.graph.draft.revision == base,
+            "revision conflict"
+        );
+        Ok(
+            json!({"revision":base,"savedRevision":self.saved,"changes":self.diff(),"before":self.prior}),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn spans_round_trip_utf8() -> Result<()> {
+        let old = "header long enough for a span 你好 rest of the module";
+        for text in [
+            "header long enough for a span 他们 rest of the module",
+            old,
+            "",
+            "new file",
+            "header long enough for a span 👩‍🔬",
+        ] {
+            let saved = serde_json::to_string(&Stored::between(Some(old), text))?;
+            let restored: Stored = serde_json::from_str(&saved)?;
+            assert_eq!(restored.expand(Some(old))?, text);
+        }
+        Ok(())
+    }
+}

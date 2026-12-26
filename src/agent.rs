@@ -17,16 +17,23 @@ pub struct Client {
 fn tools() -> Value {
     let revision = json!({"type":"integer","minimum":0});
     json!([
+        {"name":"source","description":"Return saved project source files for export.","inputSchema":{"type":"object","properties":{"base":revision},"required":["base"]}},
+        {"name":"comments","description":"Read or add review comments on a pinned revision.","inputSchema":{"type":"object","properties":{"base":revision,"comment":{"type":"object","properties":{"text":{"type":"string"}}}},"required":["base"]}},
+        {"name":"locate","description":"Get a revision-bound target by source path, tag and zero-based index.","inputSchema":{"type":"object","properties":{"base":revision,"path":{"type":"string"},"tag":{"type":"string"},"index":revision},"required":["base","path"]}},
+        {"name":"verify","description":"Check an open preview by selector. Optionally click, assert text or locate its source. Choose viewer from preview.","inputSchema":{"type":"object","properties":{"base":revision,"viewer":{"type":"string"},"route":{"type":"string"},"selector":{"type":"string"},"action":{"enum":["read","click","locate","selection"]},"expect":{"type":"string"},"after":{"type":"string"}},"required":["base"]}},
+        {"name":"save","description":"Save the complete current draft.","inputSchema":{"type":"object","properties":{"base":revision},"required":["base"]}},
+        {"name":"diff","description":"Read pending source changes against the saved revision.","inputSchema":{"type":"object","properties":{"base":revision},"required":["base"]}},
+        {"name":"restore","description":"Restore a checkpoint as a new revision or discard drafts if revision is omitted.","inputSchema":{"type":"object","properties":{"base":revision,"revision":revision},"required":["base"]}},
         {"name":"state","description":"Read the draft revision, compiler error and viewer status.",
          "inputSchema":{"type":"object","properties":{}}},
         {"name":"preview","description":"Get the user preview URL and last rendered h1. After edits use waitMs 2000 to await the current browser receipt. Ready is false without a connected viewer.",
          "inputSchema":{"type":"object","properties":{"waitMs":{"type":"integer","minimum":0,"maximum":5000}}}},
         {"name":"inspect","description":"List workspace files and npm imports. Give a path to read its current source and resolved imports. Use offset to continue a long file.",
          "inputSchema":{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","minimum":0}}}},
-        {"name":"build","description":"Build the exact current revision and return the user preview URL, downloadable static ZIP URL and file manifest. Links are local and the ZIP expires on edits. Pass known filename-to-hash pairs to see changed files.",
-         "inputSchema":{"type":"object","properties":{"base":revision,"known":{"type":"object","additionalProperties":{"type":"string"}}},"required":["base"]}},
+        {"name":"build","description":"Build the exact current revision and return the user preview URL, downloadable static ZIP URL and file manifest. Review and ZIP links are pinned for this session. Pass known filename-to-hash pairs to see changed files.",
+         "inputSchema":{"type":"object","properties":{"base":revision,"mode":{"enum":["client","chunks","static","hydrate","vite"]},"known":{"type":"object","additionalProperties":{"type":"string"}}},"required":["base"]}},
         {"name":"edit","description":"Apply an atomic file batch at base revision. For small edits use {find,replace} with one exact match. You can also send full source, null to delete, or {append,tail} to stream. Check error before building.",
-         "inputSchema":{"type":"object","properties":{"base":revision,"changes":{"type":"object","additionalProperties":{"anyOf":[{"type":"string"},{"type":"null"},{"type":"object","properties":{"find":{"type":"string"},"replace":{"type":"string"}},"required":["find","replace"]},{"type":"object","properties":{"append":{"type":"string"},"tail":{"type":"string"}},"required":["append"]}]}}},"required":["base","changes"]}}
+         "inputSchema":{"type":"object","properties":{"base":revision,"target":{"type":"object"},"scope":{"enum":["all"]},"field":{"enum":["text","class","href","src"]},"value":{"type":"string"},"draft":{"type":"boolean"},"dryRun":{"type":"boolean"},"changes":{"type":"object","additionalProperties":{"anyOf":[{"type":"string"},{"type":"null"},{"type":"object","properties":{"find":{"type":"string"},"replace":{"type":"string"}},"required":["find","replace"]},{"type":"object","properties":{"append":{"type":"string"},"tail":{"type":"string"}},"required":["append"]}]}}},"required":["base"],"oneOf":[{"required":["changes"]},{"required":["target","field","value"]}]}}
     ])
 }
 
@@ -65,7 +72,8 @@ impl Client {
                 .get(url)
                 .header("Authorization", &self.auth)
                 .call()?,
-            "inspect" | "edit" | "preview" | "build" => self
+            "inspect" | "edit" | "preview" | "build" | "locate" | "verify" | "comments"
+            | "source" | "diff" | "restore" | "save" => self
                 .http
                 .post(url)
                 .header("Authorization", &self.auth)

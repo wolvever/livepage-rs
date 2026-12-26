@@ -134,6 +134,7 @@ test('a cached preview keeps agent drafts and public environment values out of t
     headers: {authorization: 'Bearer ' + token, 'content-type': 'application/json'},
     body: JSON.stringify({
       base: 0,
+      draft: true,
       changes: {[entry]: 'export default function App(){return <h1>draft-only</h1>}'},
     }),
   });

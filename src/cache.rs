@@ -85,6 +85,19 @@ fn read(file: &Path, stamp: &blake3::Hasher) -> Option<Image> {
 // Package output assumes a frozen install. Without a lock, keep only source transforms.
 fn dependencies(root: &Path) -> Option<blake3::Hasher> {
     let mut hash = blake3::Hasher::new();
+    // A local install may replace a parent preset without touching the lockfile.
+    if let Some(dir) = root
+        .ancestors()
+        .find(|dir| dir.join("node_modules").is_dir())
+    {
+        hash.update(
+            dir.join("node_modules")
+                .canonicalize()
+                .ok()?
+                .as_os_str()
+                .as_encoded_bytes(),
+        );
+    }
     for dir in root.ancestors() {
         let mut locked = false;
         for name in [

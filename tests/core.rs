@@ -81,6 +81,11 @@ fn frozen_graph_shares_sources_and_units_but_not_edits() -> anyhow::Result<()> {
     graph.freeze()?;
     let mut other = graph.clone();
     let view = other.render(|_, _| unreachable!())?;
+    let original = graph.draft.shared_text("item.ts").unwrap();
+    assert!(Arc::ptr_eq(
+        &original,
+        &other.draft.shared_text("item.ts").unwrap()
+    ));
     assert!(Arc::ptr_eq(
         &initial.modules["item.ts"],
         &view.modules["item.ts"]
@@ -93,6 +98,11 @@ fn frozen_graph_shares_sources_and_units_but_not_edits() -> anyhow::Result<()> {
         r#"{"base":1,"changes":{"item.ts":{"append":"export const y=","tail":"2;"}}}"#,
     )?)?;
     assert!(other.draft.is_open());
+    assert_eq!(original.as_str(), "export const x=1;");
+    assert_eq!(
+        other.draft.shared_text("item.ts").unwrap().as_str(),
+        "export const x=1;export const y=2;"
+    );
     let edited = other.render(|_, _| unreachable!())?;
     assert_eq!(edited.delta(Some(&initial)).len(), 1);
     assert!(edited.modules["item.ts"].code.contains("y"));

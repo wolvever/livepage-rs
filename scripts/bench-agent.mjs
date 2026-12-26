@@ -1,3 +1,4 @@
+import {exampleCopy} from '../scripts/example.mjs';
 // Exercise the released executable through the same stdio protocol as an agent.
 import {chromium} from 'playwright-core';
 import {spawn} from 'node:child_process';
@@ -7,7 +8,8 @@ import assert from 'node:assert/strict';
 import {resolve} from 'node:path';
 
 const bin = resolve(process.env.CARGO_TARGET_DIR ?? 'target', 'release/livepage');
-const server = spawn(bin,['serve','examples/react','App.tsx'], {stdio:['ignore','pipe','inherit']});
+const fixture=await exampleCopy('examples/react');
+const server = spawn(bin,['serve',fixture.root,'App.tsx'], {stdio:['ignore','pipe','inherit']});
 let agent, browser;
 try {
   const {url, token} = JSON.parse((await once(server.stdout,'data'))[0]);
@@ -82,4 +84,5 @@ try {
   await browser?.close();
   agent?.kill();
   server.kill();
+  await fixture.remove();
 }

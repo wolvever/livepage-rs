@@ -1,3 +1,4 @@
+import {exampleCopy} from '../scripts/example.mjs';
 import {test,before,after} from 'node:test';
 import {chromium} from 'playwright-core';
 import {spawn,execFileSync} from 'node:child_process';
@@ -20,7 +21,9 @@ after(async()=>{
 });
 
 async function serve(t,dir,entry){
-  const child=spawn(bin,['serve',dir,entry],{stdio:['ignore','pipe','inherit']});
+  const fixture=await exampleCopy(dir);
+  t.after(fixture.remove);
+  const child=spawn(bin,['serve',fixture.root,entry],{stdio:['ignore','pipe','inherit']});
   t.after(()=>child.kill());
   const {token,url,error}=JSON.parse((await once(child.stdout,'data'))[0].toString());
   assert.equal(error,null);
@@ -103,6 +106,12 @@ for (const [name,entry,label] of [['vue','App.vue','Vue'],['react','App.tsx','Re
     assert.equal(result.error,null);
     await page.getByText(label+' changed').waitFor();
     assert(requests.some(u=>u.endsWith('.wasm')));
+    assert.equal(result.savedRevision,1);
+    const streaming=await page.evaluate(({entry})=>window.livepage.edit({base:1,draft:true,changes:{[entry]:{append:' '}}}),{entry});
+    assert.equal(streaming.savedRevision,1);
+    await page.reload();
+    await page.evaluate(()=>window.livepage.ready);
+    assert.equal(await page.locator('h1').textContent(),label+' changed');
     await page.context().setOffline(true);
     assert((await edit(1,'?')).error);
     assert.equal(await page.locator('h1').textContent(),label+' changed');

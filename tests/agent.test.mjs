@@ -1,3 +1,4 @@
+import {exampleCopy} from '../scripts/example.mjs';
 import {test, beforeEach, afterEach} from 'node:test';
 import {execFileSync, spawn} from 'node:child_process';
 import {once} from 'node:events';
@@ -6,14 +7,15 @@ import {resolve} from 'node:path';
 import assert from 'node:assert/strict';
 
 const bin = resolve(process.env.CARGO_TARGET_DIR ?? 'target', 'release/livepage');
-let child, env, url, token;
+let child, env, url, token, fixture;
 
 beforeEach(async () => {
-  child = spawn(bin, ['serve','examples/react','App.tsx'], {stdio:['ignore','pipe','inherit']});
+  fixture=await exampleCopy('examples/react');
+  child = spawn(bin, ['serve',fixture.root,'App.tsx'], {stdio:['ignore','pipe','inherit']});
   ({url, token} = JSON.parse((await once(child.stdout,'data'))[0]));
   env = {...process.env, LIVEPAGE_URL:url, LIVEPAGE_TOKEN:token};
 });
-afterEach(() => child.kill());
+afterEach(async () => {child.kill();await fixture.remove()});
 
 function cli(name, input = {}) {
   return JSON.parse(execFileSync(bin, ['agent', name, JSON.stringify(input)], {env, stdio:'pipe'}));
@@ -83,7 +85,7 @@ test('preview distinguishes no viewer, mounted revisions and compile errors', as
   assert(check().ready);
 });
 
-test('browser download contains the requested static revision and expires on edits', async t => {
+test('browser download contains the requested static revision and stays pinned after edits', async t => {
   const {mkdtemp,rm,readFile} = await import('node:fs/promises');
   const {tmpdir} = await import('node:os');
   const dir = await mkdtemp(resolve(tmpdir(),'livepage-zip-'));
@@ -114,7 +116,11 @@ test('browser download contains the requested static revision and expires on edi
   await page.getByRole('button').click();
   assert.equal(await page.locator('button').textContent(),'Count 1');
   cli('edit',{base,changes:{'App.tsx':{find:'React preview',replace:'Later'}}});
-  assert.equal((await fetch(result.downloadUrl)).status,409);
+  assert.equal((await fetch(result.downloadUrl)).status,200);
+  await page.goto(result.reviewUrl);
+  assert.equal(await page.locator('h1').textContent(),'React preview');
+  assert.equal(cli('comments',{base,comment:{text:"Keep the label",route:"/"}}).comments.length,1);
+  assert.equal(cli('comments',{base}).comments[0].text,"Keep the label");
 });
 
 test('build sends only changed assets, preserves hash identity and pins revision', async () => {

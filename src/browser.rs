@@ -40,6 +40,10 @@ impl Session {
         Ok(Self { graph, previous })
     }
 
+    pub fn source(&self, path: &str) -> Option<String> {
+        self.graph.draft.text(path).map(|s| s.into_owned())
+    }
+
     // Validation errors do not advance the draft. Compile errors do, so agents can append a fix.
     pub fn edit(&mut self, input: &str, sfc: &js_sys::Function) -> Result<String, JsValue> {
         let edit: Edit = serde_json::from_str(input).map_err(error)?;
@@ -61,7 +65,7 @@ impl Session {
             Ok(frame) => frame,
             Err(e) => return Ok(json!({"revision":revision,"error":e.to_string()}).to_string()),
         };
-        let patch = json!({"revision":revision, "changes":frame.delta(self.previous.as_ref()),
+        let patch = json!({"revision":revision,"incomplete":self.graph.draft.is_open(), "changes":frame.delta(self.previous.as_ref()),
             "packages":frame.packages, "css":frame.css});
         self.previous = Some(frame);
         Ok(patch.to_string())

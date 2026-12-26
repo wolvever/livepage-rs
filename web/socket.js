@@ -21,19 +21,146 @@ socket.onmessage = async ({data}) => {
   const message = JSON.parse(data);
   const frame = message.template ? await (await fetch('/template.json')).json() : message;
   if (frame.reload || !globalThis.__packages) return location.reload();
-  preview ??= createPreview(frame.entry, frame.env);
+  if(!frame.site)preview ??= createPreview(frame.entry, frame.env);
   let error;
   try {
-    applyPatch(preview, frame);
+    if(frame.site)await showSite(frame);
+    else applyPatch(preview, frame);
   } catch (err) {
     error = String(err);
     console.error(err);
   }
-  const heading = document.querySelector('#root h1')?.textContent.trim().slice(0,240) ?? '';
+  const heading = (site?.contentDocument??document).querySelector('h1')?.textContent.trim().slice(0,240) ?? '';
   if (bar) {
     bar.textContent = error ? 'Render failed' : (frame.incomplete ? 'Draft' : 'Live') + ' · revision ' + frame.revision;
     download.hidden = Boolean(error || frame.incomplete);
     download.href = '/download/' + encodeURIComponent(viewer) + '/' + frame.revision;
   }
+  if(!error)mounted=frame.revision;
   socket.send(JSON.stringify({revision:frame.revision, error, heading}));
 };
+
+// The write credential stays outside the page. Only an explicit preview opens this channel.
+let mounted, mappedRevision, selected;
+const issues=[];
+if(viewer){
+  const id=crypto.randomUUID();
+  const actions=new WebSocket('ws://'+location.host+'/actions/'+encodeURIComponent(viewer)+'/'+id);
+  const record=text=>{if(issues.length===8)issues.shift();issues.push(String(text).slice(0,500))};
+  addEventListener('error',e=>record(e.message));
+  addEventListener('unhandledrejection',e=>record(e.reason));
+  const button=document.createElement('button');
+  button.textContent='Select';
+  button.style.cssText='font:inherit;color:white;background:none;border:1px solid #789;border-radius:6px;padding:4px 10px;cursor:pointer';
+  bar.after(button);
+  const doc=()=>document.querySelector('iframe[data-livepage]')?.contentDocument??document;
+  async function mark(){
+    if(mappedRevision===mounted)return;
+    const r=await fetch('/mapped/'+encodeURIComponent(viewer)+'/'+mounted+(site?'?'+site.contentWindow.location.pathname.slice(6):''));
+    if(!r.ok)throw Error(await r.text());
+    const patch=await r.json();
+    if(patch.revision!==mounted)throw Error('View changed');
+    if(patch.html!=null){
+      const body=new DOMParser().parseFromString(patch.html,'text/html').body;
+      const all=doc().body.querySelectorAll('*'), annotated=body.querySelectorAll('*');
+      if(all.length!==annotated.length||[...all].some((el,i)=>el.tagName!==annotated[i].tagName))throw Error('Runtime structure differs from source');
+      all.forEach((el,i)=>{if(annotated[i].dataset.lpSource)el.dataset.lpSource=annotated[i].dataset.lpSource;});
+    }else applyPatch(preview,patch);
+    mappedRevision=mounted;
+  }
+  function anchor(el){
+    const marker=el?.getAttribute('data-lp-source');
+    if(!marker)throw Error('No literal source owner');
+    const [path,start]=marker.split('#');
+    return {path,start:Number(start),instances:doc().querySelectorAll('[data-lp-source="'+CSS.escape(marker)+'"]').length};
+  }
+  button.onclick=async()=>{
+    button.disabled=true;
+    try{
+      await mark();
+      const rev=mounted;
+      bar.textContent='Click an element';
+      doc().addEventListener('click',e=>{
+        e.preventDefault();e.stopImmediatePropagation();
+        try{
+          if(rev!==mounted)throw Error('View changed');
+          selected={...anchor(e.target),base:rev};
+          bar.textContent=e.target.tagName.toLowerCase()+' selected';
+        }catch(err){bar.textContent=err.message;}
+        button.disabled=false;
+      },{capture:true,once:true});
+    }catch(err){bar.textContent=err.message;button.disabled=false;}
+  };
+  actions.onmessage=async({data})=>{
+    const q=JSON.parse(data);
+    const route=()=>doc().location.pathname;
+    const send=result=>actions.send(JSON.stringify({viewer:id,revision:mounted,route:route(),issues,...result}));
+    try{
+      if(mounted!==q.base||q.route&&q.route!==route())throw Error('Wrong viewer revision or route');
+      if(q.action==='selection'){
+        if(selected?.base!==mounted)throw Error('Select an element first');
+        return send({anchor:selected});
+      }
+      if(q.action==='locate')await mark();
+      const find=selector=>{
+        const matches=doc().querySelectorAll(selector);
+        if(matches.length!==1)throw Error('Expected one element. Found '+matches.length);
+        return matches[0];
+      };
+      let el=find(q.selector);
+      if(q.action==='click')el.click();
+      const stop=performance.now()+1800;
+      let text;
+      do{
+        await new Promise(resolve=>setTimeout(resolve,20));
+        el=find(q.after??q.selector);
+        text=el.textContent.trim().slice(0,1024);
+      }while(q.expect!=null&&q.expect!==text&&performance.now()<stop);
+      if(q.expect!=null&&q.expect!==text)throw Error('Unexpected text '+text);
+      send({text,tag:el.localName,visible:!!el.getClientRects().length,anchor:q.action==='locate'?anchor(el):undefined});
+    }catch(e){send({error:e.message});}
+  };
+}
+
+// Update text and attributes in place when scripts and the page structure are unchanged.
+let site, lastHTML;
+async function showSite(frame){
+  if(!site){
+    site=document.createElement('iframe');
+    site.dataset.livepage='';
+    site.title='Page preview';
+    site.style.cssText='position:fixed;inset:0;border:0;height:100%;width:100%';
+    document.getElementById('root').append(site);
+  }
+  const location=site.contentWindow.location;
+  const url=location.pathname.startsWith('/site/')?location.href:'/site/'+frame.site;
+  const response=await fetch(url);
+  if(!response.ok)throw Error('Missing page');
+  const html=await response.text();
+  if(!html.trim())return;
+  const next=new DOMParser().parseFromString(html,'text/html');
+  const doc=site.contentDocument;
+  const parts=root=>[...root.querySelectorAll('script')].map(s=>s.outerHTML).join('');
+  function sync(old,a,b){
+    if(!old||old.nodeName!==a.nodeName||a.nodeName!==b.nodeName)return false;
+    if(b.nodeType===3&&a.data!==b.data)old.data=b.data;
+    if(b.nodeType===1){
+      for(const attr of a.attributes)if(!b.hasAttribute(attr.name))old.removeAttribute(attr.name);
+      for(const attr of b.attributes)if(a.getAttribute(attr.name)!==attr.value)old.setAttribute(attr.name,attr.value);
+    }
+    return old.childNodes.length===b.childNodes.length&&a.childNodes.length===b.childNodes.length&&
+      [...b.childNodes].every((child,i)=>sync(old.childNodes[i],a.childNodes[i],child));
+  }
+  const previous=lastHTML;
+  lastHTML=next;
+  if(previous&&!frame.scripts&&parts(previous)===parts(next)&&parts(doc)===parts(next)&&
+      sync(doc.documentElement,previous.documentElement,next.documentElement)){
+    for(const link of doc.querySelectorAll('link[rel="stylesheet"]')){
+      const url=new URL(link.href);
+      url.searchParams.set('revision',frame.revision);
+      link.href=url.href;
+    }
+    return;
+  }
+  await new Promise(resolve=>{site.onload=resolve;site.src=url;});
+}

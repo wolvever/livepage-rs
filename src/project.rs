@@ -18,7 +18,11 @@ pub const RUNTIME: &str = include_str!("../web/runtime.js");
 pub const CLIENT: &str = include_str!("../web/client.js");
 pub const HTML: &str = r#"<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style id="style"></style></head><body><div id="root"></div><script src="./vendor.js"></script><script src="./app.js"></script></body></html>"#;
 
+type Styles = Arc<Mutex<std::collections::VecDeque<(u64, Arc<String>)>>>;
+pub type Site = BTreeMap<String, Arc<String>>;
+
 pub struct Frame {
+    pub site: Option<Arc<Site>>,
     pub revision: u64,
     pub incomplete: bool,
     pub view: Snapshot,
@@ -26,6 +30,11 @@ pub struct Frame {
     pub css: Arc<String>,
     style_key: u64,
     release: Mutex<Option<Arc<Release>>>,
+}
+
+enum Backend {
+    Document,
+    Vite,
 }
 
 pub enum Output {
@@ -36,10 +45,12 @@ pub enum Output {
 #[derive(Clone)]
 pub struct Project {
     pub root: PathBuf,
-    tools: Tools,
+    pub assets: Arc<Site>,
+    pub tools: Tools,
     pub graph: Graph,
     pub frame: Option<Arc<Frame>>,
     last_release: Option<Arc<Release>>,
+    styles: Styles,
 }
 
 pub fn environment() -> BTreeMap<String, String> {
@@ -105,15 +116,22 @@ impl Project {
         }
         graph.draft.revision = 0;
         Ok(Self {
+            assets: Arc::new(crate::assets::load(&root, &graph.entry)?),
             tools: Tools::new(&root),
             root,
             graph,
             frame: None,
             last_release: None,
+            styles: Arc::default(),
         })
     }
 
     pub fn template(mut self) -> Result<Self> {
+        if self.graph.entry.ends_with(".html") {
+            self.render()?;
+            self.graph.freeze()?;
+            return Ok(self);
+        }
         let mut cache = Cache::open(&self.root, &mut self.graph, Usage::Pool)?;
         self.render_inner(Some(&mut cache))?;
         self.graph.freeze()?;
@@ -121,12 +139,80 @@ impl Project {
     }
 
     pub fn warm(&mut self) -> Result<Stats> {
+        if self.graph.entry.ends_with(".html") {
+            self.render()?;
+            return Ok(Stats::default());
+        }
         let mut cache = Cache::open(&self.root, &mut self.graph, Usage::Warm)?;
         let frame = self.render_inner(Some(&mut cache))?;
+        if frame.site.is_some() {
+            return Ok(Stats::default());
+        }
         cache.save(&frame)
     }
 
+    fn site(&mut self, backend: Backend) -> Result<Arc<Frame>> {
+        let files = if matches!(backend, Backend::Vite) {
+            self.vite()?
+        } else {
+            let mut files = self.sources();
+            files.retain(|p, _| {
+                matches!(
+                    p.rsplit('.').next(),
+                    Some("html" | "css" | "js" | "mjs" | "svg")
+                )
+            });
+            ensure!(
+                files
+                    .get(&self.graph.entry)
+                    .is_some_and(|s| !s.trim().is_empty()),
+                "empty HTML document"
+            );
+            files
+        };
+        let frame = Arc::new(Frame {
+            site: Some(Arc::new(files)),
+            revision: self.graph.draft.revision,
+            incomplete: self.graph.draft.is_open(),
+            view: Snapshot::default(),
+            vendor: self.frame.as_ref().map_or_else(
+                || Arc::new("globalThis.__packages={};".into()),
+                |f| Arc::clone(&f.vendor),
+            ),
+            css: Arc::default(),
+            style_key: 0,
+            release: Mutex::default(),
+        });
+        self.frame = Some(Arc::clone(&frame));
+        Ok(frame)
+    }
+
+    fn vite(&self) -> Result<Site> {
+        let site: Site = serde_json::from_str(
+            &self
+                .tools
+                .run(json!({"vite":self.sources(),"entry":self.graph.entry}))?,
+        )?;
+        ensure!(
+            site.contains_key("index.html") && site.keys().all(|p| valid_name(p)),
+            "unsupported Vite output"
+        );
+        Ok(site)
+    }
+
     pub fn render(&mut self) -> Result<Arc<Frame>> {
+        if self.graph.entry.ends_with(".html") {
+            let html = self.graph.draft.text(&self.graph.entry).unwrap_or_default();
+            let vite = html.contains("<script")
+                && [".tsx", ".jsx", ".vue", ".ts\"", ".ts'"]
+                    .iter()
+                    .any(|suffix| html.contains(suffix));
+            return self.site(if vite {
+                Backend::Vite
+            } else {
+                Backend::Document
+            });
+        }
         if self.graph.draft.revision != 0 || self.frame.is_some() {
             return self.render_inner(None);
         }
@@ -139,6 +225,9 @@ impl Project {
             }
         };
         let frame = self.render_inner(Some(&mut cache))?;
+        if frame.site.is_some() {
+            return Ok(frame);
+        }
         if let Err(err) = cache.save(&frame) {
             eprintln!("cache: {err}");
         }
@@ -147,11 +236,22 @@ impl Project {
 
     fn render_inner(&mut self, mut cache: Option<&mut Cache>) -> Result<Arc<Frame>> {
         let tools = &self.tools;
-        let mut view = self.graph.render(|path, text| {
+        let render = self.graph.render(|path, text| {
             Ok(serde_json::from_str(
                 &tools.run(json!({"vue":path,"source":text}))?,
             )?)
-        })?;
+        });
+        let mut view = match render {
+            Ok(view) => view,
+            Err(error)
+                if error.to_string().contains("cannot resolve")
+                    && self.root.join("index.html").is_file()
+                    && self.root.join("node_modules/vite").is_dir() =>
+            {
+                return self.site(Backend::Vite);
+            }
+            Err(error) => return Err(error),
+        };
         if let Some(disk) = cache.as_mut() {
             disk.prepare(&self.root, &self.graph, &view)?;
         }
@@ -184,26 +284,24 @@ impl Project {
             }
         }
         let style_key = hash.finish();
-        let css =
-            if let Some(prev) = previous.filter(|f| f.style_key == style_key) {
-                Arc::clone(&prev.css)
-            } else if let Some(css) = cache.and_then(|c| c.tailwind()) {
-                css
-            } else if utilities {
-                let mut content = String::new();
-                for path in view.modules.keys() {
-                    if let Some(text) = self.graph.draft.text(path) {
-                        content.push_str(&text);
-                        content.push('\n');
-                    }
+        let css = if let Some(prev) = previous.filter(|f| f.style_key == style_key) {
+            Arc::clone(&prev.css)
+        } else if let Some(css) = cache.and_then(|c| c.tailwind()) {
+            css
+        } else if utilities {
+            let mut content = String::new();
+            for path in view.modules.keys() {
+                if let Some(text) = self.graph.draft.text(path) {
+                    content.push_str(&text);
+                    content.push('\n');
                 }
-                Arc::new(tools.run(
-                    json!({"css":view.css,"content":content,"isolated":self.graph.is_shared()}),
-                )?)
-            } else {
-                Arc::clone(&view.css)
-            };
+            }
+            self.stylesheet(style_key, &view.css, &content)?
+        } else {
+            Arc::clone(&view.css)
+        };
         let frame = Arc::new(Frame {
+            site: None,
             revision: self.graph.draft.revision,
             incomplete: self.graph.draft.is_open(),
             view,
@@ -216,9 +314,37 @@ impl Project {
         Ok(frame)
     }
 
+    fn stylesheet(&self, key: u64, css: &str, content: &str) -> Result<Arc<String>> {
+        let mut recent = self
+            .styles
+            .lock()
+            .map_err(|_| anyhow::anyhow!("stylesheet cache unavailable"))?;
+        if let Some((_, hit)) = recent.iter().find(|(id, _)| *id == key) {
+            return Ok(Arc::clone(hit));
+        }
+        let output = Arc::new(
+            self.tools
+                .run(json!({"css":css,"content":content,"isolated":true}))?,
+        );
+        if output.len() <= 512 * 1024 {
+            if recent.len() >= 4 {
+                recent.pop_front();
+            }
+            recent.push_back((key, Arc::clone(&output)));
+        }
+        Ok(output)
+    }
+
     pub fn export(&mut self, out: &Path, output: Output) -> Result<()> {
         ensure!(!self.graph.draft.is_open(), "incomplete draft");
         let frame = self.render()?;
+        if frame.site.is_some() || (!self.assets.is_empty() && matches!(output, Output::Static)) {
+            ensure!(
+                matches!(output, Output::Static),
+                "HTML needs no browser compiler"
+            );
+            return self.output(frame.revision, "client")?.write(out);
+        }
         let browser = matches!(output, Output::Browser);
         let pkg = Path::new(ROOT).join("web/pkg");
         let has_vue = frame.view.modules.keys().any(|name| name.ends_with(".vue"));
@@ -277,6 +403,114 @@ impl Project {
         )
     }
 
+    pub fn sources(&self) -> BTreeMap<String, Arc<String>> {
+        let draft = &self.graph.draft;
+        draft
+            .names()
+            .filter_map(|path| Some((path.to_owned(), draft.shared_text(path)?)))
+            .collect()
+    }
+
+    pub fn output(&mut self, base: u64, mode: &str) -> Result<Arc<Release>> {
+        let mut release = self.generate(base, mode)?;
+        if !self.assets.is_empty() {
+            Arc::make_mut(&mut release).add_assets(&self.assets)?;
+        }
+        Ok(release)
+    }
+
+    fn generate(&mut self, base: u64, mode: &str) -> Result<Arc<Release>> {
+        ensure!(base == self.graph.draft.revision, "revision conflict");
+        let frame = self
+            .frame
+            .as_ref()
+            .filter(|f| f.revision == base && !f.incomplete)
+            .ok_or_else(|| anyhow::anyhow!("incomplete or invalid draft"))?;
+        if mode == "vite" {
+            return Ok(Arc::new(Release::new(self.vite()?, None)));
+        }
+        if let Some(site) = &frame.site {
+            ensure!(mode == "client", "choose client mode for an HTML entry");
+            let mut files = site.as_ref().clone();
+            if !files.contains_key("index.html") {
+                let page = files
+                    .get(&self.graph.entry)
+                    .ok_or_else(|| anyhow::anyhow!("missing HTML entry"))?;
+                files.insert("index.html".into(), Arc::clone(page));
+            }
+            return Ok(Arc::new(Release::new(files, None)));
+        }
+        if mode == "client" {
+            return self.release(base);
+        }
+        if mode == "chunks" {
+            let mut files = BTreeMap::new();
+            let mut html = static_html();
+            let entry = serde_json::to_string(&self.graph.entry)?;
+            let env = serde_json::to_string(&environment())?;
+            files.insert(
+                "app.js".into(),
+                Arc::new(format!(
+                    "{RUNTIME}\nconst preview=createPreview({entry},{env},false);"
+                )),
+            );
+            files.insert("vendor.js".into(), Arc::clone(&frame.vendor));
+            files.insert("style.css".into(), Arc::clone(&frame.css));
+            let mut tags = String::new();
+            for (name, patch) in frame.view.delta(None) {
+                if let Some(patch) = patch {
+                    let file = format!("{}.js", blake3::hash(name.as_bytes()).to_hex());
+                    write!(tags, r#"<script src="./{file}"></script>"#)?;
+                    files.insert(file,Arc::new(format!("preview.update({},{{links:{},factory(require,exports,__env){{\n{}\n}}}});",serde_json::to_string(name)?,serde_json::to_string(&patch.links)?,patch.code)));
+                }
+            }
+            tags.push_str("<script>preview.mount()</script></body>");
+            html = html.replace("</body>", &tags);
+            files.insert("index.html".into(), Arc::new(html));
+            return Ok(Arc::new(Release::new(files, None)));
+        }
+        ensure!(matches!(mode, "static" | "hydrate"), "unknown release mode");
+        let body = self.tools.run(
+            json!({"render":self.graph.entry,"modules":frame.view.delta(None),"env":environment()}),
+        )?;
+        let mut html = static_html();
+        let mut files = BTreeMap::new();
+        if mode == "static" {
+            html = html.replace(
+                r#"<script src="./vendor.js"></script><script src="./app.js"></script>"#,
+                "",
+            );
+        } else {
+            let mut imports = frame.view.packages.as_ref().clone();
+            let (pkg, item) = if self.graph.entry.ends_with(".vue") {
+                ("vue", "createSSRApp")
+            } else {
+                ("react-dom/client", "hydrateRoot")
+            };
+            imports.entry(pkg.into()).or_default().insert(item.into());
+            files.insert(
+                "vendor.js".into(),
+                Arc::new(self.tools.run(json!({"packages":imports}))?),
+            );
+            files.insert(
+                "app.js".into(),
+                Arc::new(self.script(frame, Output::Static)?.replacen(
+                    "preview.mount();",
+                    "preview.mount(true);",
+                    1,
+                )),
+            );
+        }
+        html = html.replacen(
+            r#"<div id="root"></div>"#,
+            &format!(r#"<div id="root">{body}</div>"#),
+            1,
+        );
+        files.insert("index.html".into(), Arc::new(html));
+        files.insert("style.css".into(), Arc::clone(&frame.css));
+        Ok(Arc::new(Release::new(files, None)))
+    }
+
     pub fn release(&mut self, base: u64) -> Result<Arc<Release>> {
         ensure!(base == self.graph.draft.revision, "revision conflict");
         ensure!(!self.graph.draft.is_open(), "incomplete draft");
@@ -293,10 +527,13 @@ impl Project {
             Arc::clone(cached)
         } else {
             let files = BTreeMap::from([
-                ("index.html", Arc::new(static_html())),
-                ("app.js", Arc::new(self.script(frame, Output::Static)?)),
-                ("vendor.js", Arc::clone(&frame.vendor)),
-                ("style.css", Arc::clone(&frame.css)),
+                ("index.html".into(), Arc::new(static_html())),
+                (
+                    "app.js".into(),
+                    Arc::new(self.script(frame, Output::Static)?),
+                ),
+                ("vendor.js".into(), Arc::clone(&frame.vendor)),
+                ("style.css".into(), Arc::clone(&frame.css)),
             ]);
             let current = Arc::new(Release::new(files, self.last_release.as_deref()));
             *slot = Some(Arc::clone(&current));
@@ -329,9 +566,10 @@ impl Project {
         }
         writeln!(js, "preview.mount();")?;
         if browser {
+            let version = blake3::hash(js.as_bytes());
             writeln!(
                 js,
-                "{CLIENT}\n{}\nattachEditor(preview,{entry});",
+                "{CLIENT}\n{}\nattachEditor(preview,{entry},'{version}');",
                 include_str!("../web/browser.js")
             )?;
         }
