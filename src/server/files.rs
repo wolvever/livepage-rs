@@ -84,15 +84,74 @@ impl Hub {
 
 pub(super) fn local(app: &Shared, dir: &Path) -> Result<RecommendedWatcher> {
     let weak = Arc::downgrade(app);
-    watch(dir, Duration::from_millis(1), move |paths| {
+    let root = dir
+        .parent()
+        .filter(|_| app.entry.starts_with("src/") && dir.ends_with("src"));
+    let tasks = root.map(|base| base.join("tasks"));
+    let mut task_watch = None;
+    let mut watcher = watch(dir, Duration::from_millis(1), move |mut paths| {
+        // Watch only src and tasks recursively. A shallow parent watch picks
+        // up a new tasks folder without traversing the install.
+        if let Some(folder) = &tasks
+            && paths.contains(folder)
+        {
+            drop(task_watch.take());
+            if folder.is_dir() && !folder.is_symlink() {
+                let handle = weak.clone();
+                task_watch = watch(folder, Duration::from_millis(1), move |batch| {
+                    dispatch(&handle, batch)
+                })
+                .ok();
+            }
+            // A rename can introduce a complete tree before the watcher starts.
+            if let Some(app) = weak.upgrade()
+                && let Some(frame) = app.latest.borrow().as_ref()
+            {
+                paths.extend(frame.tasks.keys().map(|p| folder.join(p)));
+            }
+            collect_pages(folder, &mut paths);
+        }
         dispatch(&weak, paths)
-    })
+    })?;
+    if let Some(root) = root {
+        watcher.watch(root, RecursiveMode::NonRecursive)?;
+        let tasks = root.join("tasks");
+        if tasks.is_dir() && !tasks.is_symlink() {
+            watcher.watch(&tasks, RecursiveMode::Recursive)?;
+        }
+    }
+    Ok(watcher)
+}
+
+fn collect_pages(root: &Path, paths: &mut Paths) {
+    if root.is_symlink() {
+        return;
+    }
+    let Ok(items) = std::fs::read_dir(root) else {
+        return;
+    };
+    for file in items.flatten() {
+        if paths.len() >= livepage_rs::MAX_FILES {
+            break;
+        }
+        let name = file.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name.starts_with('.') || matches!(name, "node_modules" | "dist" | "target" | "public") {
+            continue;
+        }
+        let Ok(kind) = file.file_type() else { continue };
+        if kind.is_dir() {
+            collect_pages(&file.path(), paths)
+        } else if kind.is_file() && crate::assets::document(name) {
+            paths.insert(file.path());
+        }
+    }
 }
 
 fn watch(
     dir: &Path,
     debounce: Duration,
-    handle: impl Fn(Paths) + Send + 'static,
+    mut handle: impl FnMut(Paths) + Send + 'static,
 ) -> Result<RecommendedWatcher> {
     let (tx, rx) = mpsc::channel();
     let mut watcher =
@@ -104,7 +163,7 @@ fn watch(
                     event.paths.retain(|path| {
                         path.file_name()
                             .and_then(|s| s.to_str())
-                            .is_some_and(livepage_rs::valid_name)
+                            .is_some_and(|name| name == "tasks" || livepage_rs::valid_name(name))
                     });
                 }
                 if !event.paths.is_empty()

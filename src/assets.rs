@@ -12,8 +12,35 @@ pub fn mime(name: &str) -> Option<&'static str> {
         "webp" => "image/webp",
         "avif" => "image/avif",
         "ico" => "image/x-icon",
+        "wasm" => "application/wasm",
+        "pdf" => "application/pdf",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "ttf" => "font/ttf",
+        "otf" => "font/otf",
         "woff" => "font/woff",
         "woff2" => "font/woff2",
+        _ => return None,
+    })
+}
+
+pub fn document(name: &str) -> bool {
+    name.ends_with(".html") || name.ends_with(".htm")
+}
+
+pub fn text_mime(name: &str) -> Option<&'static str> {
+    Some(match name.rsplit('.').next()? {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "txt" => "text/plain; charset=utf-8",
+        "xml" => "application/xml",
+        "webmanifest" => "application/manifest+json",
+        "json" => "application/json",
+        "csv" => "text/csv",
+        "css" => "text/css",
+        "svg" => "image/svg+xml",
+        "js" | "mjs" => "text/javascript",
         _ => return None,
     })
 }
@@ -25,7 +52,7 @@ pub fn bytes<'a>(name: &str, data: &'a str) -> Result<Cow<'a, [u8]>> {
     Ok(Cow::Borrowed(data.as_bytes()))
 }
 
-pub fn load(root: &Path, entry: &str) -> Result<Site> {
+pub fn load(root: &Path, entry: &str) -> Result<(Site, Site)> {
     fn scan(root: &Path, dir: &Path, files: &mut Site, total: &mut u64) -> Result<()> {
         if dir.is_symlink() || !dir.is_dir() {
             return Ok(());
@@ -50,7 +77,7 @@ pub fn load(root: &Path, entry: &str) -> Result<Site> {
                 continue;
             }
             let binary = mime(name).is_some();
-            if !(binary || root.ends_with("public") && name.ends_with(".svg")) {
+            if !(binary || root.ends_with("public") && text_mime(name).is_some()) {
                 continue;
             }
             *total += child.metadata()?.len();
@@ -72,8 +99,15 @@ pub fn load(root: &Path, entry: &str) -> Result<Site> {
     let mut size = 0;
     let dir = root.join("public");
     scan(&dir, &dir, &mut files, &mut size)?;
-    if entry.ends_with(".html") {
-        scan(root, root, &mut files, &mut size)?;
+    let mut inputs: Site = files
+        .iter()
+        .map(|(path, data)| (format!("public/{path}"), Arc::clone(data)))
+        .collect();
+    if document(entry) {
+        let mut local = Site::new();
+        scan(root, root, &mut local, &mut size)?;
+        files.extend(local.clone());
+        inputs.extend(local);
     }
-    Ok(files)
+    Ok((files, inputs))
 }

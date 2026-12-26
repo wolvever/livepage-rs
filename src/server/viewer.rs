@@ -127,6 +127,7 @@ pub(super) async fn verify(app: &Shared, query: Value) -> Result<Value> {
         result["target"] = located["target"].clone();
         result["target"]["instances"] = result["anchor"]["instances"].clone();
         result["excerpt"] = located["excerpt"].clone();
+        result["location"] = located["location"].clone();
     }
     Ok(result)
 }
@@ -165,7 +166,9 @@ pub(super) async fn mapped(
             .view
             .modules
             .keys()
-            .filter(|name| name.ends_with('x') || name.ends_with(".vue") || name.ends_with(".html"))
+            .filter(|name| {
+                name.ends_with('x') || name.ends_with(".vue") || crate::assets::document(name)
+            })
             .map(|pname| (pname, p.graph.draft.text(pname)))
             .collect();
         let changes = serde_json::from_str(&p.tools.run(json!({"mark":sources}))?)?;

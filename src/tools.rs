@@ -69,7 +69,10 @@ impl Tools {
 }
 
 fn batch(root: &Path, script: &str, mut job: Job, rx: &mpsc::Receiver<Job>) -> Result<()> {
+    let workers = crate::limits::workers().to_string();
     let mut child = match Command::new("node")
+        .env("RAYON_NUM_THREADS", &workers)
+        .env("GOMAXPROCS", &workers)
         .arg(Path::new(ROOT).join("scripts").join(script))
         .arg("--worker")
         .env_remove("LIVEPAGE_TOKEN")
@@ -99,7 +102,8 @@ fn batch(root: &Path, script: &str, mut job: Job, rx: &mpsc::Receiver<Job>) -> R
             Ok(serde_json::from_str(&response)?)
         };
         let reply = request();
-        let stopped = reply.is_err();
+        let stopped = reply.is_err()
+            || (script == "vite-dev.mjs" && reply.as_ref().is_ok_and(|r| r.error.is_some()));
         let result = reply.and_then(|reply| {
             if let Some(error) = reply.error {
                 bail!("{error}")
@@ -109,7 +113,11 @@ fn batch(root: &Path, script: &str, mut job: Job, rx: &mpsc::Receiver<Job>) -> R
         if job.reply.send(result).is_err() || stopped {
             break;
         }
-        let Ok(next) = rx.recv_timeout(Duration::from_millis(1500)) else {
+        let Some(next) = (if script == "vite-dev.mjs" {
+            rx.recv().ok()
+        } else {
+            rx.recv_timeout(Duration::from_millis(1500)).ok()
+        }) else {
             break;
         };
         job = next;
@@ -117,4 +125,59 @@ fn batch(root: &Path, script: &str, mut job: Job, rx: &mpsc::Receiver<Job>) -> R
     drop(input);
     child.wait()?;
     Ok(())
+}
+
+// Keep one source index beside the live Vite worker. Most entries are shared
+// Arc pointers. Only new bytes and tombstones cross the pipe after the first load.
+pub struct DevServer {
+    worker: Tools,
+    synced: std::sync::Mutex<Option<crate::project::Site>>,
+}
+impl DevServer {
+    pub fn new(root: &Path) -> Self {
+        Self {
+            worker: Tools::worker(root, "vite-dev.mjs"),
+            synced: Default::default(),
+        }
+    }
+
+    pub fn sync(&self, files: &crate::project::Site) -> Result<u16> {
+        let mut synced = self
+            .synced
+            .lock()
+            .map_err(|_| anyhow!("Vite state unavailable"))?;
+        let boot = || {
+            let binary = files
+                .keys()
+                .filter(|p| crate::assets::mime(p).is_some())
+                .collect::<Vec<_>>();
+            self.worker
+                .run(serde_json::json!({"files":files,"binary":binary}))
+        };
+        let result = if let Some(prev) = synced.take() {
+            let mut changes = serde_json::Map::new();
+            for (name, text) in files {
+                if prev
+                    .get(name)
+                    .is_none_or(|old| !std::sync::Arc::ptr_eq(old, text) && old != text)
+                {
+                    changes.insert(name.clone(), Value::String(text.as_ref().clone()));
+                }
+            }
+            for name in prev.keys().filter(|name| !files.contains_key(*name)) {
+                changes.insert(name.clone(), Value::Null);
+            }
+            match self.worker.run(serde_json::json!({"changes":changes})) {
+                Err(error) if error.is::<std::io::Error>() || error.is::<serde_json::Error>() => {
+                    boot()?
+                }
+                result => result?,
+            }
+        } else {
+            boot()?
+        };
+        let port = result.parse()?;
+        *synced = Some(files.clone());
+        Ok(port)
+    }
 }

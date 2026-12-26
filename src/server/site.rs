@@ -34,7 +34,7 @@ fn read(root: &FsPath, name: &str, headers: &HeaderMap) -> Option<(&'static str,
         "wasm" => "application/wasm",
         "mp4" => "video/mp4",
         "webm" => "video/webm",
-        "html" | "js" | "mjs" | "css" | "svg" => downloads::content(file.to_str()?),
+        "html" | "htm" | "js" | "mjs" | "css" | "svg" => downloads::content(file.to_str()?),
         _ => crate::assets::mime(file.to_str()?).unwrap_or("application/octet-stream"),
     };
     Some((mime, fs::read(file).ok()?))

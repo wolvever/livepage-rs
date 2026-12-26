@@ -37,6 +37,8 @@ pub type Imports = BTreeMap<String, BTreeSet<String>>;
 
 #[derive(Default, Debug, Serialize, Deserialize)]
 pub struct Unit {
+    #[serde(default)]
+    pub vite: bool,
     pub code: String,
     pub imports: Imports,
     pub css: String,
@@ -49,6 +51,7 @@ pub struct Unit {
 
 #[derive(Default)]
 struct Tokens {
+    vite: bool,
     candidates: BTreeSet<String>,
     text: Vec<(usize, usize)>,
 }
@@ -58,6 +61,16 @@ impl Visit for Tokens {
     // Import paths do not add CSS classes. Scan the imported module itself.
     fn visit_import_decl(&mut self, _node: &ImportDecl) {}
 
+    fn visit_call_expr(&mut self, node: &swc_core::ecma::ast::CallExpr) {
+        use swc_core::ecma::ast::Callee;
+        self.vite |= matches!(node.callee, Callee::Import(_));
+        node.visit_children_with(self);
+    }
+    fn visit_member_expr(&mut self, node: &swc_core::ecma::ast::MemberExpr) {
+        self.vite |= matches!(&*node.obj, Expr::MetaProp(meta) if meta.kind==MetaPropKind::ImportMeta)
+            && !matches!(&node.prop,MemberProp::Ident(id) if id.sym=="env");
+        node.visit_children_with(self);
+    }
     fn visit_jsx_text(&mut self, node: &JSXText) {
         self.text
             .push((node.span.lo.0 as usize - 1, node.span.hi.0 as usize - 1));
@@ -105,6 +118,7 @@ pub fn compile(name: &str, source: &str) -> Result<Unit> {
     module.visit_with(&mut tokens);
     let mut hash = DefaultHasher::new();
     tokens.candidates.hash(&mut hash);
+    unit.vite = tokens.vite;
     unit.candidates = hash.finish();
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -310,6 +324,7 @@ impl Unit {
         code.push_str(self.code.get(out + hi - lo..)?);
         Some(Self {
             code,
+            vite: self.vite,
             shape: self.shape.clone(),
             imports: self.imports.clone(),
             tokens: self.tokens.clone(),

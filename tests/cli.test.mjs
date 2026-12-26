@@ -211,7 +211,7 @@ test('web build uses fixed settings and does not evaluate project Vite config',a
   await writeFile(join(app,'node_modules/vite/index.js'),`
     exports.build=async cfg=>{
       if(cfg.configFile!==false||cfg.build.target!=='es2022'||!cfg.resolve.alias['@'].endsWith('/src'))throw Error('unexpected web config');
-      return {output:[{type:'asset',fileName:'index.html',source:cfg.plugins[0].transformIndexHtml.handler('')}]};
+      return {output:[{type:'asset',fileName:'index.html',source:require('node:fs').readFileSync(require('node:path').join(cfg.root,'index.html'),'utf8')}]};
     };`);
   run(app,'build','--web');
   assert.match(await readFile(join(app,'dist/index.html'),'utf8'),/Disk/);
@@ -285,4 +285,37 @@ test('owner CLI pairs one Chrome tab for live inspection and revokes the link',a
   assert.equal(raw(app,'preview','--disconnect',viewer).revoked,true);
   await page.getByText('Disconnected').waitFor({timeout:5000});
   assert.match(fail(app,'preview','h1','--viewer',viewer),/viewer/);
+});
+
+test('the first named HTM file starts a blank folder and supports sandbox form steps',async t=>{
+  const {blank}=await setup(t);
+  run(blank,'dev','-d');
+  await mkdir(join(blank,'guide'));
+  const status=await writeSource(blank,'guide/index.htm','<input><button onclick="document.querySelector(\'h1\').textContent=document.querySelector(\'input\').value">Apply</button><h1>Welcome</h1>');
+  assert.equal(status.engine,'html');
+  assert.equal(status.entry,'guide/index.htm');
+  const page=await fetch(new URL('guide/',status.url));
+  assert.match(page.headers.get('content-type'),/text\/html/);
+  assert.match(await page.text(),/Welcome/);
+  const steps=JSON.stringify([{fill:'input',value:'Done'},{click:'button'}]);
+  const result=raw(blank,'preview','h1','--steps',steps,'--expect','Done');
+  assert.equal(result.text,'Done');
+  assert.equal(result.completed,2);
+  run(blank,'build');
+  assert.match(await readFile(join(blank,'dist/guide/index.htm'),'utf8'),/Welcome/);
+});
+
+test('a task directory created after React starts is watched and rebuilt from disk',async t=>{
+  const {app}=await setup(t);
+  await mkdir(join(app,'src'));
+  await writeFile(join(app,'src/main.tsx'),'export default function App(){return <h1>Root</h1>}');
+  run(app,'dev','-d');
+  await mkdir(join(app,'tasks'));
+  const first=await writeSource(app,'tasks/promo.html','<h1>Offer</h1>');
+  assert.deepEqual(first.pages,['/promo.html']);
+  const next=await writeSource(app,'tasks/promo.html','<h1>Changed</h1>');
+  assert.match(await (await fetch(new URL('promo.html',next.url))).text(),/Changed/);
+  run(app,'stop');
+  run(app,'build');
+  assert.equal(await readFile(join(app,'dist/promo.html'),'utf8'),'<h1>Changed</h1>');
 });

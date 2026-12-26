@@ -20,17 +20,9 @@ fn release_bytes(release: &Release, name: &str) -> Option<Bytes> {
 }
 
 pub(super) fn content(name: &str) -> &'static str {
-    if let Some(mime) = crate::assets::mime(name) {
-        mime
-    } else if name.ends_with(".html") {
-        "text/html; charset=utf-8"
-    } else if name.ends_with(".css") {
-        "text/css"
-    } else if name.ends_with(".svg") {
-        "image/svg+xml"
-    } else {
-        "text/javascript"
-    }
+    crate::assets::mime(name)
+        .or_else(|| crate::assets::text_mime(name))
+        .unwrap_or("application/octet-stream")
 }
 
 pub(super) fn asset(app: &App, name: &str) -> Response {
@@ -45,16 +37,32 @@ pub(super) fn asset(app: &App, name: &str) -> Response {
 pub(super) async fn site_file(
     Extension(app): Extension<Shared>,
     Path(name): Path<String>,
+    uri: Uri,
+    headers: HeaderMap,
 ) -> Response {
+    let port = app.latest.borrow().as_ref().and_then(|f| f.dev_port);
+    if let Some(port) = port {
+        if headers.get(header::HOST).and_then(|v| v.to_str().ok()) != Some(&app.host) {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        return vite::fetch(port, uri).await;
+    }
     let frame = app.latest.borrow();
     if let Some(bytes) = frame
         .as_ref()
         .and_then(|f| f.site.as_ref())
-        .and_then(|site| site.get(&name))
+        .and_then(|site| pages::lookup(site, &name))
     {
         return (
             [
-                (header::CONTENT_TYPE, content(&name)),
+                (
+                    header::CONTENT_TYPE,
+                    if name.ends_with('/') {
+                        "text/html; charset=utf-8"
+                    } else {
+                        content(&name)
+                    },
+                ),
                 (header::CACHE_CONTROL, "no-store"),
             ],
             text_bytes(bytes),

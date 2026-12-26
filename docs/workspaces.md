@@ -67,7 +67,7 @@ For direct edits use the file watcher. To replace text remotely, see [exact sour
 
 Use `livepage build ROOT --entry ENTRY --outDir OUTPUT --mode MODE` for a disk project. For a pool use the JSON build operation. Build results give a live preview link, a read-only review URL and a downloadable ZIP. Each release stores assets by content hash. A later edit keeps the reviewed bytes intact for the session. A new listener needs fresh links. Attach feedback with `POST /v2/editor/comments` and a saved `base`. Include a `comment` object with `text` and optional route, viewport, selection or screenshot reference. Omit the object to list comments.
 
-The authenticated source ZIP contains editable source files only. It excludes the install, credentials in dotenv files, generated output and history. Keep a copy of the base project, package manifest and lockfile to reproduce the install.
+The authenticated source ZIP combines the saved sources with supported manifests, lockfiles, root HTML, build configuration, extra source inputs and public assets. It skips hidden files, the dependency install and local history. See [the supported input set](web-preview.md). Treat it as private source. Code and config files can contain secrets. A fresh checkout still needs the dependencies and any other project inputs.
 
 ```sh
 curl -fsS -H "Authorization: Bearer $LIVEPAGE_TOKEN" "${LIVEPAGE_URL}v2/editor/source.zip" -o source.zip

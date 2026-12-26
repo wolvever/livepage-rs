@@ -90,7 +90,7 @@ async function render({render:entry, modules, env}) {
 }
 
 async function run(request) {
-  if(request.vite)return (await import('./site.mjs')).buildSite(request.vite,request.base,request.preset);
+  if(request.vite)return (await import('./site.mjs')).buildSite(request.vite,request.base,request.preset,request.binary);
   if(request.select||request.mark){
     const {mark,select}=await import('./selection.mjs');
     return JSON.stringify(request.mark?mark(request.mark):select(request.select));
@@ -104,6 +104,7 @@ async function run(request) {
   return style(request);
 }
 
+if(process.argv[2]==='--worker')console.log=console.error;
 if(process.argv[2]==='--runtimes'){
   // Prepare framework-only bundles once at installation, outside project folders.
   const dest=resolve('node_modules/.cache/livepage');

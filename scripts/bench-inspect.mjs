@@ -75,7 +75,12 @@ for(let i=0;i<Number(runs);i++){
     const [idle]=memory(child.pid);
     const resume=(await check(w,label,revision)).elapsed;
     const switched=other?(await check(other,heading,0)).elapsed:null;
-    console.log(JSON.stringify({workspaces,readyMs,preparedMs,first,repeat,changes,pngMs,resume,switched,
+    let parked;
+    if(process.argv.includes('--park')){
+      await delay(4300);
+      [parked]=memory(child.pid);
+    }
+    console.log(JSON.stringify({workspaces,parked,readyMs,preparedMs,first,repeat,changes,pngMs,resume,switched,
       browser:page.browser,font:page.style.fontSize,active,idle,repeatCpuMs:inspected.cpuMs-active.cpuMs}));
   }finally{
     const exit=once(child,'exit');

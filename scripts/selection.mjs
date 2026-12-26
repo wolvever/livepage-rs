@@ -1,3 +1,4 @@
+import {rowLiteral} from './repeated.mjs';
 // Resolve syntax ranges only while inspecting. Served builds never contain these markers.
 import {parse as jsx} from '@babel/parser';
 import {parse as vue} from '@vue/compiler-sfc';
@@ -47,7 +48,7 @@ function elements(path, source) {
   }
   if(react)walk(jsx(source,{sourceType:'module',plugins:['typescript','jsx']}).program);
   else if(path.endsWith('.vue'))walk(vue(source,{filename:path}).descriptor.template?.ast);
-  else if(path.endsWith('.html'))walk(html(source,{comments:true}));
+  else if(/\.html?$/.test(path))walk(html(source,{comments:true}));
   return items;
 }
 
@@ -74,10 +75,16 @@ export function select({path,source,query}){
   const {start,end,at,repeated,attrs,texts}=item;
   const hash=createHash('sha256').update(source).digest('hex');
   const range={path,start,end,hash,tag:item.tag,repeated,base:query.base};
-  if(!query.field)return {target:range,excerpt:source.slice(start,Math.min(end,start+512)),
+  const row=repeated&&/\.[jt]sx$/.test(path)?rowLiteral(source,start,target.rendered):null;
+  if(row)range.rendered=target.rendered;
+  if(!query.field){
+    const offset=row?.start??start;
+    const lines=source.slice(0,offset).split('\n');
+    return {target:range,location:{path,line:lines.length,column:lines.at(-1).length+1,kind:row?'data':'element'},excerpt:source.slice(start,Math.min(end,start+512)),
     byteStart:Buffer.byteLength(source.slice(0,start)),byteEnd:Buffer.byteLength(source.slice(0,end))};
+  }
   if(target.base!==query.base||target.hash!==hash||target.tag!==item.tag||target.end!==end)throw Error('Stale source target');
-  if((item.repeated||target.instances>1)&&query.scope!=='all')throw Error('Shared element. Choose scope all or edit the data source.');
+
   const {value,field}=query;
   const escape=s=>s.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;').replaceAll('{','&#123;').replaceAll('}','&#125;');
   const replace=(from,to,insert)=>{
@@ -86,6 +93,11 @@ export function select({path,source,query}){
     elements(path,updated);
     return {updated};
   };
+  if(query.scope==='one'&&repeated){
+    if(!row||field!=='text'||typeof value!=='string')throw Error('No unique literal row. Edit the data source.');
+    return replace(row.start,row.end,JSON.stringify(value));
+  }
+  if((repeated||target.instances>1)&&query.scope!=='all')throw Error('Shared element. Choose scope all or edit the data source.');
   if(field==='delete')return replace(start,end,'');
   if(field==='copy'){
     const node=source.slice(start,end);

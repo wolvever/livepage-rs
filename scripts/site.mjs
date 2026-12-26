@@ -1,5 +1,6 @@
+import {snapshot} from './snapshot.mjs';
 import {createRequire} from 'node:module';
-import {relative,resolve} from 'node:path';
+import {resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 
 // Resolve framework integrations from the installed project. The web preset
@@ -27,28 +28,26 @@ function webPreset(project,files){
   return plugins;
 }
 
-export async function buildSite(files,base='./',preset=false) {
+export async function buildSite(files,base='./',preset=false,binary=[]) {
   const project=createRequire(resolve('package.json'));
   const {build}=await import(pathToFileURL(project.resolve('vite')));
-  const results=await build({
-    base,logLevel:'silent',
-    ...(preset?{configFile:false,resolve:{alias:{'@':resolve('src')}}}:{}),
-    build:{...(preset?{target:'es2022'}:{}),write:false,copyPublicDir:false,assetsInlineLimit:()=>true},
-    plugins:[{
-      name:'livepage-draft',enforce:'pre',
-      load(id){
-        if(id.includes('?'))return;
-        const path=relative(process.cwd(),id);
-        if(Object.hasOwn(files,path))return files[path];
+  return snapshot(files,binary,async root=>{
+    const input=Object.keys(files).filter(name=>!name.includes('/')&&name.endsWith('.html'));
+    const results=await build({
+      root,base,logLevel:'silent',
+      ...(preset?{configFile:false,resolve:{alias:{'@':resolve('src')}}}:{}),
+      build:{
+        ...(preset?{target:'es2022',...(input.length>1?{rollupOptions:{input}}:{})}:{}),
+        write:false,copyPublicDir:false,assetsInlineLimit:()=>true
       },
-      transformIndexHtml:{order:'pre',handler(html){return files['index.html']??html}},
-    },...(preset?webPreset(project,files):[])],
+      plugins:preset?webPreset(project,files):[],
+    });
+    const output={};
+    for(const result of [results].flat())for(const file of result.output){
+      if(file.fileName.endsWith('.map'))continue;
+      output[file.fileName]=file.type==='chunk'?file.code:
+        typeof file.source==='string'?file.source:new TextDecoder('utf-8',{fatal:true}).decode(file.source);
+    }
+    return JSON.stringify(output);
   });
-  const output={};
-  for(const result of [results].flat())for(const file of result.output){
-    if(file.fileName.endsWith('.map'))continue;
-    output[file.fileName]=file.type==='chunk'?file.code:
-      typeof file.source==='string'?file.source:new TextDecoder('utf-8',{fatal:true}).decode(file.source);
-  }
-  return JSON.stringify(output);
 }

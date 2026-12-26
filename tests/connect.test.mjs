@@ -56,6 +56,7 @@ test('v2 pairs Chrome once, scopes inspection to its tab and revokes live access
   assert(!anonymous.viewer);
   assert.equal((await api('preview',{sandbox:true,viewer:pair.viewer})).status,400);
   await page.evaluate(()=>{
+    fetch('/missing.json?auth=do-not-collect');
     console.error('problem in this tab');
     setTimeout(()=>{throw Error('user runtime error')},0);
     const img=new Image();
@@ -66,7 +67,7 @@ test('v2 pairs Chrome once, scopes inspection to its tab and revokes live access
   for(let i=0;i<80;i++){
     const status=await (await api('preview')).json();
     report=status.diagnostics?.[pair.viewer];
-    if(report?.issues.some(s=>s.includes('/bad.png')))break;
+    if(report?.issues.some(s=>s.includes('/bad.png'))&&report.network?.some(e=>e.path==='/missing.json'))break;
     await new Promise(done=>setTimeout(done,25));
   }
   assert.equal(report.revision,0);
@@ -74,6 +75,7 @@ test('v2 pairs Chrome once, scopes inspection to its tab and revokes live access
   assert(report.issues.includes('problem in this tab'));
   assert(report.issues.some(s=>s.includes('user runtime error')));
   assert(report.issues.some(s=>s.includes('/bad.png')));
+  assert(report.network.some(e=>e.status===404&&e.path==='/missing.json'&&e.ms>=0));
   assert(!JSON.stringify(report).includes('do-not-collect'));
   assert(!JSON.stringify(report).includes('Only this tab'));
   const following=api('preview',{viewer:pair.viewer,selector:'h1',expect:'New preview',waitMs:3000});

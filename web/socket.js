@@ -57,6 +57,7 @@ async function display(frame){
   if(!frame.site)preview ??= createPreview(frame.entry, frame.env, !sandbox);
   attempted=frame.revision;
   issues.length=0;
+  network.length=0;
   let error;
   try {
     if(frame.site)await showSite(frame);
@@ -78,7 +79,7 @@ async function display(frame){
 
 // The write credential stays outside the page. Only an explicit preview opens this channel.
 let mounted, mappedRevision, selected, attempted;
-const issues=[];
+const issues=[],network=[];
 let publish=()=>{};
 let fullVersion;
 const environment=()=>{
@@ -95,6 +96,21 @@ const record=message=>{
   publish();
 };
 function observe(win){
+  if(viewer&&win.PerformanceObserver){
+    // Resource Timing exposes status and duration without intercepting requests.
+    // Keep only bounded same-origin paths. Never collect search strings or bodies.
+    const observer=new win.PerformanceObserver(list=>{
+      for(const e of list.getEntries()){
+        if((!e.responseStatus||e.responseStatus<400)&&e.duration<1000)continue;
+        const url=new URL(e.name);
+        if(url.origin!==location.origin||/^\/(?:v2|download|review|mapped|actions)\//.test(url.pathname))continue;
+        if(network.length===8)network.shift();
+        network.push({path:url.pathname.slice(0,180),status:e.responseStatus,ms:Math.round(e.duration)});
+        publish();
+      }
+    });
+    observer.observe({type:'resource',buffered:true});
+  }
   win.addEventListener('error',e=>{
     if(e.message)return record(e.message);
     const path=e.target?.src||e.target?.href;
@@ -108,12 +124,14 @@ function observe(win){
   };
 }
 const doc=()=>document.querySelector('iframe[data-livepage]')?.contentDocument??document;
+const controls=sandbox?sandboxControls():null;
 const route=()=>doc().location.href==='about:srcdoc'?site.dataset.path:doc().location.pathname;
 if(viewer || sandbox){
   observe(window);
   globalThis.livepageInspect=(query={})=>{
     const root=doc();
     const result={environment:environment(),revision:attempted,displayed:mounted,route:route(),title:root.title,issues:[...issues]};
+    if(network.length)result.network=[...network];
     try{
       if(query.route && query.route!==result.route)throw Error('Wrong route');
       if(attempted!==mounted)throw Error('Render failed');
@@ -127,7 +145,7 @@ if(viewer || sandbox){
       result.bounds={x:rect.x,y:rect.y,width:rect.width,height:rect.height};
       result.style={color:style.color,background:style.backgroundColor,fontSize:style.fontSize};
       result.controls=Array.from(el.querySelectorAll('a,button,input,textarea,select,[role=button]')).slice(0,40)
-        .map(node=>({tag:node.localName,label:(node.getAttribute('aria-label')||node.placeholder||node.innerText||'').trim().slice(0,100),disabled:!!node.disabled}));
+        .map(node=>({ref:controls?.ref(node),tag:node.localName,label:(node.getAttribute('aria-label')||node.placeholder||node.innerText||'').trim().slice(0,100),disabled:!!node.disabled}));
       if(query.expect!=null&&!result.text.includes(query.expect))throw Error('Expected text missing');
       result.ok=!issues.length;
     }catch(e){result.ok=false;result.error=e.message}
@@ -145,7 +163,7 @@ if(viewer){
       scheduled=false;
       if(actions.readyState===WebSocket.OPEN&&actions.bufferedAmount<32768)
         actions.send(JSON.stringify({event:'diagnostics',revision:attempted,displayed:mounted,
-          environment:environment(),issues,route:route().slice(0,240)}));
+          environment:environment(),issues,network:network.length?network:undefined,route:route().slice(0,240)}));
     },30);
   };
   actions.onopen=publish;
@@ -189,7 +207,7 @@ if(viewer){
     const marker=el?.getAttribute('data-lp-source');
     if(!marker)throw Error('No literal source owner');
     const [path,start]=marker.split('#');
-    return {path,start:Number(start),instances:doc().querySelectorAll('[data-lp-source="'+CSS.escape(marker)+'"]').length};
+    return {path,start:Number(start),rendered:el.textContent.trim().slice(0,256),instances:doc().querySelectorAll('[data-lp-source="'+CSS.escape(marker)+'"]').length};
   }
   button.onclick=async()=>{
     button.disabled=true;
@@ -276,6 +294,7 @@ async function showSite(frame){
     lastHTML=site.contentDocument.cloneNode(true);
     return;
   }
+  if(frame.hmr)return;
   const response=await fetch(url);
   if(!response.ok)throw Error('Missing page');
   const html=await response.text();
@@ -333,6 +352,8 @@ if(sandbox)globalThis.livepageCheck=async (q,patch)=>{
   if(q==null)return {revision:attempted};
   const deadline=performance.now()+10000;
   while(attempted==null&&performance.now()<deadline)await pause(10);
+  const actions=q.steps?await controls.run(q.steps):null;
+  if(actions?.error)return {...livepageInspect(),...actions};
   if(q.waitMs && q.expect==null)await pause(q.waitMs);
   if(q.expect!=null && q.waitMs)await pause(Math.min(16,q.waitMs));
   const stop=performance.now()+(q.waitMs??0);
@@ -341,6 +362,7 @@ if(sandbox)globalThis.livepageCheck=async (q,patch)=>{
     await pause(16);
     result=livepageInspect(q);
   }
+  if(actions)result.completed=actions.completed;
   if(q.screenshot&&!result.error){
     const root=doc();
     await root.fonts.ready;

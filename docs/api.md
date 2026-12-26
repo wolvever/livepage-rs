@@ -15,11 +15,11 @@ The default MCP tools use the same inputs as HTTP. Send `{}` for defaults. A suc
 
 | Request | Optional fields | Result |
 | --- | --- | --- |
-| POST `/v2/preview` | `base`, `selector`, `expect`, `viewer`, `sandbox`, `route`, `screenshot`, `waitMs`, `after` | Live URL, revision, browser state and errors. DOM requests add text, controls, bounds, style and issues |
+| POST `/v2/preview` | `base`, `selector`, `expect`, `viewer`, `sandbox`, `steps`, `route`, `screenshot`, `waitMs`, `after` | Live URL, revision, browser state and errors. DOM requests add text, controls, bounds, style and issues |
 | POST `/v2/lint` | `base`, `path`, `tools`, `config`, `ignore`, `severity`, `limit` | Saved source diagnostics and tool failures. See [filters](inspection.md#check-source-code) |
 | POST `/v2/build` | `base`, `mode`, `since`, `manifest` | Build `id`, `revision`, `changed`, `removed`, `previewUrl`, `reviewUrl` and `downloadUrl` |
 
-A plain preview reads status. It does not request a DOM check. On Unix, `inspectorReady:true` means the shared inspector has a page for this workspace. This field is independent of `ready`. It does not guarantee that the app has mounted or that the latest edit has rendered. `revision` tracks the current source. `savedRevision` tracks the committed checkpoint. `displayed` tracks a viewer receipt. `ready` requires a receipt for the current revision. A connected page can have no heading. `waiting` indicates a missing entry.
+A plain preview reads status. A mounted frame reports `engine` as `rust`, `html`, `vite` or `vite-dev`. `pages` lists up to 100 HTML and task links when available. It does not request a DOM check. On Unix, `inspectorReady:true` means the shared inspector has a page for this workspace. This field is independent of `ready`. It does not guarantee that the app has mounted or that the latest edit has rendered. `revision` tracks the current source. `savedRevision` tracks the committed checkpoint. `displayed` tracks a viewer receipt. `ready` requires a receipt for the current revision. A connected page can have no heading. `waiting` indicates a missing entry.
 
 After a direct file write, pass `after:{"path":"src/App.tsx","sha256":"…"}` with the full SHA-256 of the bytes written. The service waits for the matching source and pins that revision. A timeout returns 409. Use `expect` to wait for a substring of the first match. Without a pinned revision this assertion follows edits. The default wait for `expect` or `after` is 2,000 ms. The maximum is 5,000 ms. Browser startup and image capture can add time. A screenshot captures the sandbox page and cannot select a user tab. The limit is 8 million pixels, 16,384 pixels per side and 8 MiB for the encoded DevTools response. HTTP returns a base64 `png`, MCP returns an image and the CLI writes a file.
 
@@ -44,6 +44,14 @@ const next = await call(session.agentToken, 'build', {since: first.id, manifest:
 The default mode is `client`. Other modes are `chunks`, `static`, `hydrate`, `vite` and `web`. Keep the last ID for each workspace session and mode. Without `since`, the result lists every file as changed. With `manifest:true`, `files` contains sizes and hashes. Resolve asset paths against `reviewUrl`. Download the pinned ZIP from `downloadUrl`. Both URLs are session secrets. A new listener requires new links.
 
 To receive a deployment ZIP directly, send `Accept: application/zip` on the same build route. Its body accepts `base`, `baseUrl` and either `web:true` or `vite:true`. This is the CLI deployment path. Lint and build require a complete saved revision.
+
+### Sandbox actions
+
+```json
+{"base":3,"sandbox":true,"steps":[{"fill":"#name","value":"Ada"},{"click":"#save"}],"expect":"Saved"}
+```
+
+Send 1–16 steps. Each step accepts a unique CSS selector or a control `ref` from the current sandbox DOM. The maximum target length is 512 bytes. Fill values can have up to 4,096 bytes. Password and file inputs cannot be filled. An ambiguous selector, detached control, new revision or new browser context invalidates the action. Inspect again. Use `completed` to see how many steps ran. A failed step stops the sequence. Earlier actions can have side effects and are never retried automatically. Actions require `sandbox:true` and reject `viewer`. They use DOM events. They do not emulate trusted keyboard input, file dialogs or a complete browser test runner.
 
 ## Remote source access
 
@@ -112,7 +120,7 @@ Use `POST /v2/editor/actions` with `{"base":1,"action":"locate","selector":"vide
 | icon | Image URL. Replaces a selected icon with an image. Review the source delta when replacing a component. |
 | copy, delete | Duplicate the selected node next to itself or remove it. Omit `value`. |
 
-A changed revision or source hash invalidates the target. Repeated elements require `scope:"all"`. Conditional attributes, spreads and expressions can require a source edit. Copy rejects an explicit ID or key. Use the file API for structural changes beyond these operations.
+A changed revision or source hash invalidates the target. Repeated elements require `scope:"all"` for a shared template change. In a direct React array map, `action:"locate"` can also find a unique string literal for the selected text. The response then includes `location.kind:"data"` with a one-based line and column. Send the same target with `scope:"one"` and `field:"text"` to change just that value. Ambiguous or computed values require a source edit. Conditional attributes, spreads and expressions can require a source edit. Copy rejects an explicit ID or key. Use the file API for structural changes beyond these operations.
 
 ## Workspace lifecycle
 
@@ -131,9 +139,9 @@ Send the same input to `POST /v2/preview` or the MCP `preview` tool.
 
 A selector without a browser choice uses a single connected viewer or the sandbox if none is connected. Choose a viewer when several are available. The API rejects `viewer` with `sandbox:true` or `screenshot:true`. A missing or revoked viewer fails the request. The service never substitutes another tab.
 
-Consecutive sandbox reads and screenshots share state in one workspace. Switching workspaces creates a new context. The service discards the loaded page 1.5 seconds after the last check, or after 15 seconds if the initial page received no checks. See [browser lifetime, request limits and memory pressure](sandbox.md).
+Consecutive sandbox reads and screenshots share state in one workspace. Switching workspaces creates a new context. The service discards the loaded page 3.5 seconds after the last check in warm mode, 1.5 seconds in on-demand mode, or after 15 seconds if the initial page received no checks. See [browser lifetime, request limits and memory pressure](sandbox.md).
 
-A connected preview sends its latest route path, attempted revision, displayed revision, `environment` and up to eight recent issues. The environment includes browser name, reported version, CSS viewport width and height, pixel ratio, language and online status. Browser privacy settings can limit version details. The page reports console errors, exceptions, unhandled rejections and failed resource loads. It clears issues on the next render. Reports are asynchronous. Compare the report's revision with the source revision.
+A connected preview sends its latest route path, attempted revision, displayed revision, `environment` and up to eight recent issues. The environment includes browser name, reported version, CSS viewport width and height, pixel ratio, language and online status. Browser privacy settings can limit version details. The page reports console errors, exceptions, unhandled rejections and failed resource loads. When the browser supplies resource timing, `network` includes up to eight recent same-origin requests with HTTP errors or durations of at least one second. Each entry contains `path` without a query string, HTTP `status` and elapsed `ms`. It clears these samples and issues on the next render. Reports are asynchronous. Compare the report's revision with the source revision.
 
 The service keeps one report per live connection in memory and removes it on disconnect. Automatic reports omit DOM text, screenshots, storage, cookies and query strings from route paths. Error messages can contain application data. Treat all browser reports as untrusted. A user tab's runtime error cannot block build output or an independent sandbox check.
 

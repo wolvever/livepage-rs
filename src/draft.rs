@@ -56,7 +56,7 @@ pub fn valid_name(path: &str) -> bool {
         })
         && matches!(
             path.rsplit('.').next(),
-            Some("tsx" | "jsx" | "js" | "ts" | "css" | "vue" | "html" | "svg" | "mjs")
+            Some("tsx" | "jsx" | "js" | "ts" | "css" | "vue" | "html" | "htm" | "svg" | "mjs")
         )
 }
 
@@ -226,6 +226,23 @@ impl Draft {
     pub fn contains(&self, path: &str) -> bool {
         self.file(path).is_some()
     }
+    pub fn under<'a>(&'a self, prefix: &'a str) -> impl Iterator<Item = &'a str> {
+        let range = (
+            std::ops::Bound::Included(prefix),
+            std::ops::Bound::Unbounded,
+        );
+        self.base
+            .range::<str, _>(range)
+            .take_while(move |(k, _)| k.starts_with(prefix))
+            .filter(|(k, _)| self.inherits(k))
+            .chain(
+                self.files
+                    .range::<str, _>(range)
+                    .take_while(move |(k, _)| k.starts_with(prefix)),
+            )
+            .filter_map(|(k, v)| v.as_ref().map(|_| k.as_str()))
+    }
+
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.base
             .keys()

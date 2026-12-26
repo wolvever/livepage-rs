@@ -19,9 +19,11 @@ use std::{
 };
 
 const HELP: &str = "livepage dev [DIR...] [-d]    Watch and warm projects. -d runs in background
+    --vite                    Use local Vite development and hot updates
   preview [CSS]               URL and revision, or inspect matching elements
     --expect TEXT             Wait for rendered text
     --sandbox                 Check the page inside the service
+    --steps JSON              Run sandbox click and fill steps
     --screenshot FILE.png     Capture sandbox PNG
     --connect                 Invite Chrome. --viewer ID selects a tab
     --disconnect ID           Revoke a paired tab
@@ -190,7 +192,7 @@ fn build(mut args: Vec<String>, url: Option<&str>) -> Result<Value> {
         } else {
             Project::for_build(path.clone(), entry)?
         };
-        if !web {
+        if !web && !vite {
             project.render()?;
         }
         (bundle::archive(&mut project, &options)?, "disk")
@@ -212,6 +214,10 @@ fn inspect(client: &Client, mut args: Vec<String>) -> Result<Value> {
     }
     let file = option(&mut args, "--screenshot")?;
     let mut query = json!({});
+    if let Some(steps) = option(&mut args, "--steps")? {
+        query["steps"] = serde_json::from_str(&steps).context("expected a JSON array of steps")?;
+        query["sandbox"] = json!(true);
+    }
     if flag(&mut args, "--sandbox") {
         query["sandbox"] = json!(true)
     }
@@ -284,6 +290,11 @@ pub fn run(mut args: Vec<String>) -> Result<bool> {
                 daemon(&args, machine)?;
                 return Ok(true);
             }
+            let engine = if flag(&mut args, "--vite") {
+                server::dev::Engine::Vite
+            } else {
+                server::dev::Engine::Auto
+            };
             let port = option(&mut args, "--port")?
                 .map(|s| s.parse::<u16>())
                 .transpose()?
@@ -296,7 +307,7 @@ pub fn run(mut args: Vec<String>) -> Result<bool> {
                 .iter()
                 .map(|arg| folder(arg))
                 .collect::<Result<Vec<_>>>()?;
-            server::dev::run(roots, entry, port, machine)?;
+            server::dev::run(roots, entry, port, engine, machine)?;
             return Ok(true);
         }
         "mcp" => {

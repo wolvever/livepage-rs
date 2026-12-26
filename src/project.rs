@@ -1,4 +1,6 @@
+use crate::assets::document;
 use crate::cache::{Cache, Stats, Usage, uses_tailwind};
+use crate::inputs::Scope;
 use crate::release::Release;
 use crate::styles::{Index, Prepared};
 use crate::tools::{ROOT, Tools};
@@ -34,6 +36,9 @@ pub type Site = BTreeMap<String, Arc<String>>;
 pub struct Frame {
     pub entry: String,
     pub site: Option<Arc<Site>>,
+    pub vite: bool,
+    pub tasks: Site,
+    pub dev_port: Option<u16>,
     pub revision: u64,
     pub incomplete: bool,
     pub view: Snapshot,
@@ -68,7 +73,10 @@ pub struct Project {
     imports_only: bool,
     pub root: PathBuf,
     pub assets: Arc<Site>,
+    inputs: Arc<Site>,
+    configured: bool,
     pub tools: Tools,
+    pub dev: Option<Arc<crate::tools::DevServer>>,
     pub graph: Graph,
     pub frame: Option<Arc<Frame>>,
     last_release: Option<Arc<Release>>,
@@ -145,7 +153,11 @@ fn load(root: &Path, dir: &Path, edit: &mut Edit, size: &mut usize) -> Result<()
             )
         {
             load(root, &path, edit, size)?;
-        } else if kind.is_file() && valid_name(name) && !name.ends_with(".d.ts") {
+        } else if kind.is_file()
+            && valid_name(name)
+            && !name.ends_with(".d.ts")
+            && !crate::inputs::project_file(name)
+        {
             *size += usize::try_from(file.metadata()?.len())?;
             ensure!(
                 *size <= MAX_BYTES && edit.changes.len() < MAX_FILES,
@@ -207,6 +219,7 @@ pub(crate) fn detect(mut exists: impl FnMut(&str) -> bool) -> Option<String> {
         "src/index.tsx",
         "src/index.jsx",
         "index.html",
+        "index.htm",
         "App.tsx",
         "App.jsx",
         "App.vue",
@@ -231,6 +244,10 @@ impl Project {
         let waiting = selected.is_none();
         let mut project = Self::open(root, selected.unwrap_or_else(|| "index.html".to_owned()))?;
         project.waiting = waiting;
+        if waiting && let Some(path) = project.graph.draft.names().find(|p| document(p)) {
+            project.graph.entry = path.to_owned();
+            project.waiting = false;
+        }
         Ok(project)
     }
 
@@ -238,14 +255,32 @@ impl Project {
     // file. HTML documents can refer to arbitrary paths and still need a scan.
     pub fn for_build(root: PathBuf, entry: Option<String>) -> Result<Self> {
         let Some(entry) = entry.or_else(|| detect(|name| root.join(name).is_file())) else {
-            anyhow::bail!("waiting for index.html, App.tsx, App.vue or a main entry");
+            let project = Self::discover(root, None)?;
+            ensure!(
+                !project.waiting,
+                "waiting for index.html, App.tsx, App.vue or a main entry"
+            );
+            return Ok(project);
         };
         ensure!(valid_name(&entry), "invalid entry");
-        if entry.ends_with(".html") {
+        if document(&entry) {
             return Self::open(root, entry);
         }
-        let mut project = Self::empty(root, Graph::new(entry))?;
+        let mut project = Self::empty(root, Graph::new(entry), Scope::Graph)?;
         project.imports_only = true;
+        let tasks = project.root.join("tasks");
+        if tasks.is_dir() && !tasks.is_symlink() {
+            let mut edit = Edit {
+                base: 0,
+                changes: BTreeMap::new(),
+            };
+            load(&project.root, &tasks, &mut edit, &mut 0)?;
+            edit.changes.retain(|path, _| document(path));
+            if !edit.changes.is_empty() {
+                project.graph.apply(&edit)?;
+                project.graph.draft.revision = 0;
+            }
+        }
         let name = project.graph.entry.to_owned();
         ensure!(
             load_import(&project.root, &mut project.graph, &name)?,
@@ -264,22 +299,34 @@ impl Project {
         let dir = source_root(&root, &graph.entry);
         ensure!(!dir.is_symlink(), "symlinked source root");
         if dir.is_dir() {
-            load(&root, &dir, &mut edit, &mut 0)?;
+            let mut size = 0;
+            load(&root, &dir, &mut edit, &mut size)?;
+            let tasks = root.join("tasks");
+            if dir != root && tasks.is_dir() && !tasks.is_symlink() {
+                load(&root, &tasks, &mut edit, &mut size)?;
+            }
         }
         if !edit.changes.is_empty() {
             graph.apply(&edit)?;
         }
         graph.draft.revision = 0;
-        Self::empty(root, graph)
+        Self::empty(root, graph, Scope::Checkout)
     }
 
-    fn empty(root: PathBuf, graph: Graph) -> Result<Self> {
+    fn empty(root: PathBuf, graph: Graph, scope: Scope) -> Result<Self> {
+        let mut inputs = crate::inputs::capture(&root, &graph.entry, scope)?;
+        let configured = crate::inputs::configured(&inputs);
+        let (assets, public) = crate::assets::load(&root, &graph.entry)?;
+        inputs.extend(public);
         Ok(Self {
             waiting: false,
             initial_disk: true,
             imports_only: false,
-            assets: Arc::new(crate::assets::load(&root, &graph.entry)?),
+            inputs: Arc::new(inputs),
+            configured,
+            assets: Arc::new(assets),
             tools: Tools::new(&root),
+            dev: None,
             root,
             graph,
             frame: None,
@@ -289,7 +336,7 @@ impl Project {
     }
 
     pub fn template(mut self) -> Result<Self> {
-        if self.graph.entry.ends_with(".html") {
+        if document(&self.graph.entry) {
             self.render()?;
             self.graph.freeze()?;
             return Ok(self);
@@ -301,7 +348,7 @@ impl Project {
     }
 
     pub fn warm(&mut self, usage: Usage) -> Result<Stats> {
-        if self.graph.entry.ends_with(".html") {
+        if document(&self.graph.entry) {
             self.render()?;
             return Ok(Stats::default());
         }
@@ -313,16 +360,42 @@ impl Project {
         cache.save(&frame)
     }
 
+    fn tasks(&self) -> Site {
+        let draft = &self.graph.draft;
+        draft
+            .under("tasks/")
+            .filter(|p| document(p))
+            .filter_map(|p| Some((p.strip_prefix("tasks/")?.to_owned(), draft.shared_text(p)?)))
+            .collect()
+    }
+
     fn site(&mut self, backend: Backend) -> Result<Arc<Frame>> {
-        let files = if matches!(backend, Backend::Vite) {
+        let vite = matches!(backend, Backend::Vite);
+        let mut dev_port = None;
+        let files = if let Some(dev) = &self.dev {
+            let files = self.checkout();
+            ensure!(
+                files.contains_key("index.html"),
+                "dev --vite needs index.html"
+            );
+            dev_port = Some(dev.sync(&files)?);
+            files
+                .into_iter()
+                .filter(|(name, _)| document(name) && !name.starts_with("public/"))
+                .collect()
+        } else if vite {
+            if self.imports_only {
+                *self = Self::open(self.root.clone(), self.graph.entry.clone())?;
+            }
             self.vite("./", ViteConfig::Project)?
         } else {
             let mut files = self.sources();
             files.retain(|p, _| {
-                matches!(
-                    p.rsplit('.').next(),
-                    Some("html" | "css" | "js" | "mjs" | "svg")
-                )
+                !crate::inputs::project_file(p)
+                    && matches!(
+                        p.rsplit('.').next(),
+                        Some("html" | "htm" | "css" | "js" | "mjs" | "svg")
+                    )
             });
             ensure!(
                 files
@@ -333,8 +406,11 @@ impl Project {
             files
         };
         let frame = Arc::new(Frame {
+            tasks: self.tasks(),
             entry: self.graph.entry.to_owned(),
             site: Some(Arc::new(files)),
+            vite,
+            dev_port,
             revision: self.graph.draft.revision,
             incomplete: self.graph.draft.is_open(),
             view: Snapshot::default(),
@@ -353,12 +429,18 @@ impl Project {
     }
 
     pub fn vite_release(&self, base: &str, preset: ViteConfig) -> Result<Arc<Release>> {
-        let build = || -> Result<Arc<Release>> {
-            let mut release = Release::new(self.vite(base, preset)?, None);
+        let assemble = |files| -> Result<Arc<Release>> {
+            let mut release = Release::new(files, None);
+            if let Some(frame) = self.frame.as_ref() {
+                release.add_assets(&frame.tasks)?;
+            } else {
+                release.add_assets(&self.tasks())?;
+            }
             release.add_assets(&self.assets)?;
             Ok(Arc::new(release))
         };
-        if preset == ViteConfig::Web && self.frame.is_none() && self.graph.draft.revision == 0 {
+        let build = || assemble(self.vite(base, preset)?);
+        if self.frame.is_none() && self.graph.draft.revision == 0 {
             return build();
         }
         let key = format!("{preset:?}:{base}");
@@ -374,14 +456,33 @@ impl Project {
         if let Some((_, release)) = slot.as_ref().filter(|(url, _)| url == &key) {
             return Ok(Arc::clone(release));
         }
-        let release = build()?;
+        let release = if frame.vite
+            && frame.dev_port.is_none()
+            && base == "./"
+            && preset == ViteConfig::Project
+        {
+            assemble(
+                frame
+                    .site
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("missing Vite output"))?
+                    .clone(),
+            )?
+        } else {
+            build()?
+        };
         *slot = Some((key, Arc::clone(&release)));
         Ok(release)
     }
 
     fn vite(&self, base: &str, preset: ViteConfig) -> Result<Site> {
+        let files = self.checkout();
+        let binary = files
+            .keys()
+            .filter(|p| crate::assets::mime(p).is_some())
+            .collect::<Vec<_>>();
         let site: Site = serde_json::from_str(&self.tools.run(
-            json!({"vite":self.sources(),"entry":self.graph.entry,"base":base,"preset":preset==ViteConfig::Web}),
+            json!({"vite":files,"binary":binary,"entry":self.graph.entry,"base":base,"preset":preset==ViteConfig::Web}),
         )?)?;
         ensure!(
             site.contains_key("index.html") && site.keys().all(|p| valid_name(p)),
@@ -393,17 +494,29 @@ impl Project {
     pub fn render(&mut self) -> Result<Arc<Frame>> {
         let disk = std::mem::take(&mut self.initial_disk) && !self.waiting;
         if self.waiting {
-            self.graph.entry = detect(|name| self.graph.draft.contains(name)).ok_or_else(|| {
-                anyhow::anyhow!("waiting for index.html, App.tsx, App.vue or a main entry")
-            })?;
+            self.graph.entry = detect(|name| self.graph.draft.contains(name))
+                .or_else(|| {
+                    self.graph
+                        .draft
+                        .names()
+                        .find(|p| document(p))
+                        .map(str::to_owned)
+                })
+                .ok_or_else(|| {
+                    anyhow::anyhow!("waiting for index.html, App.tsx, App.vue or a main entry")
+                })?;
             self.waiting = false;
         }
-        if self.graph.entry.ends_with(".html") {
+        if self.dev.is_some() {
+            return self.site(Backend::Vite);
+        }
+        if document(&self.graph.entry) {
             let html = self.graph.draft.text(&self.graph.entry).unwrap_or_default();
-            let vite = html.contains("<script")
-                && [".tsx", ".jsx", ".vue", ".ts\"", ".ts'"]
-                    .iter()
-                    .any(|suffix| html.contains(suffix));
+            let vite = self.configured
+                || html.contains("<script")
+                    && [".tsx", ".jsx", ".vue", ".ts\"", ".ts'"]
+                        .iter()
+                        .any(|suffix| html.contains(suffix));
             return self.site(if vite {
                 Backend::Vite
             } else {
@@ -432,6 +545,9 @@ impl Project {
     }
 
     fn render_inner(&mut self, mut cache: Option<&mut Cache>) -> Result<Arc<Frame>> {
+        if self.configured {
+            return self.site(Backend::Vite);
+        }
         let tools = &self.tools;
         let prior = self
             .frame
@@ -467,6 +583,17 @@ impl Project {
             }
             Err(error) => return Err(error),
         };
+        if view
+            .modules
+            .iter()
+            .any(|(path, unit)| unit.vite || path.ends_with(".module.css"))
+        {
+            ensure!(
+                self.root.join("node_modules/vite").is_dir(),
+                "dynamic imports, import.meta and CSS modules require project Vite"
+            );
+            return self.site(Backend::Vite);
+        }
         if let Some(disk) = cache.as_mut() {
             disk.prepare(&self.root, &self.graph, &view)?;
         }
@@ -535,8 +662,11 @@ impl Project {
             Arc::clone(&view.css)
         };
         let frame = Arc::new(Frame {
+            tasks: self.tasks(),
             entry: self.graph.entry.to_owned(),
             site: None,
+            vite: false,
+            dev_port: None,
             revision: self.graph.draft.revision,
             incomplete: self.graph.draft.is_open(),
             view,
@@ -646,6 +776,12 @@ impl Project {
         )
     }
 
+    pub fn checkout(&self) -> Site {
+        let mut files = self.inputs.as_ref().clone();
+        files.extend(self.sources());
+        files
+    }
+
     pub fn sources(&self) -> BTreeMap<String, Arc<String>> {
         let draft = &self.graph.draft;
         draft
@@ -656,6 +792,16 @@ impl Project {
 
     pub fn output(&mut self, base: u64, mode: &str) -> Result<Arc<Release>> {
         let mut release = self.generate(base, mode)?;
+        if matches!(mode, "web" | "vite")
+            || self.frame.as_ref().is_some_and(|f| f.dev_port.is_some())
+        {
+            return Ok(release);
+        }
+        if let Some(frame) = &self.frame
+            && !frame.tasks.is_empty()
+        {
+            Arc::make_mut(&mut release).add_assets(&frame.tasks)?;
+        }
         if !self.assets.is_empty() {
             Arc::make_mut(&mut release).add_assets(&self.assets)?;
         }
@@ -669,7 +815,7 @@ impl Project {
             .as_ref()
             .filter(|f| f.revision == base && !f.incomplete)
             .ok_or_else(|| anyhow::anyhow!("incomplete or invalid draft"))?;
-        if matches!(mode, "vite" | "web") {
+        if matches!(mode, "vite" | "web") || mode == "client" && frame.dev_port.is_some() {
             return self.vite_release(
                 "./",
                 if mode == "web" {

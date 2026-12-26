@@ -34,7 +34,29 @@ fn number() -> Value {
     json!({"type":"integer","minimum":0})
 }
 
-request!(Preview,"preview","Status and tab errors. Inspect CSS with viewer for a connected tab or sandbox for a clean check. Use after for disk writes.",
+#[derive(Deserialize, serde::Serialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum Step {
+    Click { click: String },
+    Fill { fill: String, value: String },
+}
+
+impl Step {
+    pub fn valid(&self) -> bool {
+        let target = match self {
+            Self::Click { click } => click,
+            Self::Fill { fill, value } if value.len() <= 4096 => fill,
+            _ => return false,
+        };
+        !target.is_empty() && target.len() <= 512
+    }
+}
+
+request!(Preview,"preview","Status and tab errors. Inspect CSS with viewer for a connected tab or sandbox for a clean check. Use after for disk writes. Sandbox steps accept unique CSS or @refs returned by preview.",
+    steps:Vec<Step> =>"steps":json!({"type":"array","minItems":1,"maxItems":16,"items":{"oneOf":[
+        {"type":"object","properties":{"click":text()},"required":["click"],"additionalProperties":false},
+        {"type":"object","properties":{"fill":text(),"value":text()},"required":["fill","value"],"additionalProperties":false}
+    ]}}),
     selector:String=>"selector":text(), viewer:String=>"viewer":text(),
     expect:String=>"expect":text(), route:String=>"route":text(),
     sandbox:bool=>"sandbox":json!({"type":"boolean"}),

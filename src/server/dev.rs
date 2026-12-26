@@ -3,6 +3,12 @@ use super::*;
 use anyhow::{Context, ensure};
 use std::path::PathBuf;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Engine {
+    Auto,
+    Vite,
+}
+
 struct SessionFile {
     path: PathBuf,
     #[cfg(unix)]
@@ -23,6 +29,7 @@ fn open(
     root: PathBuf,
     entry: Option<String>,
     port: u16,
+    engine: Engine,
 ) -> Result<(
     std::net::TcpListener,
     Shared,
@@ -40,7 +47,14 @@ fn open(
     } else {
         Storage::Auto
     };
-    let project = Project::discover(root.clone(), entry)?;
+    let mut project = Project::discover(root.clone(), entry)?;
+    if engine == Engine::Vite {
+        ensure!(
+            root.join("node_modules/vite").is_dir(),
+            "install project Vite first"
+        );
+        project.dev = Some(Arc::new(crate::tools::DevServer::new(&root)));
+    }
     let dir = source_root(&root, &project.graph.entry);
     let state = root.join(".livepage");
     ensure!(!state.is_symlink(), "symlinked session directory");
@@ -128,6 +142,7 @@ pub fn run(
     roots: Vec<PathBuf>,
     entry: Option<String>,
     port: u16,
+    engine: Engine,
     json_output: crate::cli::Format,
 ) -> Result<()> {
     crate::limits::monitor();
@@ -156,6 +171,10 @@ pub fn run(
                     if let Ok(mut info) = existing
                         && info["url"].is_string()
                     {
+                        ensure!(
+                            engine == Engine::Auto || info["engine"] == "vite-dev",
+                            "stop the current preview before switching to dev --vite"
+                        );
                         info["root"] = json!(root);
                         list[index] = info;
                         continue;
@@ -166,7 +185,7 @@ pub fn run(
                     index,
                     tokio::task::spawn_blocking(move || {
                         let name = root.display().to_string();
-                        open(root, entry, port).with_context(|| name)
+                        open(root, entry, port, engine).with_context(|| name)
                     }),
                 ));
             }

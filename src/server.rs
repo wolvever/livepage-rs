@@ -5,9 +5,11 @@ pub mod dev;
 mod downloads;
 mod edit;
 mod files;
+mod pages;
 use downloads::{asset, download, review, site_file};
 pub mod site;
 mod viewer;
+mod vite;
 use crate::project::{CLIENT, Frame, HTML, Project, RUNTIME, environment, source_root};
 use crate::release::Release;
 use crate::store::{self, Database, Workspace};
@@ -56,7 +58,11 @@ struct Template {
     files: once_cell::sync::OnceCell<files::Hub>,
 }
 
-const SOCKET: &str = include_str!("../web/socket.js");
+const SOCKET: &str = concat!(
+    include_str!("../web/actions.js"),
+    "\n",
+    include_str!("../web/socket.js")
+);
 
 fn client() -> String {
     format!("{RUNTIME}\n{CLIENT}\nlet first;\n{SOCKET}")
@@ -320,6 +326,32 @@ impl App {
                         "savedRevision":status.saved,"waiting":status.waiting,"entry":entry,"pid":std::process::id(),
                         "ready":ready,"revision":status.revision,"displayed":status.displayed,
                         "clients":status.clients,"heading":status.heading,"error":status.error});
+                    if let Some(f) = frame.as_ref() {
+                        result["engine"] = json!(if f.dev_port.is_some() {
+                            "vite-dev"
+                        } else if f.vite {
+                            "vite"
+                        } else if f.site.is_some() {
+                            "html"
+                        } else {
+                            "rust"
+                        });
+                        let pages = f
+                            .tasks
+                            .keys()
+                            .chain(
+                                f.site
+                                    .iter()
+                                    .flat_map(|s| s.keys())
+                                    .filter(|p| crate::assets::document(p)),
+                            )
+                            .map(|p| format!("/{p}"))
+                            .take(100)
+                            .collect::<BTreeSet<_>>();
+                        if !pages.is_empty() {
+                            result["pages"] = json!(pages)
+                        }
+                    }
                     if !diagnostics.is_empty() {
                         result["diagnostics"] = Value::Object(diagnostics)
                     }
@@ -473,6 +505,10 @@ impl App {
                 continue;
             };
             if !valid_name(name)
+                || crate::inputs::project_file(name)
+                || project.graph.entry.starts_with("src/")
+                    && !name.starts_with("src/")
+                    && !(name.starts_with("tasks/") && crate::assets::document(name))
                 || name.ends_with(".d.ts")
                 || name
                     .split('/')
@@ -568,7 +604,12 @@ pub(crate) fn update(
         // Small standalone documents can render in srcdoc. Keep ordinary
         // navigation for scripts, links, assets and full documents.
         let inline = site.get(entry).filter(|html| {
-            if prev.is_some() || site.len() != 1 || html.len() > 65536 || html.contains('=') {
+            if frame.dev_port.is_some()
+                || prev.is_some()
+                || site.len() != 1
+                || html.len() > 65536
+                || html.contains('=')
+            {
                 return false;
             }
             let lower = html.to_ascii_lowercase();
@@ -576,7 +617,7 @@ pub(crate) fn update(
                 .iter()
                 .any(|tag| lower.contains(tag))
         });
-        return json!({"revision":frame.revision,"incomplete":frame.incomplete,"site":entry,"scripts":scripts,"document":inline}).to_string();
+        return json!({"revision":frame.revision,"incomplete":frame.incomplete,"site":entry,"hmr":frame.dev_port.is_some(),"scripts":scripts,"document":inline}).to_string();
     }
     let css = prev
         .is_none_or(|last| !Arc::ptr_eq(&frame.css, &last.css))
@@ -606,7 +647,11 @@ async fn stream(
             continue;
         };
         let prev = previous.as_deref();
-        if prev.is_some_and(|last| !Arc::ptr_eq(&frame.vendor, &last.vendor)) {
+        if prev.is_some_and(|last| {
+            last.site.is_some() != frame.site.is_some()
+                || last.dev_port != frame.dev_port
+                || !Arc::ptr_eq(&frame.vendor, &last.vendor)
+        }) {
             socket
                 .send(Message::Text(r#"{"reload":true}"#.into()))
                 .await?;
@@ -678,11 +723,22 @@ async fn events(
         q.split('&')
             .find_map(|s| s.strip_prefix("seen=")?.parse::<u64>().ok())
     });
+    let document = uri
+        .query()
+        .and_then(|s| s.strip_prefix("document=")?.parse::<u64>().ok());
     ws.max_message_size(8192)
         .max_frame_size(8192)
         .read_buffer_size(1024)
         .write_buffer_size(0)
         .on_upgrade(move |socket| async move {
+            if let Some(seen) = document {
+                tokio::select! {
+                    ()=pages::notify(&app,socket,seen)=>{},
+                    ()=access::revoked(session)=>{},
+                    ()=app.shutdown()=>{}
+                }
+                return;
+            }
             app.status().clients += 1;
             tokio::select! {
                 result = stream(&app, socket, runtime_limit,seen) => if let Err(err) = result {
@@ -845,7 +901,8 @@ fn preview(router: Router) -> Router {
         .route("/download/{key}/{base}", get(download))
         .fallback(get(
             |Extension(app): Extension<Shared>, uri: Uri| async move {
-                asset(&app, uri.path().trim_start_matches('/'))
+                let name = uri.path().trim_start_matches('/');
+                pages::direct(&app, name).unwrap_or_else(|| asset(&app, name))
             },
         ))
         .layer(DefaultBodyLimit::max(MAX_BYTES * 2))
@@ -890,7 +947,9 @@ fn listen(start: impl FnOnce(String, String) -> Result<(Router, Option<Shared>)>
 fn local(mut project: Project, storage: Storage) -> Result<(Workspace, Option<String>)> {
     let db = store::open(&project, storage)?;
     if store::recover(&db, &project.root)? {
+        let dev = project.dev.take();
         project = Project::open(project.root, project.graph.entry)?;
+        project.dev = dev;
     }
     let mut workspace = Workspace::new(project, db, "local".into(), Session::Local)?;
     let error = if workspace.project.waiting {

@@ -185,7 +185,7 @@ impl Client {
                     .filter(|v| supported.contains(v))
                     .unwrap_or("2025-11-25");
                 json!({"protocolVersion":version,"capabilities":{"tools":{}},
-                   "instructions":"Edit project files directly. Use preview with expect or after to confirm updates. Pass viewer for a connected tab. Screenshots use the sandbox. Build returns a ZIP link.",
+                   "instructions":"Edit project files directly. Use preview with expect or after to confirm updates. Pass viewer for a connected tab. Use sandbox:true for screenshots or click and fill steps. Inspect controls for refs. Build returns a ZIP link.",
                    "serverInfo":{"name":"livepage","version":env!("CARGO_PKG_VERSION")}})
             }
             Some("ping") => json!({}),

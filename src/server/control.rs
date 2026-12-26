@@ -87,6 +87,11 @@ async fn preview(Extension(app): Extension<Shared>, Json(input): Json<Value>) ->
         return bad("invalid preview parameters");
     };
     let sandbox = q.sandbox == Some(true);
+    if let Some(steps) = &q.steps
+        && (!sandbox || steps.is_empty() || steps.len() > 16 || steps.iter().any(|s| !s.valid()))
+    {
+        return bad("use sandbox:true with 1-16 click or fill steps");
+    }
     if sandbox && q.viewer.is_some() {
         return bad("choose sandbox or viewer");
     }
@@ -188,7 +193,7 @@ async fn preview(Extension(app): Extension<Shared>, Json(input): Json<Value>) ->
                     .as_millis()
             );
         }
-        if base.is_some() || q.expect.is_none() {
+        if base.is_some() || q.expect.is_none() || q.steps.is_some() {
             return examine(app, query, Some(summary)).await;
         }
         // An unpinned assertion follows edits that arrived while the tab was waiting.
@@ -282,7 +287,7 @@ async fn examine(app: Shared, mut query: Value, summary: Option<Value>) -> Respo
             value["revision"] = json!(revision);
             value["savedRevision"] = json!(saved);
             if let Some(mut summary) = summary {
-                for key in ["url", "ready", "clients", "viewers", "heading"] {
+                for key in ["url", "ready", "clients", "viewers", "heading", "engine"] {
                     value[key] = summary[key].take();
                 }
                 if value["viewer"].is_null() {
@@ -545,7 +550,7 @@ async fn source_archive(Extension(app): Extension<Shared>) -> Response {
             .lock()
             .map_err(|_| anyhow!("project unavailable"))?;
         anyhow::ensure!(w.saved == w.project.graph.draft.revision, "unsaved draft");
-        let sources = w.project.sources();
+        let sources = w.project.checkout();
         drop(w);
         Release::zip(&sources)
     })

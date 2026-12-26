@@ -1,6 +1,6 @@
 # Shared browser in a sandbox
 
-Chrome reached **81.42 ms p95 for the first DOM read after readiness** and **4.64 ms p95 for repeated reads**. The service and browser used 101.6 MiB at idle with 1,000 workspaces, down from 145.3 MiB. The [benchmark](#inspection-costs) separates startup, edits, screenshots and idle recovery.
+See [the latest web benchmark](web-preview.md#measured-costs) for the new idle policy. In the earlier baseline Chrome reached **81.42 ms p95 for the first DOM read after readiness** and **4.64 ms p95 for repeated reads**. The service and browser used 101.6 MiB at idle with 1,000 workspaces, down from 145.3 MiB. The [benchmark](#inspection-costs) separates startup, edits, screenshots and idle recovery.
 
 ## Startup
 
@@ -19,7 +19,7 @@ Create [workspaces](api.md) after the service returns its private connection det
 - Read `inspectorReady` from `POST /v2/preview` with `{}` or `livepage preview --json`. It identifies the one workspace with a loaded, available inspector. A check sent earlier waits for startup. No need to poll the other 999 workspaces. The flag can disappear while the inspector is busy. It differs from a user tab's `ready` receipt.
 - Use `livepage preview h1 --sandbox` for a DOM read. Follow with `livepage preview h1 --screenshot heading.png` for a visual check. The service queries live DOM each time. It sends changed modules and styles from the previous in-memory frame. It does not reload an unchanged page or cache the DOM answer.
 - Nearby checks in the same workspace can see changing text, timers, cookies and storage. A switch to another workspace or a change that requires a reload creates a new context. Use `--viewer ID` for [a specific user's tab](browser.md). The sandbox never captures that tab's screen.
-- After 1.5 seconds without a check, Livepage closes the loaded context. An unused initial page expires after 15 seconds. The browser process stays available. Reopening a page still costs time. Set `LIVEPAGE_BROWSER_WARM=0` before service launch to skip prewarming and stop the browser after a burst.
+- After 3.5 seconds without a check, Livepage closes the loaded context. On-demand mode uses 1.5 seconds. An unused initial page expires after 15 seconds. The browser process stays available. Reopening a page still costs time. Set `LIVEPAGE_BROWSER_WARM=0` before service launch to skip prewarming and stop the browser after a burst.
 
 The native inspector requires Unix and a supported Chrome installation. macOS prefers Google Chrome. Linux first looks for Chromium Headless Shell in the Playwright browser cache, including `PLAYWRIGHT_BROWSERS_PATH`, then checks `/usr/bin/google-chrome` and `/usr/bin/chromium`. Set `LIVEPAGE_BROWSER=chrome` or `LIVEPAGE_BROWSER=shell` to select one. The tested macOS shell did not deliver frames reliably. Use full Chrome there for PNGs.
 

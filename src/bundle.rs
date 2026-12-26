@@ -30,7 +30,10 @@ pub fn archive(project: &mut Project, options: &Value) -> Result<Vec<u8>> {
         format!("{base}/")
     };
     let rev = project.graph.draft.revision;
-    if options["vite"] == true || options["web"] == true {
+    if options["vite"] == true
+        || options["web"] == true
+        || project.frame.as_ref().is_some_and(|f| f.vite)
+    {
         ensure!(
             options["vite"] != true || options["web"] != true,
             "choose web or vite"

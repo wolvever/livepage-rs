@@ -62,6 +62,20 @@ error: Expected text missing
 
 A plain preview uses the current session. Add a selector to inspect the first match, `--viewer ID` to select one open tab, or `--expect TEXT` to wait for a substring. Use `--wait MS` up to 5,000 ms. A screenshot captures the sandbox page. It may differ from a user's signed-in tab. Use `--json` for structured results. Failed checks exit with a nonzero status.
 
+## Actions and project development
+
+```sh
+livepage dev -d --vite ./shop
+livepage -C ./shop preview --sandbox
+livepage -C ./shop preview --steps '[{"fill":"#search","value":"tea"},{"click":"#apply"}]' --expect Tea
+livepage -C ./shop preview --screenshot result.png
+livepage -C ./shop build --zip site.zip
+```
+
+Use `--vite` for a trusted local project with an installed Vite and `index.html`. This starts the project development server. Keep the default engine for prepared templates. The [engine table](web-preview.md) explains how the automatic choice works. Stop the running session before switching to Vite development.
+
+`--steps` runs in the sandbox. It accepts a unique CSS selector or an `@` reference from a recent sandbox inspection. If the reference expired, inspect again. Avoid repeating a click when checking the result of a previous action. Use `--expect` or `--route` on a read.
+
 ## Files, ZIPs and Vite
 
 ```sh

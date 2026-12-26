@@ -49,6 +49,13 @@ pub fn show(name: &str, v: &Value, machine: super::Format) -> Result<bool> {
                 "draft"
             };
             println!("{}  r{rev} {state}", text(&v["url"]));
+            if let Some(pages) = v["pages"].as_array() {
+                println!(
+                    "{} pages  {}",
+                    pages.len(),
+                    short(&pages.iter().take(6).map(text).collect::<Vec<_>>().join(" "))
+                );
+            }
             if let Some(tabs) = v["diagnostics"].as_object() {
                 for (id, tab) in tabs {
                     let env = &tab["environment"];
@@ -91,7 +98,9 @@ pub fn show(name: &str, v: &Value, machine: super::Format) -> Result<bool> {
                         &controls
                             .iter()
                             .take(8)
-                            .map(|c| text(&c["label"]))
+                            .map(|c| format!("{} {}", text(&c["ref"]), text(&c["label"]))
+                                .trim()
+                                .to_owned())
                             .collect::<Vec<_>>()
                             .join(" | ")
                     )

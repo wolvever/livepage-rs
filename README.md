@@ -16,6 +16,8 @@ Run `livepage dev` to start watching and warming a project. Use `dev -d` for bac
 
 See the [complete API, CLI and framework reference](docs/reference.md) for supported builds, previews and visual edits. See [large checkouts and FULL sync](docs/scale.md) for build, preview, memory and recovery results.
 
+See [web preview and release checks](docs/web-preview.md) for engine selection, local Vite hot updates, task pages, source archives and the 1,000-workspace results.
+
 ## Two browser workflows
 
 Use `livepage preview h1 --sandbox` to inspect the app independently of user tabs. On Unix, `serve` and `dev` start one shared Chrome in parallel with project setup. A template pool runs the first workspace’s app during warmup. Nearby checks reuse the same page in a workspace. Check `inspectorReady` in `preview --json` for readiness. Set `LIVEPAGE_BROWSER_WARM=0` to start Chrome on demand. See [inspection times and pod budgets](docs/sandbox.md).
@@ -24,7 +26,7 @@ Use `livepage preview --connect` to invite a user's Chrome tab. Read `livepage p
 
 ## Try it
 
-Use stable Rust with edition 2024 support, SQLite development libraries, Node 22 or later and npm. Run these commands from the checkout. The native binary locates its JS tools in the checkout where it was built.
+Use stable Rust with edition 2024 support, SQLite development libraries, Node 22.12 or later and npm. Run these commands from the checkout. The native binary locates its JS tools in the checkout where it was built.
 
 ```sh
 npm ci

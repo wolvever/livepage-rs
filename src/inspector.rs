@@ -156,7 +156,7 @@ fn worker() -> Option<&'static mpsc::SyncSender<Option<Job>>> {
                         *ready = current.map(|p| p.id.clone());
                     }
                     let timeout = if browser.as_ref().is_some_and(|b| b.inspected) {
-                        Duration::from_millis(1500)
+                        Duration::from_millis(if warm { 3500 } else { 1500 })
                     } else {
                         Duration::from_secs(15)
                     };

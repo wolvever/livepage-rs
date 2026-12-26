@@ -445,7 +445,10 @@ impl Workspace {
         for name in edit.changes.keys() {
             ensure!(
                 valid_name(name)
-                    && (!self.project.graph.entry.starts_with("src/") || name.starts_with("src/")),
+                    && !crate::inputs::project_file(name)
+                    && (!self.project.graph.entry.starts_with("src/")
+                        || name.starts_with("src/")
+                        || name.starts_with("tasks/") && crate::assets::document(name)),
                 "invalid source path {name}"
             );
         }

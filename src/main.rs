@@ -4,6 +4,7 @@ mod bundle;
 mod cache;
 mod cli;
 mod diagnostics;
+mod inputs;
 #[cfg(unix)]
 mod inspector;
 mod interface;
