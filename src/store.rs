@@ -83,9 +83,10 @@ pub fn open(project: &Project, storage: Storage) -> Result<Database> {
         pool,
         connection: Default::default(),
     });
-    // Existing projects must recover before serving. A fresh local folder
-    // has no history to read. Defer its first disk sync to the first write.
-    if pool || db.path.try_exists()? || db.path.is_symlink() {
+    // Existing local files must recover before serving. A pool only needs
+    // history for a named workspace. A new workspace can defer the first
+    // FULL sync until its first durable write.
+    if db.path.is_symlink() || !pool && db.path.try_exists()? {
         drop(lock(&db)?);
     }
     Ok(db)
@@ -359,7 +360,8 @@ impl Workspace {
         let pool = !matches!(session, Session::Local);
         let resume = !matches!(session, Session::New);
         let mut saved = 0;
-        if resume && db.connection.get().is_some() {
+        // Another pool may have created the file since this process started.
+        if resume && (db.connection.get().is_some() || pool && db.path.try_exists()?) {
             let conn = lock(&db)?;
             saved = head(&conn, &id)?;
             if saved > 0 {

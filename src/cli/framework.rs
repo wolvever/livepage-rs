@@ -29,6 +29,12 @@ fn script(root: &Path, choices: &[&str]) -> Result<(Command, String)> {
                 .map(|inner| (alias, inner))
         })
         .unwrap_or((name, script));
+    // Some starters publish successful no-op scripts in place of a build.
+    ensure!(
+        script.split_whitespace().next() != Some("echo")
+            || script.contains(['&', ';', '|', '>', '\n']),
+        "placeholder script {name} only prints instructions"
+    );
     ensure!(
         !script
             .split_whitespace()

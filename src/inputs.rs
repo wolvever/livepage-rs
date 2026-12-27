@@ -181,6 +181,7 @@ pub fn configured(files: &Site) -> bool {
             && (text
                 .match_indices("define")
                 .any(|(i, _)| text[i + 6..].trim_start().starts_with(':'))
+                || text.contains("@tailwindcss/vite")
                 || text.contains("rolldownOptions")
                 || text.contains("rollupOptions")
                 || text.contains("transformIndexHtml")

@@ -10,6 +10,16 @@ Keep the workspace owner, module graph, change detection, profiling and engine s
 - For ordinary static npm imports in a packaged app, Rust generates a selective import list and runs the installed esbuild executable directly on a cache miss. The result uses the project's dependencies. The native compiler is SWC. This bundling step still uses esbuild. It avoids loading Node and the JavaScript esbuild client. The existing helper remains available for unsupported installations and import forms. Bare React and Vue entries retain the embedded runtimes.
 - If a local dev session already needs Vite for its HTML or recognized config, Livepage can now start a persistent project server automatically. It recognizes a direct `vite` dev script with optional port, open and strict-port flags. More complex launch scripts may need their own command. Explicit `dev --vite` is still available. The disk optimizer cache lives under `.livepage/vite` in the project and outlives its private revision directory. Vite validates reuse. Project release builds and pooled revisions keep their separate build paths.
 
+## What a prepared page saves
+
+Native previews can deliver a small application graph with the first HTML response, even when dependencies need a separate `vendor.js` request. The browser can render before the control socket connects. A new read-only workspace uses the shared template without opening a journal. The first durable write still uses FULL synchronization. Reopening a named workspace checks for history on disk.
+
+A prepared Vite page serves compiled files until the first edit. The editor can keep its socket open during the switch to the development server. The application frame reloads once, so the app can lose its initial unsaved UI state. Later changes use Vite hot updates. Measure time to first view, first edit and subsequent edits separately. Measure the server tree together with the browser when comparing memory.
+
+For private revision trees with default watcher settings on Vite 6 and later, the Rust watcher supplies edits. The worker writes the whole batch before notifying Vite of changes, additions and deletions. Projects with explicit watcher settings keep those settings. Check file generators that run outside LivePage separately. A normal termination signal removes the temporary snapshot. A hard kill can leave a directory for sandbox cleanup.
+
+The cached preview uses `/site/` for assets. A deployable build may need a different base URL and production settings. Budget for that separate build when measuring export time.
+
 ## Profile a checkout
 
 ```sh

@@ -157,7 +157,9 @@ Use these local commands on a saved project with its SDK installed. Choose a new
 | --- | --- |
 | expo, expo-web, expo-android, expo-ios | Run installed `expo export` for all platforms or the selected platform. These are JS bundles and assets. |
 | taro, taro-h5, taro-weapp | Run installed `taro build` for H5 or WeChat using the default dist directory. |
-| cocos, native, android, ios | Require a project script to select the installed SDK, export settings and artifacts. |
+| web, game, cocos, native, android, ios | Require a project script to select the installed SDK, export settings and artifacts. |
+
+Use `--target web` for a project’s `build:web` script and `--target game` for `build:game`. Use `--web` for the built-in Vite preset. Expo exports use the LivePage worker limit. A simple `echo` placeholder in a `--project` script reports an error.
 
 The CLI does not install SDKs, sign applications, publish files or emulate devices. Keep project scripts inside the sandbox. Write ordinary files and directories to the requested output. Symlinks are rejected.
 

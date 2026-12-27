@@ -282,10 +282,10 @@ async function showSite(frame){
   const location=site.contentWindow.location;
   // History routers strip the Vite base and expect the root route on startup.
   const path=(frame.hmr||frame.vite)&&frame.site==='index.html'?'':frame.site;
-  const url=location.pathname.startsWith('/site/')?location.href:'/site/'+path;
-  if(!lastHTML){
-    // Let the browser load the document once. Keep its initial structure for
-    // the same incremental comparison used by further edits.
+  const url=frame.root&&!path?'/':location.pathname.startsWith('/site/')?location.href:'/site/'+path;
+  if(!lastHTML||(frame.hmr&&lastHTML!==true)){
+    // On the first edit to a prepared site, navigate only the inner frame.
+    // Keep the viewer, diagnostics and control socket alive.
     site.dataset.path=url;
     await new Promise(resolve=>{
       site.onload=resolve;

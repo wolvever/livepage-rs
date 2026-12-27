@@ -497,3 +497,38 @@ test('pool coalesces a truncate followed by a write and still accepts an empty f
   await writeFile(file,'');
   await until(async()=> (await rpc(w,'GET source',{path:'main.ts'})).source==='');
 });
+
+test('a read-only pool needs no SQLite file and another pool can reopen the first save',async t=>{
+  const {root,start}=await fixture(t);
+  const {readdir}=await import('node:fs/promises');
+  const files=async()=> (await readdir(join(root,'..','store'))).filter(f=>f.endsWith('.sqlite'));
+  const first=await start('pool');
+  const second=await start('pool');
+  const w=await rpc(first,'workspaces',{id:'draft'});
+  assert.deepEqual(await files(),[]);
+  assert.equal((await replace(w,0,'template','complete')).savedRevision,1);
+  assert.equal((await files()).length,1);
+  const reopened=await rpc(second,'workspaces',{id:'draft'});
+  assert.match((await rpc(reopened,'GET source',{path:'main.ts'})).source,/complete/);
+});
+
+test('a small module graph stays inline even when the vendor script is large',async t=>{
+  const {root,start}=await fixture(t,'main.ts',`import message from 'large-lib';
+    export default (el:HTMLElement)=>{el.textContent=message.slice(0,5)}`);
+  const deps=join(root,'node_modules');
+  await rm(deps);
+  await mkdir(join(deps,'large-lib'),{recursive:true});
+  await writeFile(join(deps,'large-lib/index.js'),`export default "hello${'a'.repeat(300000)}"`);
+  const w=await rpc(await start('pool'),'workspaces',{});
+  const shell=await (await fetch(w.url)).text();
+  assert(shell.includes('id="lp-first"'));
+  assert(shell.includes('src="./vendor.js"'));
+  assert(shell.length<260000);
+  const {chromium}=await import('playwright-core');
+  const browser=await chromium.launch({channel:'chrome'});
+  t.after(()=>browser.close());
+  const page=await browser.newPage();
+  await page.addInitScript(()=>{window.WebSocket=class {}});
+  await page.goto(w.previewUrl);
+  assert.equal(await page.locator('#root').textContent(),'hello');
+});

@@ -633,7 +633,7 @@ pub(crate) fn update(
                 .iter()
                 .any(|tag| lower.contains(tag))
         });
-        return json!({"revision":frame.revision,"incomplete":frame.incomplete,"site":entry,"hmr":frame.dev_port.is_some(),"vite":frame.vite,"scripts":scripts,"document":inline}).to_string();
+        return json!({"revision":frame.revision,"incomplete":frame.incomplete,"site":entry,"root":frame.root_route,"hmr":frame.dev_port.is_some(),"vite":frame.vite,"scripts":scripts,"document":inline}).to_string();
     }
     let css = prev
         .is_none_or(|last| !Arc::ptr_eq(&frame.css, &last.css))
@@ -665,7 +665,8 @@ async fn stream(
         let prev = previous.as_deref();
         if prev.is_some_and(|last| {
             last.site.is_some() != frame.site.is_some()
-                || last.dev_port != frame.dev_port
+                || last.dev_port.is_some() && last.dev_port != frame.dev_port
+                || last.root_route != frame.root_route
                 || !Arc::ptr_eq(&frame.vendor, &last.vendor)
         }) {
             socket
@@ -820,11 +821,11 @@ async fn document(app: &App) -> Html<Bytes> {
     }
     static SHELL: std::sync::OnceLock<Bytes> = std::sync::OnceLock::new();
     if let Some(frame) = latest.borrow().as_ref() {
-        if frame.vendor.len() > INLINE_LIMIT {
-            return Html(Bytes::from_static(HTML.as_bytes()));
-        }
         if let Some(bytes) = inline_document(frame) {
             return Html(bytes);
+        }
+        if frame.vendor.len() > INLINE_LIMIT {
+            return Html(Bytes::from_static(HTML.as_bytes()));
         }
     }
     Html(
@@ -840,17 +841,29 @@ async fn document(app: &App) -> Html<Bytes> {
 // changes the revision and immediately stops using these shared bytes.
 const TAGS: &str = r#"<script src="./vendor.js"></script><script src="./app.js"></script>"#;
 fn inline_document(frame: &Frame) -> Option<Bytes> {
-    if frame.vendor.len() > INLINE_LIMIT || frame.site.is_none() && frame.view.modules.len() > 8 {
+    // Skip serialization when the code alone exceeds the inline budget.
+    let code: usize = frame.view.modules.values().map(|m| m.code.len()).sum();
+    let app = code + frame.css.len();
+    if app > INLINE_LIMIT {
         return None;
     }
-    let payload = update(&frame.entry, frame, None, Some(&frame.vendor));
+    // A large dependency bundle need not block delivery of the app graph
+    // until after the WebSocket handshake and a second template request.
+    let external = app + frame.vendor.len() > INLINE_LIMIT;
+    let runtime = (!external).then_some(frame.vendor.as_str());
+    let payload = update(&frame.entry, frame, None, runtime);
     if payload.len() > INLINE_LIMIT {
         return None;
     }
     // A literal script end tag in a module cannot terminate the data element.
     let data = payload.replace('<', "\\u003c");
+    let vendor = if external {
+        r#"<script src="./vendor.js"></script>"#
+    } else {
+        ""
+    };
     let scripts = format!(
-        r#"<script id="lp-first" type="application/json">{data}</script><script>{}</script>"#,
+        r#"{vendor}<script id="lp-first" type="application/json">{data}</script><script>{}</script>"#,
         client()
     );
     Some(Bytes::from(HTML.replace(TAGS, &scripts)))
@@ -875,20 +888,38 @@ fn preview(router: Router) -> Router {
         .merge(control::routes())
         .route(
             "/",
-            get(|Extension(app): Extension<Shared>, uri: Uri| async move {
-                let document = if uri.query() == Some("sandbox=1") {
-                    Html(Bytes::from_static(HTML.as_bytes()))
-                } else {
-                    document(&app).await
-                };
-                (
-                    [
-                        (header::REFERRER_POLICY, "no-referrer"),
-                        (header::CACHE_CONTROL, "no-store"),
-                    ],
-                    document,
-                )
-            }),
+            get(
+                |Extension(app): Extension<Shared>, uri: Uri, headers: HeaderMap| async move {
+                    // Only the inner preview requests the application at /. Keep
+                    // top-level and externally embedded viewers on the shell.
+                    if headers.get("sec-fetch-dest").is_some_and(|v| v == "iframe")
+                        && headers
+                            .get("sec-fetch-site")
+                            .is_some_and(|v| v == "same-origin")
+                        && app.latest.borrow().as_ref().is_some_and(|f| f.root_route)
+                    {
+                        return downloads::site_index(
+                            Extension(app),
+                            Uri::from_static("/site/"),
+                            headers,
+                        )
+                        .await;
+                    }
+                    let document = if uri.query() == Some("sandbox=1") {
+                        Html(Bytes::from_static(HTML.as_bytes()))
+                    } else {
+                        document(&app).await
+                    };
+                    (
+                        [
+                            (header::REFERRER_POLICY, "no-referrer"),
+                            (header::CACHE_CONTROL, "no-store"),
+                        ],
+                        document,
+                    )
+                        .into_response()
+                },
+            ),
         )
         .route(
             "/app.js",

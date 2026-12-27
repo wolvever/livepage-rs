@@ -37,6 +37,7 @@ pub struct Frame {
     pub entry: String,
     pub site: Option<Arc<Site>>,
     pub vite: bool,
+    pub root_route: bool,
     pub tasks: Site,
     pub dev_port: Option<u16>,
     pub revision: u64,
@@ -497,6 +498,7 @@ impl Project {
             entry: self.graph.entry.to_owned(),
             site: Some(Arc::new(files)),
             vite,
+            root_route: vite && self.root_route(),
             dev_port,
             revision: self.graph.draft.revision,
             incomplete: self.graph.draft.is_open(),
@@ -586,6 +588,23 @@ impl Project {
             );
         }
         Ok(site)
+    }
+
+    // Vite serves modules under /site/. History routers without a base
+    // interpret that prefix as an application route, often a 404.
+    fn root_route(&self) -> bool {
+        let draft = &self.graph.draft;
+        draft.names().any(|path| {
+            matches!(
+                path.rsplit('.').next(),
+                Some("jsx" | "tsx" | "js" | "ts" | "vue")
+            ) && draft.text(path).is_some_and(|source| {
+                source.contains("createWebHistory()")
+                    || (source.contains("BrowserRouter")
+                        && source.contains("react-router")
+                        && !source.contains("basename"))
+            })
+        })
     }
 
     fn vite_document(&self) -> bool {
@@ -799,6 +818,7 @@ impl Project {
             entry: self.graph.entry.to_owned(),
             site: None,
             vite: false,
+            root_route: false,
             dev_port: None,
             revision: self.graph.draft.revision,
             incomplete: self.graph.draft.is_open(),

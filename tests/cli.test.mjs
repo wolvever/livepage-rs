@@ -225,7 +225,7 @@ test('web build uses fixed settings and does not evaluate project Vite config',a
 test('platform builds use installed tools or explicit project scripts and require output',async t=>{
   const {app}=await setup(t);
   await writeFile(join(app,'package.json'),JSON.stringify({scripts:{
-    'build:cocos':'node build.cjs','build:native':'node build.cjs','build:ios':'node -e "process.exit(0)"'
+    'build:web':'node build.cjs','build:game':'node build.cjs','build:cocos':'node build.cjs','build:native':'node build.cjs','build:ios':'node -e "process.exit(0)"'
   }}));
   await writeFile(join(app,'build.cjs'),`
     const fs=require('node:fs'),p=process.env.LIVEPAGE_OUT_DIR;
@@ -234,11 +234,13 @@ test('platform builds use installed tools or explicit project scripts and requir
   `);
   await mkdir(join(app,'node_modules/.bin'),{recursive:true});
   for(const cmd of ['expo','taro'])await writeFile(join(app,'node_modules/.bin',cmd),'#!/bin/sh\nnode build.cjs "$@"\n',{mode:0o755});
-  for(const [target,prefix] of [['cocos','cocos'],['native','native'],['expo-android','export --platform android'],['taro-h5','build --type h5']]){
+  for(const [target,prefix] of [['web','web'],['game','game'],['cocos','cocos'],['native','native'],['expo-android','export --platform android'],['taro-h5','build --type h5']]){
     const out=target==='taro-h5'?'dist':target;
     const info=raw(app,'build','--target',target,'--outDir',out);
     assert.equal(info.target,target);
-    assert((await readFile(join(app,out,'bundle'),'utf8')).startsWith(prefix));
+    const command=await readFile(join(app,out,'bundle'),'utf8');
+    assert(command.startsWith(prefix));
+    if(target==='expo-android')assert.match(command,/--max-workers [1-9]\d* /);
   }
   assert.match(fail(app,'build','--target','ios','--outDir','ios'),/no artifacts/);
   assert.match(fail(app,'build','--target','other'),/unknown build target/);
@@ -318,4 +320,13 @@ test('a task directory created after React starts is watched and rebuilt from di
   run(app,'stop');
   run(app,'build');
   assert.equal(await readFile(join(app,'dist/promo.html'),'utf8'),'<h1>Changed</h1>');
+});
+
+test('a stale session file cannot redirect a disk build after the dev process exits',{skip:process.platform==='win32'},async t=>{
+  const {app}=await setup(t);
+  await writeFile(join(app,'index.html'),'<h1>on disk</h1>');
+  await mkdir(join(app,'.livepage'));
+  await writeFile(join(app,'.livepage/session.json'),JSON.stringify({url:'http://127.0.0.1:1/',token:'stale'}));
+  assert.equal(raw(app,'build').source,'disk');
+  assert.match(await readFile(join(app,'dist/index.html'),'utf8'),/on disk/);
 });

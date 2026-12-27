@@ -19,16 +19,17 @@ pub struct Client {
 impl Client {
     pub fn local(root: &std::path::Path) -> Result<Self> {
         let file = root.join(".livepage/session.json");
-        // An empty foreground project can announce its browser URL before
-        // it finishes writing the local credentials. Only wait on a live lock.
+        // A killed process leaves a session file behind. The directory
+        // lease, held until registration is removed, is the live signal.
         #[cfg(unix)]
-        if !file.exists()
-            && let Ok(dir) = std::fs::File::open(root)
-            && matches!(
-                dir.try_lock_shared(),
-                Err(std::fs::TryLockError::WouldBlock)
-            )
         {
+            let dir = std::fs::File::open(root)?;
+            match dir.try_lock_shared() {
+                Ok(()) => bail!("no preview in {}. Run livepage dev", root.display()),
+                Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+                Err(std::fs::TryLockError::WouldBlock) => {}
+            }
+            // An empty project may announce its URL before registration.
             for _ in 0..100 {
                 if file.is_file() {
                     break;

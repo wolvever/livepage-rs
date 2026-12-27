@@ -16,6 +16,10 @@ The native engine resolves single-target local `paths` mappings from JSON `tscon
 
 Automatic detection handles common syntax. It cannot infer arbitrary JavaScript configuration. Select `dev --vite` explicitly for development transforms. The Vite worker runs trusted project code. Its HTTP and hot update connections use loopback. The browser must be on the same machine for this hot update connection. Use the normal service preview for remote viewers. The local HTTP forwarder serves Vite GET requests under `/site/` with a 32 MiB response limit and a 15-second deadline. It does not forward credentials, cookies or application API requests. Restart the session after changes to dependencies, environment, immutable inputs or the configuration.
 
+A Vite config that imports `@tailwindcss/vite` uses the project compiler. This preserves Tailwind 4 imports and theme rules. The native style cache still targets Tailwind 3.
+
+For Vite previews, the viewer recognizes common uses of React Router without `basename` and Vue Router with `createWebHistory()`. It opens the same-origin preview frame at `/` so those routers see the application home. Module requests still use `/site/`. This relies on browser fetch metadata and source detection. Test custom router wrappers, deep links and explicit base paths separately.
+
 Use `livepage build --vite` when a page depends on the project's Vite settings. `livepage build --web` applies a fixed ES2022 preset and ignores project Vite config. For example, a value supplied only by the project's `define` setting will be missing from that preset. `livepage preview --dist dist` serves a finished directory. Neither path publishes the output.
 
 ## Inputs, edits and releases

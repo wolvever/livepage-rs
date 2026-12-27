@@ -6,7 +6,9 @@ pub(super) fn build(project: &Path, target: &str, out: &str) -> Result<Value> {
     ensure!(
         matches!(
             target,
-            "expo"
+            "web"
+                | "game"
+                | "expo"
                 | "expo-web"
                 | "expo-android"
                 | "expo-ios"
@@ -39,6 +41,8 @@ pub(super) fn build(project: &Path, target: &str, out: &str) -> Result<Value> {
             "export",
             "--platform",
             target.strip_prefix("expo-").unwrap_or("all"),
+            "--max-workers",
+            &crate::limits::workers().to_string(),
             "--output-dir",
         ])
         .arg(&dest);
@@ -64,6 +68,8 @@ pub(super) fn build(project: &Path, target: &str, out: &str) -> Result<Value> {
         .env_remove("LIVEPAGE_URL")
         .env("LIVEPAGE_OUT_DIR", &dest)
         .env("LIVEPAGE_TARGET", target)
+        .env("RAYON_NUM_THREADS", crate::limits::workers().to_string())
+        .env("GOMAXPROCS", crate::limits::workers().to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::from(io::stderr()))
         .status()

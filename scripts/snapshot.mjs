@@ -12,13 +12,18 @@ export async function snapshot(files,binary,run,mount){
   process.once('exit',cleanup);
   function sync(next,binary,fresh=false){
     const encoded=new Set(binary);
+    const directories=new Set([root]);
     for(const [name,data] of Object.entries(next)){
       const dest=resolve(root,name);
       if(!dest.startsWith(root+sep)||name.split('/').some(s=>s==='node_modules'||s.startsWith('.')))throw Error('invalid build path');
       if(!fresh)for(let p=dest;p!==root;p=dirname(p))
         if(lstatSync(p,{throwIfNoEntry:false})?.isSymbolicLink())throw Error('symlink in build path');
       if(data===null){rmSync(dest,{force:true});continue}
-      mkdirSync(dirname(dest),{recursive:true});
+      const dir=dirname(dest);
+      if(!directories.has(dir)){
+        mkdirSync(dir,{recursive:true});
+        directories.add(dir);
+      }
       writeFileSync(dest,data,encoded.has(name)?'base64':'utf8');
     }
   }

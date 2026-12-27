@@ -75,6 +75,7 @@ fn open(
         && !state.exists()
         && std::env::var_os("LIVEPAGE_DAEMON").is_none();
     let file = state.join("session.json");
+    #[cfg(not(unix))]
     if file.exists()
         && crate::agent::Client::local(&root)
             .and_then(|c| c.call("preview", &json!({})))

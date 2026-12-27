@@ -71,7 +71,8 @@ test('native Vue runs a standard main.ts bootstrap, scoped CSS and #app without 
 
 test('auto dev respects a Vite config with generated modules and keeps its cache after shutdown',async t=>{
   const root=await mkdtemp(join(tmpdir(),'livepage-auto-'));
-  t.after(()=>rm(root,{recursive:true,force:true}));
+  // Node can still be flushing bytecode when the parent exits.
+  t.after(()=>rm(root,{recursive:true,force:true,maxRetries:4}));
   await mkdir(join(root,'src'));
   await symlink(resolve('node_modules'),join(root,'node_modules'),'junction');
   await writeFile(join(root,'package.json'),'{"type":"module","scripts":{"dev":"vite"}}');

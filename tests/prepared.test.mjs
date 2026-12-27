@@ -15,7 +15,8 @@ const env={...process.env,LIVEPAGE_BROWSER_WARM:'0'};
 const run=(argv,options={})=>JSON.parse(execFileSync(bin,[...argv,'--json'],{env,encoding:'utf8',...options}));
 async function fixture(t){
   const dir=await mkdtemp(join(tmpdir(),'lp-prepared-'));
-  t.after(()=>rm(dir,{recursive:true,force:true}));
+  // The stopped Node worker can finish writing its bytecode cache on exit.
+  t.after(()=>rm(dir,{recursive:true,force:true,maxRetries:4}));
   const app=join(dir,'app'),layer=join(dir,'layer'),mount=join(dir,'mounted');
   await mkdir(join(app,'src'),{recursive:true});
   await symlink(resolve('node_modules'),join(app,'node_modules'),'junction');
@@ -85,10 +86,12 @@ test('a private layer leaves unchanged files alone and switches the first page t
     await page.goto(s.url);
     const frame=page.frameLocator('iframe[data-livepage]');
     await frame.getByText('Before',{exact:true}).waitFor({timeout:8000});
+    await page.evaluate(()=>{window.shell='same'});
     for(const text of ['First','Second']){
       await writeFile(file,'document.querySelector("h1").textContent="'+text+'"');
       await frame.getByText(text,{exact:true}).waitFor({timeout:12000});
     }
+    assert.equal(await page.evaluate(()=>window.shell),'same');
     assert.equal((await stat(join(mount,'index.html'))).mtimeMs,original);
     assert.match(await readFile(join(mount,'src/main.ts'),'utf8'),/Second/);
     assert.match(await readFile(join(layer,'src/main.ts'),'utf8'),/Before/);
@@ -195,4 +198,63 @@ test('project readiness waits for HTTP after a transient port check',async t=>{
   const worker=await launch(app,['--project']);
   try{assert.equal(await (await fetch(worker.url)).text(),'ready')}
   finally{await worker.stop()}
+});
+
+test('private Vite snapshots deliver create, change and delete to glob importers', async t=>{
+  const {app,file}=await fixture(t);
+  await writeFile(file,`const items=import.meta.glob('./item*.ts',{eager:true,import:'default'});
+    document.querySelector('h1').textContent='items:'+Object.values(items).join(',');`);
+  const worker=await launch(app,['--vite']);
+  t.after(worker.stop);
+  const browser=await chromium.launch({channel:'chrome'});
+  t.after(()=>browser.close());
+  const page=await browser.newPage();
+  await page.goto(worker.url);
+  const frame=page.frameLocator('iframe[data-livepage]');
+  const check=text=>frame.getByText('items:'+text,{exact:true}).waitFor({timeout:6000});
+  await check('');
+  const item=join(app,'src/item.ts');
+  await writeFile(item,"export default 'before'");
+  await check('before');
+  await writeFile(item,"export default 'after'");
+  await check('after');
+  await rm(item);
+  await check('');
+});
+
+test('framework commands reject placeholder scripts that only echo instructions',async t=>{
+  const {app}=await fixture(t);
+  await writeFile(join(app,'package.json'),JSON.stringify({scripts:{build:'echo "use lint instead"'}}));
+  assert.throws(()=>run(['build',app,'--project']),e=>e.stdout.includes('placeholder'));
+});
+
+test('a history router without a base starts at / in both prepared and live Vite',async t=>{
+  const {app,file}=await fixture(t);
+  await writeFile(file,`import {createWebHistory} from './history';
+    document.querySelector('h1').textContent=createWebHistory();`);
+  await writeFile(join(app,'src/history.ts'),'export function createWebHistory(){return location.pathname}');
+  run(['serve',app,'--prepare','--vite']);
+  const worker=await launch(app,['--vite']);
+  t.after(worker.stop);
+  const browser=await chromium.launch({channel:'chrome'});
+  t.after(()=>browser.close());
+  const page=await browser.newPage();
+  await page.goto(worker.url);
+  const title=page.frameLocator('iframe[data-livepage]').locator('h1');
+  assert.equal(await title.innerText({timeout:6000}),'/');
+  await writeFile(join(app,'src/history.ts'),'export function createWebHistory(){return "live:"+location.pathname}');
+  await title.getByText('live:/',{exact:true}).waitFor({timeout:8000});
+});
+
+test('stopping a dev process group removes the private Vite tree',{skip:process.platform==='win32'},async t=>{
+  const {app}=await fixture(t);
+  const tmp=join(app,'..','tmp');
+  await mkdir(tmp);
+  const {readdir}=await import('node:fs/promises');
+  const trees=async()=> (await readdir(tmp)).filter(p=>p.startsWith('livepage-build-'));
+  const worker=await launch(app,['--vite'],{TMPDIR:tmp});
+  try{assert.equal((await trees()).length,1)}
+  finally{await worker.stop()}
+  for(let i=0;i<100&&(await trees()).length;i++)await new Promise(resolve=>setTimeout(resolve,20));
+  assert.deepEqual(await trees(),[]);
 });

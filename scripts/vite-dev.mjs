@@ -10,6 +10,10 @@ import {once} from 'node:events';
 import {snapshot} from './snapshot.mjs';
 import {respond} from './worker-output.mjs';
 
+// Node's default signal handler skips the snapshot's synchronous exit
+// cleanup when a sandbox stops the whole process group.
+process.once('SIGTERM',()=>process.exit(143));
+process.once('SIGINT',()=>process.exit(130));
 let closed=false;
 process.stdin.once('end',()=>{closed=true});
 const reply=data=>!closed&&respond(data);
@@ -47,6 +51,16 @@ async function main(){
       configResolved(){console.error(`livepage vite-config ${(performance.now()-started).toFixed(2)} ms`)},
       configureServer(){console.error(`livepage vite-configure ${(performance.now()-started).toFixed(2)} ms`)}
     }]:[];
+    // The service is the only writer of this private source tree. Deliver
+    // a batch after all bytes are in place. Respect custom watcher settings.
+    let managed=false;
+    const updates={
+      name:'livepage-snapshot',enforce:'post',
+      config(config){
+        managed=parseInt(version)>=6&&config.server?.watch===undefined;
+        if(managed)return {server:{watch:null}};
+      }
+    };
     // Only pre-transform local entry points explicitly named in this page.
     const entries=[];
     for(const [_,url] of (files['index.html']??'').matchAll(/<script\b[^>]*?\bsrc=["'](?:\.\/|\/)?([a-zA-Z0-9_./-]+)["']/gi)){
@@ -55,10 +69,11 @@ async function main(){
     }
     try{
       vite=await createServer({root,base:'/site/',logLevel:'error',clearScreen:false,
-        cacheDir:isolated?resolve(root,'.livepage-vite'):cacheDir,plugins:timings,
+        cacheDir:isolated?resolve(root,'.livepage-vite'):cacheDir,plugins:[...timings,updates],
         server:{middlewareMode:true,host:'127.0.0.1',open:false,cors:false,
           ...(parseInt(version)>=8?{ws:socket}:{hmr:socket})}});
       profile('create-server');
+      const tracked=managed&&vite.config.server.watch===null?new Set(Object.keys(files)):null;
       for(const url of entries){
         const request=vite.warmupRequest?.('/'+url)??vite.transformRequest('/'+url);
         request.catch(()=>{}); // The real request reports transform errors.
@@ -68,6 +83,14 @@ async function main(){
       for await(const line of lines){
         const update=JSON.parse(line);
         sync(update.changes,binary);
+        if(tracked)for(const [name,value] of Object.entries(update.changes)){
+          const event=value===null?'unlink':tracked.has(name)?'change':'add';
+          if(value===null)tracked.delete(name);
+          else tracked.add(name);
+          const path=resolve(root,name);
+          vite.watcher.emit(event,path);
+          vite.watcher.emit('all',event,path);
+        }
         reply({output:String(port)});
       }
     }finally{
