@@ -17,6 +17,16 @@ Set up each app as described below. The [selected checks](../bench/checks.mjs) i
 
 For self-contained apps, `--local` uses an unavailable loopback proxy for external requests. This keeps Chrome HTTP caching active. The standard run intercepts requests so it can supply fixed API responses, which disables the browser HTTP cache. See [measurement details and limitations](matrix.md).
 
+## Cached workspace latency
+
+```sh
+node bench/matrix.mjs "$CORPUS" --deps "$DEPS" --mode latency --edits 20
+```
+
+This mode runs the native and Vite template cases. Use the normal matrix for projects that own their development process. The runner starts one Chrome instance per app and disables the internal inspector. It creates a new workspace and origin for each trial. It reports the first trial separately and computes nearest-rank p50 and p95 only for at least 20 more completed samples. Each edit posts the full changed file at revision zero and checks that revision one was saved. A real application label must stay visible across animation frames. The startup clock includes workspace allocation and navigation. The edit clock includes the request, save and visible result. Preparation, Chrome launch and the service startup are outside both clocks.
+
+`initial`, `edited` and `final` are point samples of the server and Chrome process trees. CPU is cumulative for processes alive at the sample. A worker that exited earlier is absent. Total memory uses physical footprint on macOS and summed RSS elsewhere. These values do not measure peak memory. The browser uses a local proxy to block external traffic. Two API-dependent examples use fixed responses. A text edit does not establish the cost of a new import, changed component logic or a rebuild.
+
 ## Reproduce
 
 Use Node 24, Python 3.12 or later, curl and a release build of Livepage. Install this repository's npm dependencies first. Set `CORPUS` to a dedicated directory outside the checkout. Fetching runs no code from the projects.

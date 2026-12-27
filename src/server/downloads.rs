@@ -55,6 +55,22 @@ pub(super) async fn site_file(
         return vite::fetch(port, uri, headers.get(header::IF_NONE_MATCH).cloned()).await;
     }
     let frame = app.latest.borrow();
+    let name = if !name.contains('.')
+        && !name.starts_with("api/")
+        && headers.get("sec-fetch-dest").is_some_and(|v| v == "iframe")
+        && headers
+            .get("sec-fetch-site")
+            .is_some_and(|v| v == "same-origin")
+        && frame.as_ref().is_some_and(|f| {
+            f.vite
+                && f.site
+                    .as_ref()
+                    .is_some_and(|s| pages::lookup(s, &name).is_none())
+        }) {
+        "index.html".into()
+    } else {
+        name
+    };
     if let Some(data) = frame
         .as_ref()
         .and_then(|f| f.site.as_ref())

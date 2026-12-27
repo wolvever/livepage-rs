@@ -31,3 +31,10 @@ test('icon and map edits protect runtime expressions',()=>{
   assert.throws(()=>react('<iframe/>','iframe','map','javascript:alert(1)'),/URL/);
   assert.throws(()=>react('<i id="unique"/>','i','copy'),/id/);
 });
+
+test('JSX in JS and static Vue bindings keep a literal edit target',()=>{
+  assert.match(edit('Hero.js','const App=()=> <a href="/">Go</a>','a','class','brand'),/className="brand"/);
+  assert.equal(edit('Hero.vue',`<template><a :href="'/about'">Go</a></template>`,'a','link','/docs'),
+    '<template><a href="/docs">Go</a></template>');
+  assert.throws(()=>edit('Hero.vue','<template><a :href="url">Go</a></template>','a','link','/docs'),/Dynamic/);
+});

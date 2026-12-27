@@ -44,6 +44,7 @@ pub fn workspaces() -> usize {
 
 static PRESSURE: AtomicBool = AtomicBool::new(false);
 
+static CAPACITY: AtomicU64 = AtomicU64::new(u64::MAX);
 static FREE: AtomicU64 = AtomicU64::new(u64::MAX);
 
 pub fn available_mib() -> u64 {
@@ -80,6 +81,7 @@ pub fn monitor() {
         else {
             return;
         };
+        CAPACITY.store(limit >> 20, Ordering::Release);
         let sample = move || {
             if let Some(current) = read("memory.current") {
                 FREE.store(limit.saturating_sub(current), Ordering::Relaxed);
@@ -109,6 +111,29 @@ pub fn pressure() -> bool {
 // A worker stays warm for its live session. Reserve a slot before spawning it.
 // Never close an active browser's HMR channel to admit another workspace.
 static FRAMEWORKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub fn browser_budget(default: usize) -> u64 {
+    configured("LIVEPAGE_BROWSER_MIB").unwrap_or(default) as u64
+}
+
+pub fn can_warm(site: &crate::project::Site) -> bool {
+    // Large code-split apps can allocate more than a GiB on the first
+    // dependency crawl. Only start them when a real edit requires Vite.
+    if site.len() > 64 || site.values().map(|s| s.len()).sum::<usize>() > 4 << 20 {
+        return false;
+    }
+    let browser = browser_budget(224);
+    let framework = configured("LIVEPAGE_FRAMEWORK_MIB").unwrap_or(512);
+    !pressure()
+        && available_mib() >= browser.saturating_add(framework as u64)
+        && !env::var("LIVEPAGE_VITE_WARM").is_ok_and(|v| v == "0")
+}
+
+// Concurrent starts may all see the same memory.current sample. Bound
+// the number of leases by the pod limit as well as current headroom.
+fn capacity(total: u64, reserve: u64, per_worker: u64) -> u64 {
+    total.saturating_sub(reserve) / per_worker
+}
+
 pub struct Framework;
 impl Framework {
     pub fn acquire() -> anyhow::Result<Self> {
@@ -118,9 +143,15 @@ impl Framework {
             !pressure() && available_mib() >= budget as u64,
             "insufficient memory for framework worker"
         );
+        let reserve = if env::var("LIVEPAGE_BROWSER_WARM").is_ok_and(|v| v == "0") {
+            0
+        } else {
+            browser_budget(224)
+        };
+        let slots = capacity(CAPACITY.load(Ordering::Acquire), reserve, budget as u64);
         FRAMEWORKS
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
-                (active < limit).then_some(active + 1)
+                (active < limit && (active as u64) < slots).then_some(active + 1)
             })
             .map_err(|_| {
                 anyhow::anyhow!("framework worker limit reached, stop an unused preview")
@@ -139,6 +170,9 @@ mod tests {
     use super::*;
     #[test]
     fn reads_fractional_pod_cpu_and_hysteresis() {
+        assert_eq!(capacity(1024, 224, 512), 1);
+        assert_eq!(capacity(1024, 0, 512), 2);
+        assert_eq!(capacity(128, 224, 512), 0);
         assert_eq!(quota("max 100000"), None);
         assert_eq!(quota("25000 100000"), Some(1));
         assert_eq!(quota("150000 100000"), Some(2));

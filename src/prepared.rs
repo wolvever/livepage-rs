@@ -10,6 +10,8 @@ const LIMIT: u64 = 64 << 20;
 fn key(root: &Path, files: &Site) -> Option<blake3::Hash> {
     let mut hash = blake3::Hasher::new();
     hash.update(include_bytes!("../scripts/site.mjs"));
+    hash.update(include_bytes!("../scripts/vite-api.mjs"));
+    hash.update(std::env::var("NODE_ENV").unwrap_or_default().as_bytes());
     hash.update(include_bytes!("../scripts/snapshot.mjs"));
     let deps = root.join("node_modules").canonicalize().ok()?;
     if !files.keys().any(|k| {
@@ -50,21 +52,31 @@ pub fn prepare(
         anyhow::anyhow!("prepare requires installed dependencies and an app lockfile")
     })?;
     let files = project.vite("/site/", ViteConfig::Project)?;
+    if let Err(e) = fs::remove_file(dir.join("vite-release"))
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(e.into());
+    }
+    write(&dir, "vite-page", id, &files)?;
+    if let Some(path) = layer {
+        write_layer(path, &sources)?;
+    }
+    Ok((files.len(), 0))
+}
+
+pub(crate) fn write(dir: &Path, name: &str, id: blake3::Hash, files: &Site) -> Result<()> {
     let bytes = serde_json::to_vec(&files)?;
     ensure!(
         u64::try_from(bytes.len())? <= LIMIT,
         "prepared site exceeds 64 MiB"
     );
-    fs::create_dir_all(&dir)?;
-    let mut file = tempfile::NamedTempFile::new_in(&dir)?;
+    fs::create_dir_all(dir)?;
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
     file.write_all(id.as_bytes())?;
     file.write_all(blake3::hash(&bytes).as_bytes())?;
     file.write_all(&bytes)?;
-    if let Some(path) = layer {
-        write_layer(path, &sources)?;
-    }
-    file.persist(dir.join("vite-page"))?;
-    Ok((files.len(), 0))
+    file.persist(dir.join(name))?;
+    Ok(())
 }
 
 fn write_layer(path: &Path, sources: &Site) -> Result<()> {
@@ -98,18 +110,271 @@ fn write_layer(path: &Path, sources: &Site) -> Result<()> {
 }
 
 pub fn read(root: &Path, files: &Site) -> Option<Site> {
-    let dir = root.join(DIR);
-    let path = dir.join("vite-page");
+    read_bytes(&root.join(DIR), "vite-page", key(root, files)?)
+}
+
+// Opt in by preparing the checkout. Never persist per-workspace edits or
+// publish preview bytes as production files. One relative-base release per root.
+pub fn production(project: &Project, build: impl FnOnce() -> Result<Site>) -> Result<Site> {
+    let dir = project.root.join(DIR);
+    if dir.is_symlink() || !dir.join("vite-page").is_file() {
+        return build();
+    }
+    let Some(id) = key(&project.root, &project.checkout()) else {
+        return build();
+    };
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"production:./");
+    hash.update(id.as_bytes());
+    let id = hash.finalize();
+    if let Some(site) = read_bytes(&dir, "vite-release", id) {
+        return Ok(site);
+    }
+    let files = build()?;
+    if let Err(e) = write(&dir, "vite-release", id, &files) {
+        eprintln!("release cache: {e}")
+    }
+    Ok(files)
+}
+
+pub(crate) fn read_bytes(dir: &Path, name: &str, id: blake3::Hash) -> Option<Site> {
+    let path = dir.join(name);
     let meta = path.symlink_metadata().ok()?;
     if !meta.is_file() || meta.len() > LIMIT + 64 || dir.is_symlink() {
         return None;
     }
     let data = fs::read(path).ok()?;
     let (header, bytes) = data.split_at_checked(64)?;
-    if header[..32] != *key(root, files)?.as_bytes()
-        || header[32..] != *blake3::hash(bytes).as_bytes()
-    {
+    if header[..32] != *id.as_bytes() || header[32..] != *blake3::hash(bytes).as_bytes() {
         return None;
     }
     serde_json::from_slice(bytes).ok()
+}
+
+// A prepared Vite page can keep executing its compiled modules for a narrow
+// edit: one unescaped, unique JSX or Vue child literal. Do not touch code, props,
+// styles, or the production build. Anything ambiguous goes to Vite.
+pub fn literal(
+    tools: &crate::tools::Tools,
+    page: &Site,
+    path: &str,
+    old: &str,
+    new: &str,
+) -> Option<Site> {
+    let vue = path.ends_with(".vue");
+    if !(vue || path.ends_with(".tsx") || path.ends_with(".jsx") || path.ends_with(".js"))
+        || page.get("index.html")?.contains("integrity=")
+    {
+        return None;
+    }
+    let common = old
+        .bytes()
+        .zip(new.bytes())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let start = old.get(..common)?.rfind('>')? + 1;
+    let (before, end) = old[start..].split_once('<')?;
+    let after = new.get(start..)?.strip_suffix(end)?.strip_suffix('<')?;
+    let plain = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 512
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b" !?,.-:".contains(&b))
+    };
+    let (a, raw) = (before.trim(), after.trim());
+    let b = if vue { raw } else { jsx_literal(raw) };
+    if !plain(a)
+        || !plain(b)
+        || a == b
+        || before.replacen(a, raw, 1) != after
+        || old.matches(a).count() != 1
+    {
+        return None;
+    }
+    // Verify the source compiler actually emitted this child. In Vue the
+    // compiler folds multiline indentation into one space on either side.
+    let child = if vue {
+        if !crate::vue::available()
+            || !old[..start].contains("<template>")
+            || !end.contains("</template>")
+        {
+            return None;
+        }
+        let left = old.find("<template>")?;
+        let right = old.rfind("</template>")? + "</template>".len();
+        let template = old.get(left..right)?;
+        // The template compiler checks text nodes independent of project
+        // script macros and style preprocessors. Reuse its short-lived worker.
+        let compiled = tools
+            .run(serde_json::json!({"vue":path,"source":template}))
+            .ok()?;
+        let value: serde_json::Value = serde_json::from_str(&compiled).ok()?;
+        let padded = format!(" {a} ");
+        let text = if before == a { a.to_owned() } else { padded };
+        let code = value["code"].as_str()?;
+        if !code.contains(&format!(", \"{text}\")"))
+            && !code.contains(&format!("_createTextVNode(\"{text}\")"))
+            && !code.contains(&format!("_createTextVNode(\"{text}\", -1"))
+        {
+            return None;
+        }
+        text
+    } else {
+        if !jsx_text(path, old, before) {
+            return None;
+        }
+        a.to_owned()
+    };
+    let mut found = None;
+    for (name, chunk) in page {
+        if !name.ends_with(".js") && !name.ends_with(".mjs") {
+            continue;
+        }
+        for (offset, _) in chunk.match_indices(a) {
+            let pad = (child.len() - a.len()) / 2;
+            let Some(start) = offset.checked_sub(pad + 1) else {
+                continue;
+            };
+            let quote = chunk.as_bytes().get(start)?;
+            let Some(prefix) = chunk.get(..start) else {
+                continue;
+            };
+            let end = start + 1 + child.len();
+            if !matches!(quote, b'"' | b'\'' | b'`')
+                || chunk.as_bytes().get(end) != Some(quote)
+                || chunk.get(start + 1..end) != Some(child.as_str())
+            {
+                continue;
+            }
+            if vue {
+                let text_call = prefix.strip_suffix('(').is_some_and(|head| {
+                    let head = head.trim_end_matches(|c: char| {
+                        c.is_ascii_alphanumeric() || c == '_' || c == '$'
+                    });
+                    head.ends_with('[') || head.ends_with(',')
+                });
+                if !(prefix.ends_with("},") || prefix.ends_with(",null,") || text_call)
+                    || chunk.as_bytes().get(end + 1) != Some(&b')')
+                {
+                    continue;
+                }
+            } else if !prefix.ends_with("children:") {
+                continue;
+            }
+            if found.is_some() {
+                return None;
+            }
+            found = Some((name, chunk, offset));
+        }
+    }
+    let (name, chunk, offset) = found?;
+    let mut output = page.clone();
+    let mut code = chunk.as_ref().clone();
+    code.replace_range(offset..offset + a.len(), b);
+    output.insert(name.clone(), std::sync::Arc::new(code));
+    Some(output)
+}
+
+// Accept only a whole unescaped string child. The caller rejects punctuation
+// that can end a string or start an expression in either output syntax.
+fn jsx_literal(value: &str) -> &str {
+    let Some(body) = value
+        .strip_prefix('{')
+        .and_then(|s| s.strip_suffix('}'))
+        .map(str::trim)
+    else {
+        return value;
+    };
+    for quote in ['\'', '"'] {
+        if let Some(text) = body.strip_prefix(quote).and_then(|s| s.strip_suffix(quote)) {
+            return text;
+        }
+    }
+    value
+}
+
+fn jsx_text(name: &str, source: &str, value: &str) -> bool {
+    use swc_core::{
+        common::{FileName, SourceMap},
+        ecma::{
+            ast::JSXText,
+            parser::{Syntax, TsSyntax, parse_file_as_module},
+            visit::{Visit, VisitWith},
+        },
+    };
+    struct Match<'a>(&'a str, bool);
+    impl Visit for Match<'_> {
+        fn visit_jsx_text(&mut self, node: &JSXText) {
+            self.1 |= node.raw.as_ref() == self.0;
+        }
+    }
+    let file = SourceMap::default()
+        .new_source_file(FileName::Custom(name.into()).into(), source.to_owned());
+    let syntax = Syntax::Typescript(TsSyntax {
+        tsx: true,
+        ..Default::default()
+    });
+    let mut errors = vec![];
+    let Ok(module) = parse_file_as_module(&file, syntax, Default::default(), None, &mut errors)
+    else {
+        return false;
+    };
+    let mut matched = Match(value, false);
+    module.visit_with(&mut matched);
+    errors.is_empty() && matched.1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn jsx_child_only() {
+        let site = Site::from([
+            ("index.html".into(), Default::default()),
+            (
+                "app.js".into(),
+                std::sync::Arc::new("jsx('h1',{children:'Hi'})".to_owned()),
+            ),
+        ]);
+        let tools = crate::tools::Tools::new(Path::new("."));
+        let change = |s: &str, new: &str| literal(&tools, &site, "x.jsx", s, &s.replace("Hi", new));
+        let updated = change("export default <h1>Hi</h1>", "Hi again");
+        assert!(updated.is_some_and(|s| s["app.js"].contains("Hi again")));
+        assert!(!site["app.js"].contains("again"));
+        assert!(
+            change("export default <h1>Hi</h1>", "{'Hello'}")
+                .is_some_and(|p| p["app.js"].contains("children:'Hello'"))
+        );
+        assert!(change("export default <h1>Hi</h1>", "{'a'+dynamic+'b'}").is_none());
+        assert!(change("const x='<h1>Hi</h1>'", "Hello").is_none());
+        assert!(change("export default <h1>Hi</h1>", "{value}").is_none());
+        assert!(change("export default <h1>Hi</h1>", "It's mine").is_none());
+    }
+
+    #[test]
+    fn vue_cached_child_among_siblings() {
+        if !crate::vue::available() {
+            return;
+        }
+        let tools = crate::tools::Tools::new(Path::new("."));
+        let site = Site::from([
+            ("index.html".into(), Default::default()),
+            (
+                "main.js".into(),
+                std::sync::Arc::new(
+                    r#"const a="图Overview";render("p",null,[text(" Overview "),link()])"#
+                        .to_owned(),
+                ),
+            ),
+        ]);
+        let source = "<template><p>\n  Overview\n <MyLink :href='url'/></p></template><style lang='scss'></style>";
+        let page = literal(
+            &tools,
+            &site,
+            "Card.vue",
+            source,
+            &source.replace("Overview", "Details"),
+        );
+        assert!(page.is_some_and(|p| p["main.js"].contains(" Details ")));
+    }
 }

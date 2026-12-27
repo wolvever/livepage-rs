@@ -45,8 +45,31 @@ async function bundle(packages) {
   return result.outputFiles[0].text;
 }
 
+// Tailwind 4 accumulates utility rules. Share a compiler only while its
+// candidate set is a subset of this revision. A removal starts a clean set.
+let lastStyle;
+async function utilitySheet(css,content,prepare){
+  let tools=project;
+  try{tools.resolve('@tailwindcss/node');tools.resolve('@tailwindcss/oxide')}
+  catch{tools=createRequire(project.resolve('@tailwindcss/vite'))}
+  const {Scanner}=tools('@tailwindcss/oxide');
+  const tokens=new Set(new Scanner({sources:[]}).scanFiles([{content,extension:'tsx'}]));
+  let state=lastStyle;
+  lastStyle=undefined;
+  if(state?.css!==css||[...state.tokens].some(name=>!tokens.has(name))){
+    const {compile}=tools('@tailwindcss/node');
+    const compiler=await compile(css,{base:process.cwd(),onDependency(){}});
+    state={css,compiler,tokens:new Set()};
+  }
+  const output=state.compiler.build([...tokens].filter(name=>!state.tokens.has(name)));
+  state.tokens=tokens;
+  lastStyle=state;
+  return prepare?JSON.stringify({css:output,rules:[]}):output;
+}
+
 let processor, current;
 async function style({css, content, isolated, prepare}) {
+  if(/@import\s+["']tailwindcss(?:["']|\/)/.test(css))return utilitySheet(css,content,prepare);
   if (!processor || isolated) {
     const tailwind = project('tailwindcss');
     const postcss = createRequire(project.resolve('tailwindcss'))('postcss');

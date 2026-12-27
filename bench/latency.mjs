@@ -1,0 +1,143 @@
+// Run one prepared template at a time. Each sample owns a new workspace
+// and origin, one navigation and exactly one source change.
+import {spawn} from 'node:child_process';
+import {once} from 'node:events';
+import {readFileSync} from 'node:fs';
+import {join,resolve} from 'node:path';
+import {createInterface} from 'node:readline';
+import {chromium} from 'playwright-core';
+import {memory} from '../scripts/memory.mjs';
+import {request} from '../tests/http.mjs';
+
+const now=()=>performance.now();
+const ms=t=>+(now()-t).toFixed(1);
+const percentile=(list,p)=>[...list].sort((a,b)=>a-b)[Math.ceil(p*list.length)-1];
+const bin=resolve(process.env.CARGO_TARGET_DIR??'target','release/livepage');
+
+async function visible(page,label){
+  const result=await page.evaluate(async text=>{
+    const deadline=performance.now()+12000;
+    const frame=()=>new Promise(resolve=>requestAnimationFrame(resolve));
+    const matches=()=>{
+      const doc=document.querySelector('iframe[data-livepage]')?.contentDocument??document;
+      return doc.body?.innerText.toLowerCase().includes(text.toLowerCase());
+    };
+    do{
+      await frame();
+      if(!matches())continue;
+      await frame();
+      if(matches())return true;
+    }while(performance.now()<deadline);
+    return false;
+  },label);
+  if(!result)throw Error('Expected visible text was absent after paint');
+}
+
+function account(...pids){
+  const [server,browser]=memory(...pids);
+  const field=server.physicalMiB==null?'rssMiB':'physicalMiB';
+  return {server,browser,totalMiB:+(server[field]+browser[field]).toFixed(1),cpuMs:server.cpuMs+browser.cpuMs};
+}
+
+export async function measure({app,name,sha,mode,args=[],file,label},count=20,setup){
+  const r={name,sha,mode,samples:[],stages:{}};
+  let chrome,client,child,page,log='';
+  const errors=[];
+  try{
+    r.stage='chrome';
+    chrome=await chromium.launchServer({channel:'chrome',proxy:{server:'http://127.0.0.1:1',bypass:'localhost,127.0.0.1,[::1]'}});
+    client=await chromium.connect(chrome.wsEndpoint());
+    r.chrome=client.version();
+    page=await client.newPage({serviceWorkers:'block'});
+    if(name==='TanStack/query')await page.route('https://api.github.com/repos/TanStack/query*',route=>
+      route.fulfill({headers:{'access-control-allow-origin':'*'},json:{full_name:'TanStack/query',description:'Query',subscribers_count:1,stargazers_count:2,forks_count:3}}));
+    if(name==='gothinkster/react-redux-realworld-example-app')await page.route('**/api/**',route=>
+      route.fulfill({headers:{'access-control-allow-origin':'*'},json:{articles:[],articlesCount:0,tags:[]}}));
+    if(setup)await setup(page);
+    page.on('pageerror',e=>errors.push(e.message.slice(0,140)));
+    page.on('console',m=>{if(m.type()==='error')r.console=m.text().slice(0,140)});
+    r.stage='start';
+    const env={...process.env,LIVEPAGE_PROFILE:'1',LIVEPAGE_BROWSER_WARM:'0'};
+    delete env.LIVEPAGE_TOKEN;
+    delete env.LIVEPAGE_URL;
+    const start=now();
+    child=spawn(bin,['serve','--template',...args,'--json'],{cwd:app,env,stdio:['ignore','pipe','pipe'],detached:true});
+    createInterface({input:child.stderr}).on('line',line=>{
+      const match=/^livepage ([a-z-]+) ([0-9.]+) ms$/.exec(line);
+      if(match)r.stages[match[1]]=Number(match[2]);
+      else log=(log+line+'\n').slice(-400);
+    });
+    const [line]=await Promise.race([once(createInterface({input:child.stdout}),'line',{signal:AbortSignal.timeout(45000)}),
+      once(child,'exit').then(()=>{throw Error(log||'server exited')})]);
+    const admin=JSON.parse(line);
+    if(!admin.url)throw Error(admin.error??'no pool URL');
+    r.readyMs=ms(start);
+    const sample=()=>account(child.pid,chrome.process().pid);
+    const source=readFileSync(join(app,file),'utf8');
+    for(let i=0;i<=count;i++){
+      const record={};
+      if(i===0)r.first=record;
+      else r.samples.push(record);
+      r.stage='open';
+      const begin=now();
+      const res=await request(admin,'workspaces');
+      if(!res.ok)throw Error('workspace '+res.status);
+      const workspace=await res.json();
+      record.create=ms(begin);
+      await page.goto(workspace.previewUrl,{waitUntil:'domcontentloaded',timeout:20000});
+      record.dom=ms(begin);
+      await visible(page,label);
+      record.start=ms(begin);
+      if(errors.length)throw Error(errors[0]);
+      if(i===0){
+        r.initial=sample();
+        r.navigation=await page.evaluate(()=>{
+          const doc=document.querySelector('iframe[data-livepage]')?.contentDocument??document;
+          const perf=doc.defaultView.performance;
+          const resources=perf.getEntriesByType('resource');
+          return {requests:resources.length,bytes:resources.reduce((sum,e)=>sum+e.transferSize,0),
+            paint:perf.getEntriesByType('paint').map(e=>[e.name,e.startTime])};
+        });
+      }
+      r.stage='edit';
+      if(!source.includes(label))throw Error('label missing in source');
+      const next=label+' lp'+i+'!';
+      const changes={[file]:source.replace(label,next)};
+      const t=now();
+      const saved=await request(workspace,'editor/draft',{base:0,changes});
+      const result=await saved.json();
+      record.save=ms(t);
+      if(!saved.ok||result.savedRevision!==1)throw Error(result.error??'edit did not persist');
+      await visible(page,next);
+      record.edit=ms(t);
+      if(errors.length)throw Error(errors[0]);
+      if(i===0)r.edited=sample();
+      if(i===count)r.final=sample();
+      const deleted=await request(admin,'DELETE workspaces/'+workspace.id);
+      if(!deleted.ok)throw Error('cleanup '+deleted.status);
+    }
+    r.status='ok';
+    delete r.stage;
+  }catch(e){
+    r.status='error';
+    r.error=(errors[0]||e.message).slice(0,230);
+    r.log=log;
+    if(page)r.text=await page.evaluate(()=>(document.querySelector('iframe[data-livepage]')?.contentDocument??document).body?.innerText.slice(0,170)).catch(()=>undefined);
+    if(child?.exitCode===null&&chrome)try{r.failure=account(child.pid,chrome.process().pid)}catch{}
+  }finally{
+    if(child?.pid&&child.exitCode===null){
+      const done=once(child,'exit');
+      try{process.kill(-child.pid,'SIGTERM')}catch{}
+      const timer=setTimeout(()=>{try{process.kill(-child.pid,'SIGKILL')}catch{}},3000);
+      await done;
+      clearTimeout(timer);
+    }
+    if(chrome)await chrome.kill().catch(()=>{});
+    if(client)await client.close().catch(()=>{});
+  }
+  for(const field of ['start','edit','create','dom','save']){
+    const times=r.samples.map(s=>s[field]).filter(Number.isFinite);
+    if(times.length>=20)r[field]={p50:percentile(times,.5),p95:percentile(times,.95)};
+  }
+  return r;
+}

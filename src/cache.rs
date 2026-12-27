@@ -309,5 +309,10 @@ impl Cache {
 }
 
 pub fn uses_tailwind(view: &Snapshot) -> bool {
-    view.css.contains("@tailwind") || view.css.contains("@apply")
+    view.css.contains("@tailwind")
+        || view.css.contains("@apply")
+        || view.css.split("@import").skip(1).any(|part| {
+            let value = part.trim_start();
+            value.starts_with("\"tailwindcss") || value.starts_with("'tailwindcss")
+        })
 }

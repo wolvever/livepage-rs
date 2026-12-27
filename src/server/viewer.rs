@@ -167,7 +167,10 @@ pub(super) async fn mapped(
             .modules
             .keys()
             .filter(|name| {
-                name.ends_with('x') || name.ends_with(".vue") || crate::assets::document(name)
+                name.ends_with('x')
+                    || name.ends_with(".js")
+                    || name.ends_with(".vue")
+                    || crate::assets::document(name)
             })
             .map(|pname| (pname, p.graph.draft.text(pname)))
             .collect();

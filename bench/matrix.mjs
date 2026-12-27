@@ -10,12 +10,13 @@ import {chromium} from 'playwright-core';
 import {memory} from '../scripts/memory.mjs';
 import {checkout,projects,verify} from './corpus.mjs';
 import {checks} from './checks.mjs';
+import {measure} from './latency.mjs';
 
 const {positionals:[dir,...names],values}=parseArgs({allowPositionals:true,options:{
   local:{type:'boolean'},deps:{type:'string'},edits:{type:'string',default:'20'},engine:{type:'string'},mode:{type:'string',default:'all'}
 }});
 if(!dir||!values.deps||!Number.isInteger(+values.edits)||+values.edits<0
-  ||!['all','build','browser','cold','cached','pool'].includes(values.mode)
+  ||!['all','build','browser','cold','cached','pool','latency'].includes(values.mode)
   ||(values.engine&&!['native','vite','project','single'].includes(values.engine)))throw Error('matrix.mjs CORPUS [owner/repo ...] --deps DIR');
 const bin=resolve(process.env.CARGO_TARGET_DIR??'target','release/livepage');
 const now=()=>performance.now();
@@ -264,11 +265,16 @@ async function evaluate(p){
       r.build=await run(build,['build',...args,...(engine==='project'?[]:['--outDir',join(temp,'out')])]);
       if(values.mode==='build')return r;
     }
+    if(values.mode==='latency'&&engine==='project')return {...r,skipped:'no template pool for project scripts'};
     populate(app);
-    if(!['cached','pool'].includes(values.mode))r.cold=await browserTrial(app,preview,join(app,file),label,+values.edits);
+    if(!['latency','cached','pool'].includes(values.mode))r.cold=await browserTrial(app,preview,join(app,file),label,+values.edits);
     if(engine!=='project'&&values.mode!=='cold'){
       r.prepare=await run(app,['serve','--prepare',...args]);
       if(r.prepare.status==='ok'){
+        if(values.mode==='latency'){
+          r.latency=await measure({app,name:p.repo,sha:p.sha,mode:engine,args,file,label},+values.edits);
+          return r;
+        }
         if(values.mode!=='pool')r.prepared=await browserTrial(app,args,join(app,file),label,+values.edits);
         r.pool=await browserTrial(app,args,join(app,file),label,0,true);
       }

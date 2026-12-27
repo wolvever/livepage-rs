@@ -191,7 +191,7 @@ if(viewer){
   }
   async function mark(){
     if(mappedRevision===mounted)return;
-    const r=await fetch('/mapped/'+encodeURIComponent(viewer)+'/'+mounted+(site?'?'+route().slice(6):''));
+    const r=await fetch('/mapped/'+encodeURIComponent(viewer)+'/'+mounted+(site&&route().startsWith('/site/')?'?'+route().slice(6):''));
     if(!r.ok)throw Error(await r.text());
     const patch=await r.json();
     if(patch.revision!==mounted)throw Error('View changed');
@@ -282,8 +282,9 @@ async function showSite(frame){
   const location=site.contentWindow.location;
   // History routers strip the Vite base and expect the root route on startup.
   const path=(frame.hmr||frame.vite)&&frame.site==='index.html'?'':frame.site;
-  const url=frame.root&&!path?'/':location.pathname.startsWith('/site/')?location.href:'/site/'+path;
-  if(!lastHTML||(frame.hmr&&lastHTML!==true)){
+  const current=location.origin===window.location.origin;
+  const url=frame.root&&!path?(current?location.href:'/'):current&&location.pathname.startsWith('/site/')?location.href:'/site/'+path;
+  if(!lastHTML||(frame.vite&&!frame.hmr)||(frame.hmr&&lastHTML!==true)){
     // On the first edit to a prepared site, navigate only the inner frame.
     // Keep the viewer, diagnostics and control socket alive.
     site.dataset.path=url;
@@ -294,7 +295,7 @@ async function showSite(frame){
     });
     if(viewer||sandbox)observe(site.contentWindow);
     // A live Vite server owns all subsequent updates. No DOM diff is needed.
-    lastHTML=frame.hmr?true:site.contentDocument.cloneNode(true);
+    lastHTML=frame.hmr?true:frame.vite?'compiled':site.contentDocument.cloneNode(true);
     return;
   }
   if(frame.hmr)return;

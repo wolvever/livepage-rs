@@ -5,9 +5,11 @@ import {parse as vue} from '@vue/compiler-sfc';
 import {parse as html} from '@vue/compiler-dom';
 import {createHash} from 'node:crypto';
 
+const isJSX=path=>/\.(?:[jt]sx|js)$/.test(path);
+
 function elements(path, source) {
   const items=[];
-  const react=/\.[jt]sx$/.test(path);
+  const react=isJSX(path);
   function options(attr){
     const obj=attr.value?.expression;
     if(attr.name?.name!=='option'||obj?.type!=='ObjectExpression')return;
@@ -41,7 +43,12 @@ function elements(path, source) {
         const [start,end]=span(node);
         if(node.tagType===0)items.push({start,end,tag:node.tag,at:start+1+node.tag.length,repeated,
           texts:node.children.filter(c=>c.type===2&&c.content.trim()).map(span),
-          attrs:node.props.map(p=>p.type===6?[p.name,p.value?span(p.value):null,p.loc.source]:[p.arg?.content,null,p.loc.source])});
+          attrs:node.props.map(p=>{
+            if(p.type===6)return [p.name,p.value?span(p.value):null,p.loc.source];
+            const literal=p.name==='bind'&&p.arg?.isStatic&&!p.modifiers?.length&&
+              /^(['"])[^'"\\]*\1$/.test(p.exp?.content?.trim());
+            return [p.arg?.isStatic?p.arg.content:null,literal?span(p):null,p.loc.source,null,literal];
+          })});
       }
       for(const child of node.children??[])walk(child,repeated);
     }
@@ -75,7 +82,7 @@ export function select({path,source,query}){
   const {start,end,at,repeated,attrs,texts}=item;
   const hash=createHash('sha256').update(source).digest('hex');
   const range={path,start,end,hash,tag:item.tag,repeated,base:query.base};
-  const row=repeated&&/\.[jt]sx$/.test(path)?rowLiteral(source,start,target.rendered):null;
+  const row=repeated&&isJSX(path)?rowLiteral(source,start,target.rendered):null;
   if(row)range.rendered=target.rendered;
   if(!query.field){
     const offset=row?.start??start;
@@ -127,12 +134,12 @@ export function select({path,source,query}){
     if(found.length>1||attrs.some(([name])=>!name)||found.some(([,span,,props])=>!span&&!(object&&props)))
       throw Error('Dynamic or ambiguous attribute. Edit the expression in source.');
     const [from,to]=found[0]?.[1]??found[0]?.[3]?.range??[at,at];
-    changes.push([from,to,(found.length?'':' '+key+'=')+encoded]);
+    changes.push([from,to,(found.length&&!found[0][4]?'':(found.length?'':' ')+key+'=')+encoded]);
   }
   const src=s=>attribute('src','"'+url(s)+'"');
   if(field==='class'||field==='style'){
     if(typeof value!=='string')throw Error('Expected a class list');
-    attribute(path.endsWith('x')?'className':'class','"'+escape(value)+'"');
+    attribute(isJSX(path)?'className':'class','"'+escape(value)+'"');
   }else if(field==='href'||field==='link'){
     attribute('href','"'+url(value)+'"');
   }else if(field==='src'||field==='icon'||field==='image'&&item.tag==='img'){
@@ -142,7 +149,7 @@ export function select({path,source,query}){
     if(value?.poster!=null)attribute('poster','"'+url(value.poster)+'"');
   }else if(field==='map'&&item.tag==='iframe'){
     src(value);
-  }else if(field==='map'&&path.endsWith('x')&&/Map$/.test(item.tag)){
+  }else if(field==='map'&&isJSX(path)&&/Map$/.test(item.tag)){
     const {lat,lng,address,zoom=15}=value??{};
     if(!Number.isFinite(lat)||Math.abs(lat)>90||!Number.isFinite(lng)||Math.abs(lng)>180||
       !Number.isFinite(zoom)||zoom<0||zoom>24||typeof address!=='string'||!address.trim())throw Error('Invalid map location');

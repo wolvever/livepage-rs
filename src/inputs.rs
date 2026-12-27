@@ -38,8 +38,20 @@ pub enum Scope {
     Checkout,
 }
 
-pub fn capture(root: &Path, entry: &str, scope: Scope) -> Result<Site> {
-    fn read(root: &Path, dir: &Path, entry: &str, files: &mut Site, size: &mut u64) -> Result<()> {
+pub fn capture(
+    root: &Path,
+    entry: &str,
+    scope: Scope,
+    index: &mut crate::manifest::Manifest,
+) -> Result<Site> {
+    fn read(
+        root: &Path,
+        dir: &Path,
+        entry: &str,
+        files: &mut Site,
+        size: &mut u64,
+        index: &mut crate::manifest::Manifest,
+    ) -> Result<()> {
         for item in fs::read_dir(dir)? {
             let item = item?;
             let path = item.path();
@@ -53,7 +65,7 @@ pub fn capture(root: &Path, entry: &str, scope: Scope) -> Result<Site> {
                 && (root != dir || matches!(name, "src" | "vite" | "locales"))
                 && !matches!(name, "node_modules" | "dist" | "target" | "public")
             {
-                read(root, &path, entry, files, size)?;
+                read(root, &path, entry, files, size, index)?;
                 continue;
             }
             if !kind.is_file() {
@@ -91,18 +103,21 @@ pub fn capture(root: &Path, entry: &str, scope: Scope) -> Result<Site> {
             if !include {
                 continue;
             }
-            *size += item.metadata()?.len();
+            let meta = item.metadata()?;
+            *size += meta.len();
             ensure!(
                 *size <= 64 << 20 && files.len() < 16384,
                 "project input limit exceeded"
             );
             let key = relative.to_string_lossy().replace('\\', "/");
-            let data = if binary {
-                STANDARD.encode(fs::read(&path)?)
-            } else {
-                fs::read_to_string(&path)?
-            };
-            files.insert(key, Arc::new(data));
+            let data = index.get(&key, &meta, || {
+                if binary {
+                    fs::read(&path).map(|bytes| STANDARD.encode(bytes))
+                } else {
+                    fs::read_to_string(&path)
+                }
+            })?;
+            files.insert(key, data);
         }
         Ok(())
     }
@@ -131,7 +146,7 @@ pub fn capture(root: &Path, entry: &str, scope: Scope) -> Result<Site> {
             }
         }
     } else {
-        read(root, root, entry, &mut files, &mut 0)?;
+        read(root, root, entry, &mut files, &mut 0, index)?;
     }
     Ok(files)
 }

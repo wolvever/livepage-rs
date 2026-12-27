@@ -242,8 +242,13 @@ test('a history router without a base starts at / in both prepared and live Vite
   await page.goto(worker.url);
   const title=page.frameLocator('iframe[data-livepage]').locator('h1');
   assert.equal(await title.innerText({timeout:6000}),'/');
+  await page.locator('iframe[data-livepage]').evaluate(el=>{el.src='/orders/42?tab=items'});
+  await title.getByText('/orders/42',{exact:true}).waitFor({timeout:6000});
+  for(const path of ['/orders/42','/v2/missing','/orders/missing.js']){
+    assert.equal((await fetch(new URL(path,worker.url))).status,path.startsWith('/v2/')?401:404);
+  }
   await writeFile(join(app,'src/history.ts'),'export function createWebHistory(){return "live:"+location.pathname}');
-  await title.getByText('live:/',{exact:true}).waitFor({timeout:8000});
+  await title.getByText('live:/orders/42',{exact:true}).waitFor({timeout:8000});
 });
 
 test('stopping a dev process group removes the private Vite tree',{skip:process.platform==='win32'},async t=>{
@@ -257,4 +262,68 @@ test('stopping a dev process group removes the private Vite tree',{skip:process.
   finally{await worker.stop()}
   for(let i=0;i<100&&(await trees()).length;i++)await new Promise(resolve=>setTimeout(resolve,20));
   assert.deepEqual(await trees(),[]);
+});
+
+test('prepared releases survive process restart and invalidate on an equal length edit',async t=>{
+  const {app,file}=await fixture(t);
+  run(['serve',app,'--prepare','--vite']);
+  assert((await stat(join(app,'.livepage-cache/.sources'))).size>0);
+  const build=()=>run(['build',app,'--vite','--outDir','second'],{env:{...env,PATH:''}});
+  run(['build',app,'--vite']);
+  build();
+  const doc=async name=>readFile(join(app,name,'index.html'),'utf8');
+  assert.equal(await doc('dist'),await doc('second'));
+  assert(!(await doc('second')).includes('/site/'));
+  await rm(join(app,'second'),{recursive:true});
+  await writeFile(file,'document.querySelector("h1").textContent="Change"');
+  assert.throws(build);
+  await writeFile(join(app,'.livepage-cache/.sources'),'damaged');
+  run(['build',app,'--vite','--outDir','second']);
+  assert.notEqual(await doc('dist'),await doc('second'));
+});
+
+test('a static React child update executes in a prepared Vite chunk without Node',async t=>{
+  const {app}=await fixture(t);
+  await writeFile(join(app,'index.html'),'<div id="root"></div><script type="module" src="/src/main.jsx"></script>');
+  const source=`import {createRoot} from 'react-dom/client';
+    createRoot(document.getElementById('root')).render(<h2>Prepared title</h2>)`;
+  const file=join(app,'src/main.jsx');
+  await writeFile(file,source);
+  await writeFile(join(app,'vite.config.mjs'),"export default {esbuild:{jsx:'automatic'}}");
+  run(['serve',app,'--prepare','--vite']);
+  const s=await launch(app,['--vite'],{PATH:''});
+  t.after(s.stop);
+  const chrome=await chromium.launch({channel:'chrome'});
+  t.after(()=>chrome.close());
+  const page=await chrome.newPage();
+  await page.goto(s.url);
+  const frame=page.frameLocator('iframe[data-livepage]');
+  await frame.getByText('Prepared title',{exact:true}).waitFor({timeout:6000});
+  await writeFile(file,source.replace('Prepared title','New heading'));
+  await frame.getByText('New heading',{exact:true}).waitFor({timeout:6000});
+  await page.reload();
+  await frame.getByText('New heading',{exact:true}).waitFor({timeout:6000});
+});
+
+test('a Vite integration can regenerate a watched module outside the source batch',async t=>{
+  const {app,file}=await fixture(t);
+  await writeFile(file,"import message from './generated';document.body.textContent=message");
+  await writeFile(join(app,'src/source.ts'),'export default "before"');
+  await writeFile(join(app,'src/generated.ts'),'export default "before"');
+  await writeFile(join(app,'vite.config.mjs'),`import {copyFileSync} from 'node:fs';
+    export default {plugins:[{name:'generator',configureServer(server){
+      server.watcher.on('change',path=>{
+        if(path.endsWith('/source.ts'))copyFileSync(path,path.replace(/source.ts$/, 'generated.ts'));
+      });
+    }}]}`);
+  const s=await launch(app,['--vite']);
+  t.after(s.stop);
+  const url=new URL('/site/src/generated.ts',s.url);
+  assert.match(await (await fetch(url)).text(),/before/);
+  await writeFile(join(app,'src/source.ts'),'export default "after"');
+  for(let i=0;i<75;i++){
+    if((await (await fetch(url)).text()).includes('after'))return;
+    await new Promise(resolve=>setTimeout(resolve,80));
+  }
+  assert.fail('generated module was stale');
 });

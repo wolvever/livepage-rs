@@ -1,6 +1,7 @@
 mod framework;
 mod output;
 mod platform;
+mod sdk_cache;
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum Format {
@@ -364,7 +365,7 @@ pub fn run(mut args: Vec<String>) -> Result<bool> {
                     crate::cache::Usage::Reuse
                 };
                 if vite {
-                    let project = Project::discover(path, entry)?;
+                    let project = Project::prepare_checkout(path, entry, &usage)?;
                     let (compiled, reused) =
                         crate::prepared::prepare(&project, layer.as_deref().map(Path::new), usage)?;
                     return output::show(

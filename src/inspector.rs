@@ -173,7 +173,9 @@ fn worker() -> Option<&'static mpsc::SyncSender<Option<Job>>> {
                             }
                             if !warm
                                 || crate::limits::pressure()
-                                || browser.as_mut().is_some_and(|b| b.park().is_err())
+                                || browser
+                                    .as_mut()
+                                    .is_some_and(|b| b.page.is_none() || b.park().is_err())
                             {
                                 browser = None;
                             }
@@ -276,7 +278,7 @@ impl Tab {
             224
         };
         ensure!(
-            crate::limits::available_mib() >= reserve,
+            crate::limits::available_mib() >= crate::limits::browser_budget(reserve),
             "insufficient memory for Chrome"
         );
         let dir = tempfile::tempdir()?;

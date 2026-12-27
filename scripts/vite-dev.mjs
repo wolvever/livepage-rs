@@ -57,7 +57,10 @@ async function main(){
     const updates={
       name:'livepage-snapshot',enforce:'post',
       config(config){
-        managed=parseInt(version)>=6&&config.server?.watch===undefined;
+        // Integrations that generate files or install their own listeners
+        // require real file events, including writes outside sync().
+        const custom=config.plugins?.flat(Infinity).some(p=>p?.configureServer||p?.handleHotUpdate||p?.hotUpdate);
+        managed=parseInt(version)>=6&&!custom&&config.server?.watch===undefined;
         if(managed)return {server:{watch:null}};
       }
     };

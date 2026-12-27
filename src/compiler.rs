@@ -84,6 +84,23 @@ impl Visit for Tokens {
             && !matches!(&node.prop,MemberProp::Ident(id) if id.sym=="env");
         node.visit_children_with(self);
     }
+    fn visit_jsx_element(&mut self, node: &swc_core::ecma::ast::JSXElement) {
+        use swc_core::ecma::ast::{JSXElementChild, JSXElementName, JSXExpr, Lit};
+        // A quoted child on a DOM element is user-visible text. A custom
+        // component can interpret its children as class names, so scan those.
+        let intrinsic = matches!(&node.opening.name,JSXElementName::Ident(id) if id.sym.starts_with(|c:char|c.is_ascii_lowercase()) && !id.sym.contains('-') && !matches!(id.sym.as_ref(),"style"|"script"));
+        node.opening.visit_with(self);
+        for child in &node.children {
+            if intrinsic
+                && let JSXElementChild::JSXExprContainer(container) = child
+                && let JSXExpr::Expr(expr) = &container.expr
+                && matches!(&**expr, Expr::Lit(Lit::Str(_)))
+            {
+                continue;
+            }
+            child.visit_with(self);
+        }
+    }
     fn visit_jsx_text(&mut self, node: &JSXText) {
         self.text
             .push((node.span.lo.0 as usize - 1, node.span.hi.0 as usize - 1));

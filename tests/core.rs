@@ -264,3 +264,16 @@ fn streaming_comments_keep_the_preview_until_code_changes() -> anyhow::Result<()
     assert!(append(&mut graph, "\n/*unfinished", "").is_err());
     Ok(())
 }
+
+#[test]
+fn literal_child_expressions_are_not_class_names() -> anyhow::Result<()> {
+    let tokens = |source| compile("App.tsx", source).map(|u| u.candidates);
+    let plain = tokens("const page=<h1>Title</h1>")?;
+    assert_eq!(plain, tokens("const page=<h1>{'New title'}</h1>")?);
+    assert_ne!(
+        plain,
+        tokens("const page=<h1 className={'flex'}>Title</h1>")?
+    );
+    assert_ne!(plain, tokens("const page=<Widget>{'flex'}</Widget>")?);
+    Ok(())
+}

@@ -52,8 +52,18 @@ pub fn bytes<'a>(name: &str, data: &'a str) -> Result<Cow<'a, [u8]>> {
     Ok(Cow::Borrowed(data.as_bytes()))
 }
 
-pub fn load(root: &Path, entry: &str) -> Result<(Site, Site)> {
-    fn scan(root: &Path, dir: &Path, files: &mut Site, total: &mut u64) -> Result<()> {
+pub fn load(
+    root: &Path,
+    entry: &str,
+    index: &mut crate::manifest::Manifest,
+) -> Result<(Site, Site)> {
+    fn scan(
+        root: &Path,
+        dir: &Path,
+        files: &mut Site,
+        total: &mut u64,
+        index: &mut crate::manifest::Manifest,
+    ) -> Result<()> {
         if dir.is_symlink() || !dir.is_dir() {
             return Ok(());
         }
@@ -69,7 +79,7 @@ pub fn load(root: &Path, entry: &str) -> Result<(Site, Site)> {
             let path = child.path();
             if child.file_type()?.is_dir() {
                 if !crate::bundle::is_output(root, &path) {
-                    scan(root, &path, files, total)?;
+                    scan(root, &path, files, total, index)?;
                 }
                 continue;
             }
@@ -80,32 +90,40 @@ pub fn load(root: &Path, entry: &str) -> Result<(Site, Site)> {
             if !(binary || root.ends_with("public") && text_mime(name).is_some()) {
                 continue;
             }
-            *total += child.metadata()?.len();
+            let meta = child.metadata()?;
+            *total += meta.len();
             ensure!(*total <= 64 << 20, "public assets exceed 64 MiB");
             let key = path
                 .strip_prefix(root)?
                 .to_string_lossy()
                 .replace('\\', "/");
-            let content = if binary {
-                STANDARD.encode(fs::read(&path)?)
+            let name = if root.ends_with("public") {
+                format!("public/{key}")
             } else {
-                fs::read_to_string(&path)?
+                key.clone()
             };
-            files.insert(key, Arc::new(content));
+            let content = index.get(&name, &meta, || {
+                if binary {
+                    fs::read(&path).map(|bytes| STANDARD.encode(bytes))
+                } else {
+                    fs::read_to_string(&path)
+                }
+            })?;
+            files.insert(key, content);
         }
         Ok(())
     }
     let mut files = Site::new();
     let mut size = 0;
     let dir = root.join("public");
-    scan(&dir, &dir, &mut files, &mut size)?;
+    scan(&dir, &dir, &mut files, &mut size, index)?;
     let mut inputs: Site = files
         .iter()
         .map(|(path, data)| (format!("public/{path}"), Arc::clone(data)))
         .collect();
     if document(entry) {
         let mut local = Site::new();
-        scan(root, root, &mut local, &mut size)?;
+        scan(root, root, &mut local, &mut size, index)?;
         files.extend(local.clone());
         inputs.extend(local);
     }

@@ -70,6 +70,15 @@ impl Tools {
 
 fn batch(root: &Path, script: &str, mut job: Job, rx: &mpsc::Receiver<Job>) -> Result<()> {
     let workers = crate::limits::workers().to_string();
+    // After an idle eviction, ask DevServer to resend the full snapshot.
+    if script == "vite-dev.mjs" && job.input.get("changes").is_some() {
+        job.reply
+            .send(Err(
+                std::io::Error::from(std::io::ErrorKind::BrokenPipe).into()
+            ))
+            .map_err(|_| anyhow!("caller left"))?;
+        return Ok(());
+    }
     let _budget = if script == "vite-dev.mjs" {
         match crate::limits::Framework::acquire() {
             Ok(lease) => Some(lease),
@@ -127,7 +136,25 @@ fn batch(root: &Path, script: &str, mut job: Job, rx: &mpsc::Receiver<Job>) -> R
             break;
         }
         let Some(next) = (if script == "vite-dev.mjs" {
-            rx.recv().ok()
+            if job.input["warm"] == true {
+                let mut next = None;
+                for _ in 0..60 {
+                    if crate::limits::pressure() {
+                        break;
+                    }
+                    match rx.recv_timeout(Duration::from_millis(250)) {
+                        Ok(j) => {
+                            next = Some(j);
+                            break;
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    }
+                }
+                next
+            } else {
+                rx.recv().ok()
+            }
         } else {
             rx.recv_timeout(Duration::from_millis(1500)).ok()
         }) else {
@@ -194,7 +221,7 @@ impl DevServer {
                 .filter(|p| crate::assets::mime(p).is_some())
                 .collect::<Vec<_>>();
             self.worker
-                .run(serde_json::json!({"files":files,"binary":binary,"private":self.private}))
+                .run(serde_json::json!({"files":files,"binary":binary,"private":self.private,"warm":matches!(update,Update::Warm)}))
         };
         let result = if let Some(prev) = synced.take() {
             let mut changes = serde_json::Map::new();

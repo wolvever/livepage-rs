@@ -869,6 +869,14 @@ fn inline_document(frame: &Frame) -> Option<Bytes> {
     Some(Bytes::from(HTML.replace(TAGS, &scripts)))
 }
 
+fn inner_route(app: &App, headers: &HeaderMap) -> bool {
+    headers.get("sec-fetch-dest").is_some_and(|v| v == "iframe")
+        && headers
+            .get("sec-fetch-site")
+            .is_some_and(|v| v == "same-origin")
+        && app.latest.borrow().as_ref().is_some_and(|f| f.root_route)
+}
+
 fn preview(router: Router) -> Router {
     const JS: [(header::HeaderName, &str); 2] = [
         (header::CONTENT_TYPE, "text/javascript"),
@@ -892,12 +900,7 @@ fn preview(router: Router) -> Router {
                 |Extension(app): Extension<Shared>, uri: Uri, headers: HeaderMap| async move {
                     // Only the inner preview requests the application at /. Keep
                     // top-level and externally embedded viewers on the shell.
-                    if headers.get("sec-fetch-dest").is_some_and(|v| v == "iframe")
-                        && headers
-                            .get("sec-fetch-site")
-                            .is_some_and(|v| v == "same-origin")
-                        && app.latest.borrow().as_ref().is_some_and(|f| f.root_route)
-                    {
+                    if inner_route(&app, &headers) {
                         return downloads::site_index(
                             Extension(app),
                             Uri::from_static("/site/"),
@@ -961,9 +964,25 @@ fn preview(router: Router) -> Router {
         .route("/review/{key}/{rev}/{mode}/{*name}", get(review))
         .route("/download/{key}/{base}", get(download))
         .fallback(get(
-            |Extension(app): Extension<Shared>, uri: Uri| async move {
+            |Extension(app): Extension<Shared>, uri: Uri, headers: HeaderMap| async move {
                 let name = uri.path().trim_start_matches('/');
-                pages::direct(&app, name).unwrap_or_else(|| asset(&app, name))
+                if let Some(response) = pages::direct(&app, name) {
+                    return response;
+                }
+                if !name.starts_with("v2/")
+                    && !name.starts_with("api/")
+                    && !name.contains('.')
+                    && !app.assets.contains_key(name)
+                    && inner_route(&app, &headers)
+                {
+                    return downloads::site_index(
+                        Extension(app),
+                        Uri::from_static("/site/"),
+                        headers,
+                    )
+                    .await;
+                }
+                asset(&app, name)
             },
         ))
         .layer(DefaultBodyLimit::max(MAX_BYTES * 2))

@@ -1,6 +1,7 @@
 use crate::assets::document;
 use crate::cache::{Cache, Stats, Usage, uses_tailwind};
 use crate::inputs::Scope;
+use crate::manifest::Manifest;
 use crate::release::Release;
 use crate::styles::{Index, Prepared};
 use crate::tools::{ROOT, Tools};
@@ -58,6 +59,7 @@ pub enum ViteConfig {
 }
 
 enum Backend {
+    Prepared(Site),
     Document,
     Vite,
 }
@@ -72,6 +74,8 @@ pub struct Project {
     pub waiting: bool,
     initial_disk: bool,
     cached_vite: bool,
+    spare: Arc<Mutex<Option<Arc<crate::tools::DevServer>>>>,
+    pub(crate) pending: Option<(String, Arc<String>)>,
     imports_only: bool,
     pub root: PathBuf,
     pub assets: Arc<Site>,
@@ -135,7 +139,13 @@ fn load_import(root: &Path, graph: &mut Graph, name: &str) -> Result<bool> {
     Ok(true)
 }
 
-fn load(root: &Path, dir: &Path, edit: &mut Edit, size: &mut usize) -> Result<()> {
+fn load(
+    root: &Path,
+    dir: &Path,
+    edit: &mut Edit,
+    size: &mut usize,
+    index: &mut Manifest,
+) -> Result<()> {
     for file in fs::read_dir(dir)? {
         let file = file?;
         let path = file.path();
@@ -154,19 +164,26 @@ fn load(root: &Path, dir: &Path, edit: &mut Edit, size: &mut usize) -> Result<()
                 Some("node_modules" | "target" | "dist" | "public")
             )
         {
-            load(root, &path, edit, size)?;
+            load(root, &path, edit, size, index)?;
         } else if kind.is_file()
             && valid_name(name)
             && !name.ends_with(".d.ts")
             && !crate::inputs::project_file(name)
         {
-            *size += usize::try_from(file.metadata()?.len())?;
+            let meta = file.metadata()?;
+            *size += usize::try_from(meta.len())?;
             ensure!(
                 *size <= MAX_BYTES && edit.changes.len() < MAX_FILES,
                 "source limit exceeded"
             );
-            edit.changes
-                .insert(name.into(), Some(Change::Set(fs::read_to_string(path)?)));
+            edit.changes.insert(
+                name.into(),
+                Some(Change::Set(Arc::unwrap_or_clone(index.get(
+                    name,
+                    &meta,
+                    || fs::read_to_string(&path),
+                )?))),
+            );
         }
     }
     Ok(())
@@ -333,7 +350,12 @@ impl Project {
         if document(&entry) {
             return Self::open(root, entry);
         }
-        let mut project = Self::empty(root, Graph::new(entry), Scope::Graph)?;
+        let mut project = Self::empty(
+            root,
+            Graph::new(entry),
+            Scope::Graph,
+            &mut Manifest::default(),
+        )?;
         project.imports_only = true;
         let tasks = project.root.join("tasks");
         if tasks.is_dir() && !tasks.is_symlink() {
@@ -341,7 +363,13 @@ impl Project {
                 base: 0,
                 changes: BTreeMap::new(),
             };
-            load(&project.root, &tasks, &mut edit, &mut 0)?;
+            load(
+                &project.root,
+                &tasks,
+                &mut edit,
+                &mut 0,
+                &mut Manifest::default(),
+            )?;
             edit.changes.retain(|path, _| document(path));
             if !edit.changes.is_empty() {
                 project.graph.apply(&edit)?;
@@ -357,6 +385,18 @@ impl Project {
     }
 
     pub fn open(root: PathBuf, entry: String) -> Result<Self> {
+        Self::indexed(root, entry, None)
+    }
+
+    pub fn prepare_checkout(root: PathBuf, entry: Option<String>, usage: &Usage) -> Result<Self> {
+        let entry = entry
+            .or_else(|| disk_entry(&root))
+            .unwrap_or_else(|| "index.html".into());
+        Self::indexed(root, entry, Some(usage))
+    }
+
+    fn indexed(root: PathBuf, entry: String, usage: Option<&Usage>) -> Result<Self> {
+        let mut index = Manifest::open(&root, usage);
         ensure!(valid_name(&entry), "invalid entry");
         let mut graph = Graph::new(entry);
         let mut edit = Edit {
@@ -367,29 +407,35 @@ impl Project {
         ensure!(!dir.is_symlink(), "symlinked source root");
         if dir.is_dir() {
             let mut size = 0;
-            load(&root, &dir, &mut edit, &mut size)?;
+            load(&root, &dir, &mut edit, &mut size, &mut index)?;
             let tasks = root.join("tasks");
             if dir != root && tasks.is_dir() && !tasks.is_symlink() {
-                load(&root, &tasks, &mut edit, &mut size)?;
+                load(&root, &tasks, &mut edit, &mut size, &mut index)?;
             }
         }
         if !edit.changes.is_empty() {
             graph.apply(&edit)?;
         }
         graph.draft.revision = 0;
-        Self::empty(root, graph, Scope::Checkout)
+        let project = Self::empty(root, graph, Scope::Checkout, &mut index)?;
+        if usage.is_some() {
+            index.save(&project.root, &project.checkout())?
+        }
+        Ok(project)
     }
 
-    fn empty(root: PathBuf, mut graph: Graph, scope: Scope) -> Result<Self> {
-        let mut inputs = crate::inputs::capture(&root, &graph.entry, scope)?;
+    fn empty(root: PathBuf, mut graph: Graph, scope: Scope, index: &mut Manifest) -> Result<Self> {
+        let mut inputs = crate::inputs::capture(&root, &graph.entry, scope, index)?;
         let configured = crate::inputs::configured(&inputs);
-        let (assets, public) = crate::assets::load(&root, &graph.entry)?;
+        let (assets, public) = crate::assets::load(&root, &graph.entry, index)?;
         graph.configure(crate::inputs::aliases(&inputs), assets.keys().cloned());
         inputs.extend(public);
         Ok(Self {
             waiting: false,
             initial_disk: true,
             cached_vite: false,
+            spare: Default::default(),
+            pending: None,
             imports_only: false,
             inputs: Arc::new(inputs),
             configured,
@@ -408,6 +454,17 @@ impl Project {
         self.cached_vite = true;
         self.site(Backend::Vite)?;
         self.graph.freeze()?;
+        // Warm at most the next writer. The pool never clones a live session.
+        if self
+            .frame
+            .as_ref()
+            .and_then(|f| f.site.as_deref())
+            .is_some_and(crate::limits::can_warm)
+        {
+            let dev = Arc::new(crate::tools::DevServer::private(&self.root));
+            dev.warm(self.checkout());
+            self.spare = Arc::new(Mutex::new(Some(dev)));
+        }
         Ok(self)
     }
 
@@ -446,9 +503,11 @@ impl Project {
     }
 
     fn site(&mut self, backend: Backend) -> Result<Arc<Frame>> {
-        let vite = matches!(backend, Backend::Vite);
+        let vite = !matches!(backend, Backend::Document);
         let mut dev_port = None;
-        let files = if self.cached_vite && self.frame.is_none() {
+        let files = if let Backend::Prepared(site) = backend {
+            site
+        } else if self.cached_vite && self.frame.is_none() {
             crate::prepared::read(&self.root, &self.checkout()).ok_or_else(|| {
                 anyhow::anyhow!("missing or stale page, run serve --prepare --vite")
             })?
@@ -462,7 +521,9 @@ impl Project {
                 && !self.graph.draft.is_open()
                 && let Some(site) = crate::prepared::read(&self.root, &files)
             {
-                dev.warm(files);
+                if crate::limits::can_warm(&site) {
+                    dev.warm(files);
+                }
                 site
             } else {
                 dev_port = Some(dev.sync(&files)?);
@@ -528,7 +589,14 @@ impl Project {
             release.add_assets(&self.assets)?;
             Ok(Arc::new(release))
         };
-        let build = || assemble(self.vite(base, preset)?);
+        let build = || {
+            let generate = || self.vite(base, preset);
+            if self.graph.draft.revision == 0 && base == "./" && preset == ViteConfig::Project {
+                assemble(crate::prepared::production(self, generate)?)
+            } else {
+                assemble(generate()?)
+            }
+        };
         if self.frame.is_none() && self.graph.draft.revision == 0 {
             return build();
         }
@@ -646,6 +714,16 @@ impl Project {
             && self.root.join("node_modules/vite").is_dir()
     }
 
+    pub fn prepared_page(&self) -> bool {
+        (self.cached_vite || self.dev.is_some())
+            && self.frame.as_ref().is_some_and(|f| {
+                f.vite
+                    && f.dev_port.is_none()
+                    && !f.incomplete
+                    && f.revision == self.graph.draft.revision
+            })
+    }
+
     pub fn render(&mut self) -> Result<Arc<Frame>> {
         let disk = std::mem::take(&mut self.initial_disk) && !self.waiting;
         if self.waiting {
@@ -662,10 +740,21 @@ impl Project {
                 })?;
             self.waiting = false;
         }
+        if let Some((name, old)) = self.pending.take()
+            && let Some(frame) = &self.frame
+            && frame.revision + 1 == self.graph.draft.revision
+            && !self.graph.draft.is_open()
+            && let Some(new) = self.graph.draft.text(&name)
+            && let Some(page) = frame.site.as_deref()
+            && let Some(next) = crate::prepared::literal(&self.tools, page, &name, &old, &new)
+        {
+            return self.site(Backend::Prepared(next));
+        }
         if self.cached_vite && self.dev.is_none() {
-            // Allocate a private worker only on the first mutation. The shared
-            // template and read-only workspaces hold no worker or writable cache.
-            self.dev = Some(Arc::new(crate::tools::DevServer::private(&self.root)));
+            let ready = self.spare.lock().ok().and_then(|mut spare| spare.take());
+            self.dev = Some(
+                ready.unwrap_or_else(|| Arc::new(crate::tools::DevServer::private(&self.root))),
+            );
         }
         if self.dev.is_some() {
             return self.site(Backend::Vite);

@@ -126,6 +126,11 @@ pub fn dev(root: &Path, port: u16, format: Format) -> Result<()> {
     let _budget = crate::limits::Framework::acquire()?;
     let (mut cmd, script) = script(root, &["dev", "start", "serve"])?;
     let cli = script.split_whitespace().next().unwrap_or("");
+    if cli == "astro" {
+        // Astro detects coding agents and forks another server. LivePage
+        // already supervises this child and owns its shutdown and port.
+        cmd.env("ASTRO_DEV_BACKGROUND", "1");
+    }
     let fixed = script
         .split_whitespace()
         .skip_while(|w| *w != "--port")

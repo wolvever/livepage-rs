@@ -330,3 +330,20 @@ test('a stale session file cannot redirect a disk build after the dev process ex
   assert.equal(raw(app,'build').source,'disk');
   assert.match(await readFile(join(app,'dist/index.html'),'utf8'),/on disk/);
 });
+
+test('pinned SDK output reuses binary files until an input changes',async t=>{
+  const {app}=await setup(t);
+  const build=()=>JSON.parse(execFileSync(bin,['build','--target','expo-web','--json'],{
+    cwd:app,env:{...process.env,LIVEPAGE_SDK_REVISION:'sdk-1'},encoding:'utf8'
+  }));
+  await writeFile(join(app,'package.json'),JSON.stringify({scripts:{'build:expo-web':'node export.cjs'}}));
+  await writeFile(join(app,'export.cjs'),"const fs=require('node:fs');fs.mkdirSync('dist');fs.copyFileSync('input','dist/out')");
+  await writeFile(join(app,'input'),Buffer.from([0,255]));
+  assert.equal(build().source,'sdk');
+  await rm(join(app,'dist'),{recursive:true});
+  assert.equal(build().source,'sdk-cache');
+  assert.deepEqual(await readFile(join(app,'dist/out')),Buffer.from([0,255]));
+  await rm(join(app,'dist'),{recursive:true});
+  await writeFile(join(app,'input'),Buffer.from([0,254]));
+  assert.equal(build().source,'sdk');
+});
