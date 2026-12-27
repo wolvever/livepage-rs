@@ -288,7 +288,7 @@ async function showSite(frame){
     const document=site.contentDocument;
     const script=document.createElement('script');
     try{
-      if(frame.patch){
+      if(frame.patch&&!document.querySelector('meta[http-equiv="Content-Security-Policy" i]')){
         script.text=frame.patch;
         document.head.append(script);
         return;

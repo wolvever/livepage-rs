@@ -672,6 +672,18 @@ for(const vue of [false,true])test('prepared '+(vue?'Vue':'React')+' applies a l
   await page.reload();
   await check('Total 38');
   assert.equal(patchRequests.length,1);
+
+  // A project can require external scripts even for same-origin updates.
+  await frame.locator('body').evaluate(body=>{
+    const meta=body.ownerDocument.createElement('meta');
+    meta.httpEquiv='Content-Security-Policy';
+    meta.content="script-src 'self'";
+    body.ownerDocument.head.append(meta);
+  });
+  const fourth=await rpc(a,'editor/draft',{base:3,changes:{[file]:change.replace('tax(8)','tax(10)')}});
+  assert.equal(fourth.savedRevision,4);
+  await check('Total 42');
+  assert.equal(patchRequests.length,2);
 });
 
 test('prepared React leaves erased imports unused before project transforms',async()=>{
