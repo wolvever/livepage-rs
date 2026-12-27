@@ -133,6 +133,7 @@ struct App {
     latest: watch::Sender<Option<Arc<Frame>>>,
     status: Mutex<Status>,
     assets: Arc<crate::project::Site>,
+    objects: Arc<crate::project::objects::Objects>,
     entry: String,
     bearer: String,
     agent_token: String,
@@ -172,6 +173,7 @@ impl App {
             access: access::Access::new(&host)?,
             viewers: Mutex::default(),
             assets: Arc::clone(&project.assets),
+            objects: Arc::clone(&project.objects),
             entry: project.graph.entry.to_owned(),
             latest: watch::channel(project.frame.clone()).0,
             project: Mutex::new(workspace),
@@ -642,7 +644,7 @@ pub(crate) fn update(
                 .iter()
                 .any(|tag| lower.contains(tag))
         });
-        return json!({"revision":frame.revision,"incomplete":frame.incomplete,"site":entry,"root":frame.root_route,"hmr":frame.dev_port.is_some(),"vite":frame.vite,"scripts":scripts,"document":inline}).to_string();
+        return json!({"revision":frame.revision,"incomplete":frame.incomplete,"site":entry,"root":frame.root_route,"hmr":frame.dev_port.is_some(),"vite":frame.vite,"scripts":scripts,"document":inline,"binding":prev.is_some() && crate::prepared::binding::active(site)}).to_string();
     }
     let css = prev
         .is_none_or(|last| !Arc::ptr_eq(&frame.css, &last.css))
@@ -999,6 +1001,19 @@ fn preview(router: Router) -> Router {
         .fallback(get(
             |Extension(app): Extension<Shared>, uri: Uri, headers: HeaderMap| async move {
                 let name = uri.path().trim_start_matches('/');
+                // Bundled Vite 8.2 and 8.3 emit this one request at the origin
+                // root even when the development base is /site/.
+                if name == "@vite/lazy"
+                    && let Some(query) = uri.query()
+                    && app
+                        .latest
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|f| f.dev_port.is_some())
+                    && let Ok(target) = format!("/site/@vite/lazy?{query}").parse()
+                {
+                    return site_file(Extension(app), Path(name.to_owned()), target, headers).await;
+                }
                 if let Some(response) = pages::direct(&app, name) {
                     return response;
                 }
@@ -1015,7 +1030,7 @@ fn preview(router: Router) -> Router {
                     )
                     .await;
                 }
-                asset(&app, name)
+                asset(&app, name).await
             },
         ))
         .layer(DefaultBodyLimit::max(MAX_BYTES * 2))
@@ -1027,7 +1042,14 @@ fn listen(start: impl FnOnce(String, String) -> Result<(Router, Option<Shared>)>
     listener.set_nonblocking(true)?;
     let host = listener.local_addr()?.to_string();
     let token = token()?;
-    let (router, app) = start(host.to_owned(), token.to_owned())?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(crate::limits::workers())
+        .enable_all()
+        .build()?;
+    let (router, app) = {
+        let _guard = runtime.enter();
+        start(host.to_owned(), token.to_owned())?
+    };
     let _watcher = app
         .as_ref()
         .map(|a| {
@@ -1038,10 +1060,6 @@ fn listen(start: impl FnOnce(String, String) -> Result<(Router, Option<Shared>)>
             files::local(a, &source_root(&w.project.root, &a.entry))
         })
         .transpose()?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .max_blocking_threads(crate::limits::workers())
-        .enable_all()
-        .build()?;
     let mut credentials = json!({"url":format!("http://{host}/"),"token":token});
     if let Some(app) = app {
         app.prime();
@@ -1086,7 +1104,14 @@ pub fn serve(project: Project, storage: Storage) -> Result<()> {
     })
 }
 
+struct Reservation {
+    id: String,
+    secret: String,
+    app: Shared,
+}
+
 struct Pool {
+    next: Mutex<Option<Reservation>>,
     db: Database,
     bearer: String,
     template: Project,
@@ -1113,11 +1138,6 @@ async fn create(
         .clone()
         .try_acquire_owned()
         .map_err(|_| unavailable)?;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .map_err(|_| unavailable)?;
-    let host = listener.local_addr().map_err(|_| unavailable)?.to_string();
-    let secret = token().map_err(|_| unavailable)?;
     #[derive(Deserialize, Default)]
     struct Create {
         id: Option<String>,
@@ -1130,6 +1150,17 @@ async fn create(
         serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?
     };
     let editing = request.editing.unwrap_or(request.files.is_some());
+    if !editing && request.files.is_none() && request.id.is_none() {
+        let spare = pool.next.lock().map_err(|_| unavailable)?.take();
+        if let Some(next) = spare {
+            return pool.assign(next, permit, Value::Null);
+        }
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|_| unavailable)?;
+    let host = listener.local_addr().map_err(|_| unavailable)?.to_string();
+    let secret = token().map_err(|_| unavailable)?;
     let resume = request.id.is_some();
     let id = match request.id {
         Some(name)
@@ -1193,33 +1224,82 @@ async fn create(
     } else {
         Value::Null
     };
-    let preview_url = app.preview_url();
-    let credentials = json!({"id":id,"directory":directory,"url":format!("http://{host}/"),"token":secret,"previewUrl":preview_url,"agentToken":app.agent_token,"sourceToken":app.source_token});
-    {
-        let mut sessions = pool.sessions.lock().map_err(|_| unavailable)?;
+    pool.serve(app.clone(), listener);
+    pool.assign(Reservation { id, secret, app }, permit, directory)
+}
+
+impl Pool {
+    fn assign(
+        &self,
+        reservation: Reservation,
+        permit: tokio::sync::OwnedSemaphorePermit,
+        directory: Value,
+    ) -> Result<Json<Value>, StatusCode> {
+        let Reservation { id, secret, app } = reservation;
+        let credentials = json!({"id":id,"directory":directory,"url":format!("http://{}/",app.host),"token":secret,"previewUrl":app.preview_url(),"agentToken":app.agent_token,"sourceToken":app.source_token});
+        let mut sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         if sessions.contains_key(&id) {
+            app.closed.send_replace(true);
             return Err(StatusCode::CONFLICT);
         }
-        sessions.insert(id.to_owned(), (Arc::clone(&app), permit));
+        sessions.insert(id, (app, permit));
+        Ok(Json(credentials))
     }
-    if app.latest.borrow().as_ref().is_some_and(|f| f.vite) {
-        vite::Idle::monitor(&app);
-    }
-    app.prime();
-    // Layer the workspace handle around the single shared route table.
-    let service = Extension(Arc::clone(&app)).layer(pool.router.clone());
-    let router = axum::ServiceExt::<axum::extract::Request>::into_make_service(service);
-    tokio::spawn(async move {
-        if let Err(err) = axum::serve(listener, router)
-            .with_graceful_shutdown(async move {
-                app.shutdown().await;
-            })
-            .await
-        {
-            eprintln!("workspace: {err}");
+
+    // Mount one unclaimed template at its final origin. Hand it off exactly
+    // once. Never hand a used DOM, storage or credentials to another editor.
+    #[cfg(unix)]
+    fn reserve(&self) -> Result<()> {
+        if !crate::inspector::enabled() || crate::limits::pressure() {
+            return Ok(());
         }
-    });
-    Ok(Json(credentials))
+        let mut next = self.next.lock().map_err(|_| anyhow!("pool unavailable"))?;
+        if next.is_some() {
+            return Ok(());
+        }
+        let socket = std::net::TcpListener::bind("127.0.0.1:0")?;
+        socket.set_nonblocking(true)?;
+        let host = socket.local_addr()?.to_string();
+        let listener = tokio::net::TcpListener::from_std(socket)?;
+        let (secret, id) = (token()?, token()?);
+        let mut project = self.template.clone();
+        project.host = Some(host.clone());
+        let workspace = Workspace::new(project, Arc::clone(&self.db), id.clone(), Session::New)?;
+        let app = App::new(
+            workspace,
+            host,
+            &secret,
+            Some(Arc::clone(&self.payload)),
+            None,
+        )?;
+        crate::inspector::rearm();
+        self.serve(Arc::clone(&app), listener);
+        *next = Some(Reservation { id, secret, app });
+        Ok(())
+    }
+
+    fn serve(&self, app: Shared, listener: tokio::net::TcpListener) {
+        if app.latest.borrow().as_ref().is_some_and(|f| f.vite) {
+            vite::Idle::monitor(&app);
+        }
+        app.prime();
+        // Layer the workspace handle around the single shared route table.
+        let service = Extension(Arc::clone(&app)).layer(self.router.clone());
+        let router = axum::ServiceExt::<axum::extract::Request>::into_make_service(service);
+        tokio::spawn(async move {
+            if let Err(err) = axum::serve(listener, router)
+                .with_graceful_shutdown(async move {
+                    app.shutdown().await;
+                })
+                .await
+            {
+                eprintln!("workspace: {err}");
+            }
+        });
+    }
 }
 
 async fn remove(
@@ -1240,6 +1320,13 @@ async fn remove(
         session
     };
     app.closed.send_replace(true);
+    #[cfg(unix)]
+    if crate::inspector::ready(&app.viewer)
+        && pool.sessions.lock().is_ok_and(|s| s.is_empty())
+        && let Err(error) = pool.reserve()
+    {
+        eprintln!("inspector reservation: {error}");
+    }
     if app
         .latest
         .send_replace(None)
@@ -1268,6 +1355,7 @@ pub fn pool(template: Project) -> Result<()> {
     });
     listen(|_, token| {
         let pool = Arc::new(Pool {
+            next: Mutex::default(),
             db: store::open(&template, Storage::Pool)?,
             bearer: format!("Bearer {token}"),
             template,
@@ -1276,6 +1364,10 @@ pub fn pool(template: Project) -> Result<()> {
             sessions: Mutex::default(),
             slots: Arc::new(tokio::sync::Semaphore::new(crate::limits::workspaces())),
         });
+        #[cfg(unix)]
+        if let Err(error) = pool.reserve() {
+            eprintln!("inspector reservation: {error}");
+        }
         let router = Router::new()
             .route("/v2/workspaces", post(create))
             .route("/v2/workspaces/{id}", delete(remove))

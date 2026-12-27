@@ -284,6 +284,19 @@ async function showSite(frame){
   const path=(frame.hmr||frame.vite)&&frame.site==='index.html'?'':frame.site;
   const current=location.origin===window.location.origin;
   const url=frame.root&&!path?(current?location.href:'/'):current&&location.pathname.startsWith('/site/')?location.href:'/site/'+path;
+  if(lastHTML==='compiled'&&frame.binding){
+    const document=site.contentDocument;
+    const script=document.createElement('script');
+    script.src='/site/__lp_value.js?r='+frame.revision;
+    try{
+      await new Promise((resolve,reject)=>{
+        script.onload=resolve;
+        script.onerror=()=>reject(Error('Failed to update the compiled preview'));
+        document.head.append(script);
+      });
+    }finally{script.remove()}
+    return;
+  }
   if(!lastHTML||(frame.vite&&!frame.hmr)||(frame.hmr&&lastHTML!==true)){
     // On the first edit to a prepared site, navigate only the inner frame.
     // Keep the viewer, diagnostics and control socket alive.
@@ -346,7 +359,7 @@ if(sandbox)globalThis.livepageCheck=async (q,patch)=>{
   if(!initialReceipt&&first){
     // An edit may arrive after the scripts loaded and before the first check.
     // Mount only the latest revision. Never run effects from obsolete code.
-    if(patch){
+    if(patch&&!patch.site){
       first.revision=patch.revision;
       first.css=patch.css??first.css;
       Object.assign(first.changes,patch.changes);

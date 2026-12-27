@@ -25,7 +25,9 @@ node bench/matrix.mjs "$CORPUS" --deps "$DEPS" --mode latency --edits 20
 
 This mode runs the native and Vite template cases. Use the normal matrix for projects that own their development process. The runner starts one Chrome instance per app and disables the internal inspector. It creates a new workspace and origin for each trial. It reports the first trial separately and computes nearest-rank p50 and p95 only for at least 20 more completed samples. Each edit posts the full changed file at revision zero and checks that revision one was saved. A real application label must stay visible across animation frames. The startup clock includes workspace allocation and navigation. The edit clock includes the request, save and visible result. Preparation, Chrome launch and the service startup are outside both clocks.
 
-`initial`, `edited` and `final` are point samples of the server and Chrome process trees. CPU is cumulative for processes alive at the sample. A worker that exited earlier is absent. Total memory uses physical footprint on macOS and summed RSS elsewhere. These values do not measure peak memory. The browser uses a local proxy to block external traffic. Two API-dependent examples use fixed responses. A text edit does not establish the cost of a new import, changed component logic or a rebuild.
+`initial`, `edited` and `final` are point samples of the server and Chrome process trees. CPU is cumulative for processes alive at the sample. A worker that exited earlier is absent. Total memory uses physical footprint on macOS and summed RSS elsewhere. These values do not measure peak memory. The browser uses a local proxy to block external traffic. Selected API-dependent examples use local fixture responses. A text edit does not establish the cost of a new import, changed component logic or a rebuild.
+
+Use `--expressions` to measure the default workspace with executable edits in JS, TS, JSX and Vue. The computed text must match the new value in Chrome. This exercises a narrow change to a rendered label. It cannot predict arbitrary edits. Records in `retained` combine process memory with JS heap size, document, DOM node and event listener counts from Chrome every ten trials. Compare them with the first and last samples before drawing conclusions about growth.
 
 Add `--editing` to start a private Vite development session at workspace creation. This counts worker startup, configuration and loading the development app in the open time. A workspace creation retry after HTTP 503 also counts. For JavaScript, TypeScript, JSX and Vue pool cases this option inserts a computed expression in the source. HTML and JSON cases change content. The harness records frame navigations for each edit, workspace close time and counts of Vite server starts and resets. A normal prepared preview and a live editing session have different startup costs.
 
@@ -35,6 +37,20 @@ To combine build checks, cached workspace trials and direct edits in framework p
 node bench/matrix.mjs "$CORPUS" --deps "$DEPS" --mode evaluation --edits 20
 node bench/matrix.mjs "$CORPUS" antfu/vitesse-lite --deps "$DEPS" --mode latency --edits 20 --editing
 ```
+
+A project server can answer HTTP 503 while it initializes. The test retries up to eight times and includes that delay. If a source edit times out on a project that does not refresh, the runner tries a reload and counts `reloads`. Check `status` as well as `verified`. A visible edit can coexist with a runtime error. Project scripts need their full installation, including workspace links and any generated clients. Excalidraw uses the full install in `$DEPS/excalidraw/excalidraw-workspace`.
+
+## Compare storage inside one pod
+
+Set `LIVEPAGE_BIN` to the release executable. Use a new durable directory for `LIVEPAGE_STORE` and a local scratch directory for `TMPDIR`. Use the same read-only dependency image for all cases. The edit file is a JSON map from relative path to complete source text.
+
+```sh
+node bench/storage.mjs /checkout --change edit.json
+node bench/storage.mjs /app /templates/shop.lp --change edit.json
+node bench/storage.mjs /app /templates/shop.lp --pipe --change edit.json
+```
+
+Each trial starts a process and opens a new workspace. The first trial is separate. The default 20 additional trials report p95 time to service readiness and workspace creation from process start, plus time to acknowledge a durable save. Add `--inspect 'Page title'` to include a cold sandbox browser check. Run one benchmark per pod. The before and after cgroup v2 counters cover the whole cgroup, including the runner and Chrome. A pre-existing peak can exceed this run's usage. Missing counters are unavailable. Record the volume type, cache state, CPU limit and memory limit with the result.
 
 ## Reproduce
 

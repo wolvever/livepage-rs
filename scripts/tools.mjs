@@ -114,7 +114,7 @@ async function render({render:entry, modules, env}) {
 }
 
 async function run(request) {
-  if(request.vite)return (await import('./site.mjs')).buildSite(request.vite,request.base,request.preset,request.binary);
+  if(request.vite)return (await import('./site.mjs')).buildSite(request.vite,request.base,request.preset,request.binary,request.preview,request.owner);
   if(request.select||request.mark){
     const {mark,select}=await import('./selection.mjs');
     return JSON.stringify(request.mark?mark(request.mark):select(request.select));

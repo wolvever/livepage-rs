@@ -182,4 +182,8 @@ async function main(){
     }
   },isolated?undefined:process.env.LIVEPAGE_VITE_MOUNT,layer?{layer,slot}:undefined);
 }
-main().catch(e=>{if(!closed){reply({error:e.message});process.exitCode=1;process.stdin.destroy()}});
+// On a rejected reset or failed startup the worker cannot accept another
+// request. Flush the error and release its slot even if project timers remain.
+main().catch(e=>{
+  if(!closed)respond({error:e.message},()=>process.exit(1));
+});

@@ -14,12 +14,15 @@ struct Pack {
     inputs: Arc<Site>,
     assets: Arc<Site>,
     page: Site,
+    #[serde(default)]
+    objects: objects::Index,
 }
 
 fn context(root: &Path) -> Result<String> {
     let mut hash = blake3::Hasher::new();
     hash.update(b"livepage-vite-pack-v1");
     hash.update(include_bytes!("../../scripts/site.mjs"));
+    hash.update(include_bytes!("../../scripts/bindings.mjs"));
     hash.update(include_bytes!("../../scripts/vite-api.mjs"));
     hash.update(include_bytes!("../../scripts/snapshot.mjs"));
     hash.update(
@@ -44,15 +47,20 @@ impl Project {
         let reused = cached.is_some();
         let page = match cached {
             Some(site) => site,
-            None => self.vite("/site/", ViteConfig::Project)?,
+            None => self.vite("/site/", ViteConfig::Prepared)?,
         };
         let count = page.len();
+        let mut inputs = Arc::clone(&self.inputs);
+        let mut assets = Arc::clone(&self.assets);
+        let objects = objects::split(Arc::make_mut(&mut inputs), Arc::make_mut(&mut assets))?;
+        let object_count = objects.len();
         let bytes = serde_json::to_vec(&Pack {
             context,
             entry: self.graph.entry.clone(),
             sources: self.sources(),
-            inputs: Arc::clone(&self.inputs),
-            assets: Arc::clone(&self.assets),
+            inputs,
+            assets,
+            objects,
             page,
         })?;
         ensure!(
@@ -71,7 +79,7 @@ impl Project {
         file.persist_noclobber(path)?;
         Ok(
             json!({"compiled":if reused {0}else{count},"reused":if reused {count}else{0},
-            "digest":digest.to_string(),"bytes":bytes.len()+32,"vendor":"vite","tailwind":"vite"}),
+            "objects":object_count,"digest":digest.to_string(),"bytes":bytes.len()+32,"vendor":"vite","tailwind":"vite"}),
         )
     }
 
@@ -141,6 +149,7 @@ impl Project {
         })?;
         graph.draft.revision = 0;
         let mut project = Self::from_parts(root, graph, pack.inputs, pack.assets);
+        project.objects = Arc::new(objects::Objects::new(pack.objects)?);
         project.snapshot_id = Some(expected);
         project.site(Backend::Prepared(pack.page))?;
         project.vite_template()

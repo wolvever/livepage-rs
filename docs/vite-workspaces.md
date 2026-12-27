@@ -2,7 +2,7 @@
 
 ## Choose the working set
 
-Use one LivePage pool per trusted template revision and dependency image. Browsers get distinct workspace origins. A viewer starts from production assets. For an agent that edits the app, request `{"editing":true}` when opening the workspace. This starts development mode early. Use the preview URL and wait for application content before sending the first edit.
+Use one LivePage pool per trusted template revision and dependency image. Browsers get distinct workspace origins. Open a new workspace with `{}` to use the prepared page. For changes to imports, state or component structure, request `{"editing":true}` to start Vite early. Use the preview URL and wait for application content before sending the first edit.
 
 ```text
 builder             one immutable object         sandbox
@@ -15,6 +15,13 @@ checkout + Vite  ─────── snapshot ──────────�
 A worker owns its Vite server and private directory. Rust sends only changes relative to the template. Deleting a workspace closes that lease, disconnects old sockets, writes the original source bytes and invalidates the affected modules. One clean worker can wait for another editor. Reusing the worker preserves the module graph and dependency optimizer. Active editors never share a writable root.
 
 Recycling is conservative. New or removed files, edits outside loaded source modules, unexpected watched writes, experimental bundled development, a failed reset or memory pressure can force a fresh worker. On an unedited template the worker accepts generated type declarations, public directories and hashed font files. After an editor changes source, those same writes retire the worker. Idle workers expire after about 15 seconds. An old HTTP request carries the previous workspace host. The HMR connection must come from the current origin. A custom Vite extension can retain arbitrary application state in its process. Only pool mutually trusted code with compatible extensions. Separate pools are needed for different trust domains.
+
+## Which work can stay warm
+
+* A template pool can mount one unused origin in the sandbox Chrome session. The first new workspace can claim it once. When the last inspected workspace closes, the pool can prepare another clean origin. Simultaneous opens, named workspaces, edits that start Vite and new user tabs still pay for their own page loads. Set `LIVEPAGE_BROWSER_WARM=0` for a viewer-only service. Avoid preparing pages with side effects on load.
+* The prepared Vite preview marks simple static text in React 18+ JSX and Vue 3 templates. A single edit to a marked child can replace it with text or a closed expression such as `{6 * 7}` or `{{ Math.round(41.8) }}`. Rust validates the source context and expression. The browser runs a small script and the framework renders the new value in the current document. The saved source remains authoritative. Changes that require component scope, new imports or arbitrary calls go through Vite. The first such change can start a server.
+* Production builds always read the source without preview bindings. A worker can keep one [Vite builder](https://vite.dev/guide/api-javascript.html) and its private directory for a burst of exports from one workspace with the same base URL. Changes to existing JS, TS, JSX, TSX or Vue files under `src/` update that directory. File additions, deletions and other input changes discard it. Vite still runs a production build. Use `LIVEPAGE_BUILD_REUSE=0` for configurations that keep mutable build state.
+* To test bundled development on Vite 8.1 or later, set `LIVEPAGE_VITE_BUNDLED=1` and request editing mode. This is experimental. LivePage discards the server after each lease in this mode.
 
 ## Store the template once
 
@@ -49,16 +56,22 @@ The reader makes one sequential pass over the object. It checks the format, chec
 * Keep the dependency root stable when restoring stored workspaces. The journal identity includes the root and snapshot digest. A different snapshot gets a different history.
 * For a checkout with a real overlay mount, see [the layer instructions](cli.md). Direct filesystem editing requires a local checkout or an exported workspace directory. Object updates are explicit transfers. LivePage has no background object synchronization.
 
+## Fetch large public assets on demand
+
+Set `LIVEPAGE_OBJECTS` to a local directory when preparing the snapshot. Public binary assets with at least 256 KiB of base64 data move into files named by their BLAKE3 digest. Publish the files before the snapshot. Mount that directory read-only in each sandbox and set the same variable to its mount path. Without the variable at preparation time the snapshot remains self-contained.
+
+The pool verifies the length and digest on first use. It shares verified bytes across workspaces and retries failed reads on later requests. A missing or damaged object returns HTTP 503. The index accepts at most 64 MiB of decoded assets. Creating a Vite source tree or exporting the project can read all assets. Keep object files until all snapshots that reference them retire. A mounted directory is required for these reads, even if the snapshot itself arrives over stdin.
+
 ## Findings from open source
 
 | Project | Useful design | LivePage now | Remaining work |
 | --- | --- | --- | --- |
 | [Vite](https://vite.dev/guide/api-environment-instances) | The environment owns a module graph and transform cache. | Hold one server across clean sequential leases. Bound the static import walk. | A fresh browser origin still requests and executes the application. Test [bundled development](https://vite.dev/blog/announcing-vite8-1) per framework as it matures. |
-| [esbuild](https://esbuild.github.io/api/#rebuild) | A long-lived build context retains incremental state. | Keep the Vite graph for development. Keep release code and URLs separate. | Reuse a validated production build context across successive export revisions. |
+| [esbuild](https://esbuild.github.io/api/#rebuild) | A long-lived build context retains incremental state. | Reuse development graphs and a separate production builder. | Measure the module work Vite repeats on each production build. |
 | [Sandpack](https://sandpack.codesandbox.io/docs/advanced-usage/client) | An editor sends sandbox updates to the running preview. | Send file deltas. Preserve the iframe during accepted hot updates. | Correlate each HMR completion with a visible application change. A framework acknowledgement alone cannot prove paint. |
-| [WebContainers](https://webcontainers.io/guides/working-with-the-file-system) | Mount an initial file tree in one operation. | Open a packed checkout without remote directory scans. | Support lazy retrieval of large binary assets with per-object integrity checks. |
+| [WebContainers](https://webcontainers.io/guides/working-with-the-file-system) | Mount an initial file tree in one operation. | Open a packed checkout and verify large assets as needed. | Measure mounted object reads under contention. |
 | [Turborepo](https://turbo.build/repo/docs/core-concepts/remote-caching) and [JuiceFS](https://juicefs.com/docs/community/guide/cache/) | Share immutable results and separate metadata costs from file data. | Verify a pinned snapshot and keep the editing path local. | Test cache misses, failover and slow metadata operations on real cluster volumes. |
 
 ## Measure the complete path
 
-Use the [project matrix](evaluation.md) with `--editing`. Compare the same checkout, dependencies, browser, CPU quota, storage and application action. Inspect `serverStarts`, `resets`, `create`, `start`, `save`, `edit` and `close`. The first sample includes initialization. The following samples use new workspaces. Closing a workspace includes its reset cost. Compare CPU for the full run and memory with Chrome attached. A small creation time alone says little about the user experience.
+Use the [project matrix](evaluation.md) with `--expressions` and again with `--editing`. Compare the same checkout, dependencies, browser, CPU quota, storage and application action. Inspect `serverStarts`, `resets`, `create`, `start`, `save`, `edit` and `close`. The first sample includes initialization. The following samples use new workspaces. Closing a workspace includes its reset cost. Compare CPU for the full run and memory with Chrome attached. A small creation time alone says little about the user experience.

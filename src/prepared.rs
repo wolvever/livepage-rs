@@ -1,5 +1,6 @@
 // A first page is an immutable production build. The first source change switches
 // to the live development server. Do not put /site/ URLs into a release archive.
+pub mod binding;
 use crate::project::{Project, Site, ViteConfig};
 use anyhow::{Result, ensure};
 use std::{fs, io::Write, path::Path};
@@ -10,6 +11,7 @@ const LIMIT: u64 = 64 << 20;
 fn key(root: &Path, files: &Site) -> Option<blake3::Hash> {
     let mut hash = blake3::Hasher::new();
     hash.update(include_bytes!("../scripts/site.mjs"));
+    hash.update(include_bytes!("../scripts/bindings.mjs"));
     hash.update(include_bytes!("../scripts/vite-api.mjs"));
     hash.update(std::env::var("NODE_ENV").unwrap_or_default().as_bytes());
     hash.update(include_bytes!("../scripts/snapshot.mjs"));
@@ -51,7 +53,7 @@ pub fn prepare(
     let id = key(&project.root, &sources).ok_or_else(|| {
         anyhow::anyhow!("prepare requires installed dependencies and an app lockfile")
     })?;
-    let files = project.vite("/site/", ViteConfig::Project)?;
+    let files = project.vite("/site/", ViteConfig::Prepared)?;
     if let Err(e) = fs::remove_file(dir.join("vite-release"))
         && e.kind() != std::io::ErrorKind::NotFound
     {

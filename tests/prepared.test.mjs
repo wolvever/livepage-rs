@@ -192,7 +192,10 @@ test('project readiness waits for HTTP after a transient port check',async t=>{
     const port=+process.env.PORT;
     const probe=require('node:net').createServer(s=>s.destroy());
     probe.listen(port,'127.0.0.1',()=>setTimeout(()=>probe.close(()=>{
-      require('node:http').createServer((q,s)=>s.end('ready')).listen(port,'127.0.0.1');
+      require('node:http').createServer((q,s)=>{
+        if(!q.url.startsWith('/'))process.exit(2);
+        s.end('ready');
+      }).listen(port,'127.0.0.1');
     }),250));
   `);
   const worker=await launch(app,['--project']);
@@ -454,4 +457,128 @@ test('overlapping Vite leases see only their own edits',async t=>{
   assert.match(await read(a),/left/);
   assert.match(await read(b),/right/);
   assert.match(await readFile(file,'utf8'),/Before/);
+});
+
+for(const vue of [false,true])test('prepared '+(vue?'Vue':'React')+' evaluates expressions, retains state and survives reload without Node',async t=>{
+  const {app}=await fixture(t);
+  const file=join(app,vue?'src/App.vue':'src/main.jsx');
+  const original=vue?'<script setup>const count=1</script><template><h2>Order count</h2><input /></template>':
+    "import {createRoot} from 'react-dom/client';createRoot(document.getElementById('root')).render(<><h2>Order count</h2><input /></>)";
+  if(vue)await writeFile(join(app,'src/main.ts'),"import {createApp} from 'vue';import App from './App.vue';createApp(App).mount('#root')");
+  await writeFile(join(app,'index.html'),'<div id="root"></div><script type="module" src="/src/main.'+(vue?'ts':'jsx')+'"></script>');
+  await writeFile(file,original);
+  await writeFile(join(app,'vite.config.mjs'),vue?"import vue from '@vitejs/plugin-vue';export default {plugins:[vue()]}":"export default {esbuild:{jsx:'automatic'}}");
+  run(['serve',app,'--prepare','--vite']);
+  const s=await launch(app,['--vite'],{PATH:''});
+  t.after(s.stop);
+  const chrome=await chromium.launch({channel:'chrome'});
+  t.after(()=>chrome.close());
+  const page=await chrome.newPage();
+  await page.goto(s.url);
+  const frame=page.frameLocator('iframe[data-livepage]');
+  await frame.locator('input').fill('keep');
+  for(const n of [3,7]){
+    const code='"Total " + (Math.max(2,'+n+') * 4)';
+    await writeFile(file,original.replace('Order count',vue?'{{ '+code+' }}':'{'+code+'}'));
+    await frame.getByText('Total '+(n*4),{exact:true}).waitFor({timeout:3500});
+    assert.equal(await frame.locator('input').inputValue(),'keep');
+  }
+  await page.reload();
+  await frame.getByText('Total 28',{exact:true}).waitFor({timeout:3500});
+});
+
+test('a packed pool reads large public objects on demand and verifies bytes before caching',async t=>{
+  const {app}=await fixture(t);
+  const {rpc}=await import('./http.mjs');
+  const pack=join(app,'base.lp'),objects=join(app,'..','objects');
+  const payload=Buffer.alloc(350000,203);
+  await mkdir(join(app,'public'));
+  await writeFile(join(app,'public/clip.mp4'),payload);
+  const settings={...env,LIVEPAGE_OBJECTS:objects,LIVEPAGE_STORE:join(app,'.livepage-store')};
+  const result=run(['serve',app,'--prepare','--snapshot',pack],{env:settings});
+  assert.equal(result.objects,1);
+  assert(result.bytes<payload.length);
+  const {readdir}=await import('node:fs/promises');
+  const [id]=await readdir(objects);
+  assert.match(id,/^[0-9a-f]{64}$/);
+  const object=join(objects,id);
+  await writeFile(object,Buffer.alloc(payload.length));
+  const child=spawn(bin,['serve',app,'--template','--snapshot',pack],{env:settings,stdio:['ignore','pipe','inherit']});
+  t.after(()=>child.kill());
+  const admin=JSON.parse((await once(child.stdout,'data',{signal:AbortSignal.timeout(12000)}))[0]);
+  const a=await rpc(admin,'workspaces',{});
+  assert.equal((await fetch(a.url+'site/')).status,200);
+  assert.equal((await fetch(a.url+'site/clip.mp4')).status,503);
+  await writeFile(object,payload);
+  assert.deepEqual(Buffer.from(await (await fetch(a.url+'site/clip.mp4')).arrayBuffer()),payload);
+  await rm(object);
+  const b=await rpc(admin,'workspaces',{});
+  assert.deepEqual(Buffer.from(await (await fetch(b.url+'clip.mp4')).arrayBuffer()),payload);
+});
+
+test('a production builder reuses its root across source edits and replaces it for config changes',async t=>{
+  const {app}=await fixture(t);
+  const {buildSite,closeBuilder}=await import('../scripts/site.mjs');
+  const cwd=process.cwd();
+  const files={'package.json':'{"type":"module"}','index.html':'<script type="module" src="./src/app.ts"></script>',
+    'src/app.ts':'console.log("first")',
+    'vite.config.mjs':"export default {define:{ROOT:JSON.stringify(process.cwd())}}"};
+  const build=async text=>{
+    const js={...files,'src/app.ts':'console.log(ROOT,"'+text+'")'};
+    const output=JSON.parse(await buildSite(js,'/site/',false,[],false,'one'));
+    const chunk=Object.values(output).find(part=>part.includes(text));
+    assert(chunk);
+    assert(!chunk.includes('__lpValues'));
+    return chunk.match(/livepage-build-[\w-]+/)[0];
+  };
+  process.chdir(app);
+  try{
+    const before=await build('first');
+    assert.equal(await build('second'),before);
+    files['vite.config.mjs']+='\n// new config';
+    assert.notEqual(await build('third'),before);
+  }finally{process.chdir(cwd);closeBuilder?.()}
+});
+
+test('a monorepo start script uses installed Vite without running its install prefix',async t=>{
+  const {app}=await fixture(t);
+  await writeFile(join(app,'package.json'),JSON.stringify({type:'module',scripts:{start:'pnpm install && vite'}}));
+  const s=await launch(app,['--project']);
+  t.after(s.stop);
+  assert.match(await (await fetch(s.url)).text(),/@vite\/client/);
+});
+
+test('bundled Vite loads dynamic imports through the workspace origin',async t=>{
+  const {app,file}=await fixture(t);
+  await writeFile(file,"import('./chunk').then(m=>document.querySelector('h1').textContent=m.default)");
+  await writeFile(join(app,'src/chunk.ts'),"export default 'Lazy content'");
+  // Some Vite versions omit the configured base in the browser's lazy URL.
+  await writeFile(join(app,'vite.config.mjs'),`export default {plugins:[{
+    name:'origin-probe',configureServer(server){
+      server.middlewares.use((req,res,next)=>req.url==='/site/@vite/lazy?id=sample'
+        ?res.end('forwarded'):next());
+    }
+  }]}`);
+  const worker=await launch(app,['--vite'],{LIVEPAGE_VITE_BUNDLED:'1'});
+  t.after(worker.stop);
+  const chrome=await chromium.launch({channel:'chrome'});
+  t.after(()=>chrome.close());
+  const page=await chrome.newPage();
+  await page.goto(worker.url);
+  await page.frameLocator('iframe[data-livepage]').getByText('Lazy content').waitFor({timeout:12000});
+  const probe=await fetch(new URL('/@vite/lazy?id=sample',worker.url));
+  assert.equal(await probe.text(),'forwarded');
+});
+
+test('a failed Vite startup releases the worker even when project timers survive',async t=>{
+  const {app}=await fixture(t);
+  const child=spawn(process.execPath,[resolve('scripts/vite-dev.mjs'),'--worker'],{cwd:app,env});
+  t.after(()=>child.kill());
+  const exit=once(child,'exit');
+  const files={'index.html':'<h1>App</h1>','vite.config.mjs':"setInterval(()=>{},1000);throw Error('startup failed')"};
+  child.stdin.write(JSON.stringify({files,private:true})+'\n');
+  const [data]=await once(child.stdout,'data',{signal:AbortSignal.timeout(30000)});
+  assert.match(JSON.parse(data).error,/startup failed/);
+  const timeout=setTimeout(()=>child.kill(),4000);
+  try{assert.deepEqual(await exit,[1,null])}finally{clearTimeout(timeout)}
 });

@@ -96,7 +96,7 @@ pub fn ready(id: &str) -> bool {
         .is_ok_and(|target| target.as_deref() == Some(id))
 }
 
-fn enabled() -> bool {
+pub fn enabled() -> bool {
     !env::var("LIVEPAGE_BROWSER_WARM").is_ok_and(|s| s == "0")
 }
 
@@ -127,6 +127,11 @@ pub fn prime(load: impl FnOnce() -> Option<Page>) {
     {
         PRIMED.store(false, Ordering::Relaxed);
     }
+}
+
+// Called only when the last workspace of a pool is released.
+pub fn rearm() {
+    PRIMED.store(false, Ordering::Relaxed);
 }
 
 // A pressure notification interrupts the worker even when it is idle.
@@ -475,8 +480,14 @@ impl Tab {
             && !Arc::ptr_eq(&old.frame, &page.frame)
         {
             if old.frame.entry == page.frame.entry
-                && old.frame.site.is_none()
-                && page.frame.site.is_none()
+                && (old.frame.site.is_none() && page.frame.site.is_none()
+                    || old.frame.vite
+                        && old.frame.dev_port.is_none()
+                        && page
+                            .frame
+                            .site
+                            .as_deref()
+                            .is_some_and(crate::prepared::binding::active))
                 && Arc::ptr_eq(&old.frame.vendor, &page.frame.vendor)
             {
                 patch.push(',');

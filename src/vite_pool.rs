@@ -43,6 +43,7 @@ pub fn delta(base: Option<&Layers>, before: &Overlay, after: &Overlay) -> (Value
 
 pub struct Layers {
     files: Site,
+    objects: Arc<crate::project::objects::Objects>,
     documents: Site,
     pub routes: Vec<String>,
     lower: OnceCell<TempDir>,
@@ -50,7 +51,7 @@ pub struct Layers {
 }
 
 impl Layers {
-    pub fn new(files: Site) -> Self {
+    pub fn new(files: Site, objects: Arc<crate::project::objects::Objects>) -> Self {
         let documents = files
             .iter()
             .filter(|(k, _)| crate::assets::document(k) && !k.starts_with("public/"))
@@ -66,6 +67,7 @@ impl Layers {
             .map(|(k, _)| k.clone())
             .collect();
         Self {
+            objects,
             documents,
             routes,
             files,
@@ -92,6 +94,9 @@ impl Layers {
         let lower = self.lower.get_or_try_init(|| -> Result<_> {
             let dir = tempfile::Builder::new().prefix("lp-layer-").tempdir()?;
             crate::prepared::materialize(dir.path(), &self.files)?;
+            let mut objects = Site::new();
+            self.objects.include(&mut objects, "public/")?;
+            crate::prepared::materialize(dir.path(), &objects)?;
             Ok(dir)
         })?;
         let slot = self
@@ -133,10 +138,13 @@ mod tests {
     use super::*;
     #[test]
     fn overlay_tracks_add_edit_delete_and_reset() {
-        let layer = Layers::new(Site::from([
-            ("src/a.js".into(), "old".to_owned().into()),
-            ("src/b.js".into(), "second".to_owned().into()),
-        ]));
+        let layer = Layers::new(
+            Site::from([
+                ("src/a.js".into(), "old".to_owned().into()),
+                ("src/b.js".into(), "second".to_owned().into()),
+            ]),
+            Arc::default(),
+        );
         let dirty = Overlay::from([
             ("src/a.js".into(), Some("new".to_owned().into())),
             ("src/b.js".into(), None),

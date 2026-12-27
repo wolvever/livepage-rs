@@ -77,3 +77,17 @@ test('on-demand mode skips startup and releases the browser after use',async t=>
   }
   assert.equal((await rpc(a,'preview',{})).inspectorReady,undefined);
 });
+
+test('the next sandbox gets a clean preloaded origin after an inspected lease',async t=>{
+  const admin=await service(t);
+  for(let i=0;i<2;i++){
+    const a=await rpc(admin,'workspaces',{});
+    for(let j=0;!(await rpc(a,'preview',{})).inspectorReady;j++){
+      assert(j<300,'new inspector did not prewarm');
+      await delay(50);
+    }
+    const view=await rpc(a,'preview',{selector:'h1',sandbox:true});
+    assert(['clean','live'].includes(view.text));
+    assert.equal((await request(admin,'DELETE workspaces/'+a.id)).status,204);
+  }
+});

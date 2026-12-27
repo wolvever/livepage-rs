@@ -1,3 +1,4 @@
+pub mod objects;
 mod pack;
 use crate::assets::document;
 use crate::cache::{Cache, Stats, Usage, uses_tailwind};
@@ -56,6 +57,7 @@ pub struct Frame {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViteConfig {
     Project,
+    Prepared,
     Web,
 }
 
@@ -83,6 +85,7 @@ pub struct Project {
     imports_only: bool,
     pub root: PathBuf,
     pub assets: Arc<Site>,
+    pub objects: Arc<objects::Objects>,
     inputs: Arc<Site>,
     configured: bool,
     pub tools: Tools,
@@ -455,6 +458,7 @@ impl Project {
         graph.configure(crate::inputs::aliases(&inputs), assets.keys().cloned());
         Self {
             snapshot_id: None,
+            objects: Arc::default(),
             waiting: false,
             initial_disk: true,
             cached_vite: false,
@@ -482,7 +486,10 @@ impl Project {
             self.site(Backend::Vite)?;
         }
         self.graph.freeze()?;
-        let layers = Arc::new(crate::vite_pool::Layers::new(self.checkout()));
+        let layers = Arc::new(crate::vite_pool::Layers::new(
+            self.checkout(),
+            Arc::clone(&self.objects),
+        ));
         // Viewer-only pools do not pay for an unused server. An operator can
         // reserve one prewarmed worker for the first editor.
         if std::env::var("LIVEPAGE_VITE_WARM").is_ok_and(|v| v == "1")
@@ -687,6 +694,9 @@ impl Project {
                 release.add_assets(&self.tasks())?;
             }
             release.add_assets(&self.assets)?;
+            let mut external = Site::new();
+            self.objects.include(&mut external, "")?;
+            release.add_assets(&external)?;
             Ok(Arc::new(release))
         };
         let build = || {
@@ -740,13 +750,14 @@ impl Project {
     }
 
     pub(crate) fn vite(&self, base: &str, preset: ViteConfig) -> Result<Site> {
-        let files = self.checkout();
+        let mut files = self.checkout();
+        self.objects.include(&mut files, "public/")?;
         let binary = files
             .keys()
             .filter(|p| crate::assets::mime(p).is_some())
             .collect::<Vec<_>>();
         let site: Site = serde_json::from_str(&self.tools.run(
-            json!({"vite":files,"binary":binary,"entry":self.graph.entry,"base":base,"preset":preset==ViteConfig::Web}),
+            json!({"vite":files,"binary":binary,"entry":self.graph.entry,"base":base,"preset":preset==ViteConfig::Web,"preview":preset==ViteConfig::Prepared,"owner":self.host}),
         )?)?;
         ensure!(
             site.contains_key("index.html"),
@@ -872,7 +883,8 @@ impl Project {
             && !self.graph.draft.is_open()
             && let Some(new) = self.graph.draft.text(&name)
             && let Some(page) = frame.site.as_deref()
-            && let Some(next) = crate::prepared::literal(&self.tools, page, &name, &old, &new)
+            && let Some(next) = crate::prepared::binding::patch(page, &name, &old, &new)
+                .or_else(|| crate::prepared::literal(&self.tools, page, &name, &old, &new))
         {
             return self.site(Backend::Prepared(next));
         }

@@ -29,6 +29,21 @@ fn script(root: &Path, choices: &[&str]) -> Result<(Command, String)> {
                 .map(|inner| (alias, inner))
         })
         .unwrap_or((name, script));
+    // A workspace can require files above the app root. If its start
+    // script only installs dependencies and starts Vite, use the installed
+    // binary in place. Never invoke the install or accept extra shell input.
+    let installed = if cfg!(windows) {
+        "node_modules/.bin/vite.cmd"
+    } else {
+        "node_modules/.bin/vite"
+    };
+    let local = choices.contains(&"dev")
+        && matches!(
+            script.trim(),
+            "pnpm install && vite" | "npm install && vite" | "yarn install && vite"
+        )
+        && root.join(installed).is_file();
+    let script = if local { "vite" } else { script };
     // Some starters publish successful no-op scripts in place of a build.
     ensure!(
         script.split_whitespace().next() != Some("echo")
@@ -41,9 +56,14 @@ fn script(root: &Path, choices: &[&str]) -> Result<(Command, String)> {
             .any(|w| matches!(w, "install" | "ci" | "add")),
         "install dependencies first and use a separate dev script"
     );
-    let mut cmd = Command::new("npm");
-    cmd.args(["--offline", "--ignore-scripts", "run", name])
-        .current_dir(root)
+    let mut cmd = if local {
+        Command::new(root.join(installed))
+    } else {
+        let mut npm = Command::new("npm");
+        npm.args(["--offline", "--ignore-scripts", "run", name]);
+        npm
+    };
+    cmd.current_dir(root)
         .env_remove("LIVEPAGE_TOKEN")
         .env_remove("LIVEPAGE_URL")
         .env("BROWSER", "none")
@@ -114,7 +134,7 @@ fn ready(addr: SocketAddr) -> io::Result<bool> {
     stream.set_read_timeout(Some(Duration::from_secs(1)))?;
     write!(
         stream,
-        "OPTIONS * HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+        "OPTIONS / HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
     )?;
     let mut prefix = [0; 5];
     stream.read_exact(&mut prefix)?;
@@ -153,7 +173,9 @@ pub fn dev(root: &Path, port: u16, format: Format) -> Result<()> {
         cli,
         "vite" | "nuxt" | "next" | "astro" | "vitepress" | "vue-cli-service" | "ng" | "webpack"
     ) {
-        cmd.arg("--");
+        if cmd.get_program() == "npm" {
+            cmd.arg("--");
+        }
         if fixed.is_none() {
             cmd.arg("--port").arg(addr.port().to_string());
         }

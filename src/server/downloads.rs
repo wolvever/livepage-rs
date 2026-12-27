@@ -28,7 +28,15 @@ pub(super) fn content(name: &str) -> &'static str {
         .unwrap_or("application/octet-stream")
 }
 
-pub(super) fn asset(app: &App, name: &str) -> Response {
+pub(super) async fn asset(app: &App, name: &str) -> Response {
+    if app.objects.contains(name) {
+        let objects = Arc::clone(&app.objects);
+        let key = name.to_owned();
+        return match tokio::task::spawn_blocking(move || objects.get(&key)).await {
+            Ok(Ok(bytes)) => ([(header::CONTENT_TYPE, content(name))], bytes).into_response(),
+            _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        };
+    }
     if let Some(data) = app.assets.get(name)
         && let Ok(bytes) = crate::assets::bytes(name, data)
     {
@@ -63,7 +71,7 @@ pub(super) async fn site_file(
         )
         .await;
     }
-    let frame = app.latest.borrow();
+    let frame = app.latest.borrow().clone();
     let name = if !name.contains('.')
         && !name.starts_with("api/")
         && headers.get("sec-fetch-dest").is_some_and(|v| v == "iframe")
@@ -107,7 +115,7 @@ pub(super) async fn site_file(
             return (cache, [(header::CONTENT_TYPE, mime)], bytes).into_response();
         }
     }
-    asset(&app, &name)
+    asset(&app, &name).await
 }
 
 pub(super) async fn review(

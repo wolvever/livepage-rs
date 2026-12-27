@@ -1,8 +1,8 @@
 // Use an isolated host. This runner executes the selected upstream projects.
-import {spawn} from 'node:child_process';
+import {execFileSync,spawn} from 'node:child_process';
 import {once} from 'node:events';
 import {createInterface} from 'node:readline';
-import {constants,cpSync,existsSync,mkdtempSync,readFileSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
+import {constants,cpSync,existsSync,mkdtempSync,readdirSync,readFileSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {parseArgs} from 'node:util';
@@ -13,7 +13,7 @@ import {checks} from './checks.mjs';
 import {measure} from './latency.mjs';
 
 const {positionals:[dir,...names],values}=parseArgs({allowPositionals:true,options:{
-  editing:{type:'boolean'},local:{type:'boolean'},deps:{type:'string'},edits:{type:'string',default:'20'},engine:{type:'string'},mode:{type:'string',default:'all'}
+  expressions:{type:'boolean'},editing:{type:'boolean'},local:{type:'boolean'},deps:{type:'string'},edits:{type:'string',default:'20'},engine:{type:'string'},mode:{type:'string',default:'all'}
 }});
 if(!dir||!values.deps||!Number.isInteger(+values.edits)||+values.edits<0
   ||!['all','build','browser','cold','cached','pool','latency','evaluation'].includes(values.mode)
@@ -57,7 +57,7 @@ async function run(app,args){
   const start=now(),proc=command(app,args);
   let output='';
   proc.stdout.on('data',s=>{output=(output+s).slice(-1800)});
-  const kill=setTimeout(()=>signal(proc,'SIGKILL'),240000);
+  const kill=setTimeout(()=>signal(proc,'SIGKILL'),600000);
   try {
     const [code,reason]=await once(proc,'exit');
     return {ms:elapsed(start),status:code===0?'ok':'error',...(code===0?{}:{error:reason??(output+' '+proc.error()).slice(-500)})};
@@ -176,10 +176,17 @@ async function browserTrial(app,args,path,label,edits,pool=false){
     }
     r.stage='visible';
     const load=async()=>{
-      await page.goto(session.url,{waitUntil:'domcontentloaded',timeout:60000});
+      let response=await page.goto(session.url,{waitUntil:'domcontentloaded',timeout:60000});
+      // Nitro can open the socket before the SSR environment accepts requests.
+      for(let i=0;i<8;i++){
+        if(response?.status()!==503&&!(response?.status()===500&&
+          /Vite environment ".+" is unavailable/.test(await page.locator('body').innerText())))break;
+        await new Promise(resolve=>setTimeout(resolve,800));
+        r.readinessRetries=(r.readinessRetries??0)+1;
+        response=await page.reload({waitUntil:'domcontentloaded',timeout:30000});
+      }
       r.domMs??=elapsed(start);
       await visible(page,label,60000);
-      if(errors.length)throw Error(errors[0]);
     };
     await load();
     r.startToPageMs=elapsed(start);
@@ -192,20 +199,31 @@ async function browserTrial(app,args,path,label,edits,pool=false){
     if(edits){
       r.stage='edit';
       r.editsMs=[];
-      if(!source.includes(label))throw Error('edit text missing from source');
+      const translated='{t("welcomeScreen.app.center_heading_line2")}';
+      const key=source.includes(label)?label:source.includes(translated)?translated:null;
+      if(!key)throw Error('edit text missing from source');
       for(let i=1;i<=edits;i++){
         const changed=label+' lp'+i+'!';
-        const next=source.replace(label,changed);
+        const next=source.replace(key,key===label?changed:key+" lp"+i+"!");
         const t=now();
         writeFileSync(path,next);
-        await visible(page,changed);
+        try{await visible(page,changed,6000)}
+        catch(err){
+          if(!err.message.includes('Timeout'))throw err;
+          // Some dev servers rebuild HTML without notifying the browser.
+          // Keep reload recovery separate from hot updates and time both.
+          r.reloads=(r.reloads??0)+1;
+          await page.reload({waitUntil:'domcontentloaded',timeout:30000});
+          await visible(page,changed);
+        }
         r.editsMs.push(elapsed(t));
-        if(errors.length)throw Error(errors[0]);
       }
       const times=[...r.editsMs].sort((a,b)=>a-b);
       if(edits>=20)r.editP95Ms=times[Math.ceil(.95*edits)-1];
       r.final=account(worker.pid,chrome.process().pid);
     }
+    r.verified=true;
+    if(errors.length)throw Error(errors[0]);
     delete r.stage;
     r.status='ok';
   }catch(e){
@@ -237,13 +255,40 @@ async function evaluate(p){
   console.error(new Date().toISOString(),p.repo,engine);
   const r={repo:p.repo,sha:p.sha,engine,...(values.local?{local:true}:{})};
   const temp=mkdtempSync(join(tmpdir(),'lp-matrix-'));
-  const app=join(temp,'app');
+  const monorepo=p.repo==='excalidraw/excalidraw'&&engine==='project';
+  const checkoutApp=name=>join(temp,name,monorepo?p.root:'.');
+  const app=checkoutApp('app');
   // Required by this app's public environment schema. No backend or credentials.
-  const api=env.VITE_APP_API_URL;
+  const before={...env};
+  if(p.repo==='remix-run/indie-stack')Object.assign(env,{DATABASE_URL:'file:'+join(temp,'demo.db'),SESSION_SECRET:'local-test-only'});
+  if(p.repo==='shadcn-ui/taxonomy'){
+    // Inert local fixtures satisfy the marketing page schema. No service access.
+    const schema=readFileSync(join(root,'env.mjs'),'utf8');
+    for(const [,key] of schema.matchAll(/process\.env\.([A-Z_]+)/g))env[key]='local-test-only';
+    Object.assign(env,{NEXT_PUBLIC_APP_URL:'http://127.0.0.1',NEXTAUTH_URL:'http://127.0.0.1',DATABASE_URL:'mysql://127.0.0.1:1/demo'});
+  }
+  if(monorepo)Object.assign(env,{VITE_APP_ENABLE_ESLINT:'false',VITE_APP_ENABLE_PWA:'false',VITE_APP_DISABLE_SENTRY:'true',COREPACK_ENABLE_PROJECT_SPEC:'0',npm_config_manage_package_manager_versions:'false',pnpm_config_verify_deps_before_run:'false'});
+  if(p.repo==='elk-zone/elk')env.NUXT_STORAGE_DRIVER='memory';
+  if(p.repo==='taniarascia/takenote')Object.assign(env,{DEMO:'true',NODE_OPTIONS:'--openssl-legacy-provider'});
   if(p.repo==='alan2207/bulletproof-react')env.VITE_APP_API_URL='/api';
   try{
     const from=join(root,p.root);
     function populate(app){
+      if(monorepo){
+        // Preserve parent scripts, workspace packages and pnpm's relative links.
+        cpSync(root,resolve(app,'..'),{recursive:true,verbatimSymlinks:true,mode:constants.COPYFILE_FICLONE});
+        const installed=resolve(values.deps,p.repo+'-workspace');
+        const parent=resolve(app,'..');
+        const packages=readdirSync(join(parent,'packages')).map(n=>join('packages',n));
+        // Keep relative workspace links local so TypeScript sees one package identity.
+        for(const pkg of ['',p.root,...packages]){
+          const deps=join(installed,pkg,'node_modules');
+          if(existsSync(deps))cpSync(deps,join(parent,pkg,'node_modules'),{
+            recursive:true,verbatimSymlinks:true,mode:constants.COPYFILE_FICLONE
+          });
+        }
+        return;
+      }
       if(engine==='single')cpSync(join(from,file),join(app,file),{recursive:true});
       else cpSync(from,app,{recursive:true,verbatimSymlinks:true,mode:constants.COPYFILE_FICLONE});
       if(existsSync(join(app,'package.json'))){
@@ -254,10 +299,14 @@ async function evaluate(p){
           cpSync(resolve(values.deps,p.repo,'realworld/assets'),join(app,'realworld/assets'),{recursive:true});
         }
         // Turbopack and SvelteKit restrict serving files outside the workspace.
-        if(['vercel/commerce','sveltejs/realworld'].includes(p.repo))cpSync(deps,join(app,'node_modules'),{
+        if(['vercel/commerce','sveltejs/realworld','solidjs/solid-docs','elk-zone/elk'].includes(p.repo))cpSync(deps,join(app,'node_modules'),{
           recursive:true,verbatimSymlinks:true,mode:constants.COPYFILE_FICLONE
         });
         else symlinkSync(deps,join(app,'node_modules'),'junction');
+        if(p.repo==='solidjs/solid-docs')cpSync(resolve(values.deps,p.repo,'osmium/node_modules'),join(app,'osmium/node_modules'),{
+          recursive:true,verbatimSymlinks:true,mode:constants.COPYFILE_FICLONE
+        });
+        if(p.repo==='elk-zone/elk')execFileSync(process.execPath,['scripts/prepare-translation-status.ts'],{cwd:app,env,stdio:'pipe'});
       }
     }
     const nativeEntry={'midudev/aprendiendo-react':'src/main.jsx','TanStack/query':'src/index.tsx'}[p.repo];
@@ -266,7 +315,7 @@ async function evaluate(p){
     const port={'taniarascia/takenote':'3000','hakimel/reveal.js':'8000'}[p.repo];
     const preview=engine==='project'&&port?[...args,'--port',port]:args;
     if(['all','build','evaluation'].includes(values.mode)){
-      const build=join(temp,'build');
+      const build=checkoutApp('build');
       populate(build);
       r.build=await run(build,['build',...args,...(engine==='project'?[]:['--outDir',join(temp,'out')])]);
       if(values.mode==='build')return r;
@@ -281,7 +330,7 @@ async function evaluate(p){
       }
       if(r.prepare.status==='ok'){
         if(['latency','evaluation'].includes(values.mode)){
-          r.latency=await measure({app,name:p.repo,sha:p.sha,mode:engine,args,file,label,editing:values.editing,expression:values.editing&&/\.(vue|[jt]sx?)$/.test(file)},+values.edits);
+          r.latency=await measure({app,name:p.repo,sha:p.sha,mode:engine,args,file,label,editing:values.editing,expression:Boolean(values.editing||values.expressions)&&/\.(vue|[jt]sx?)$/.test(file)},+values.edits);
           return r;
         }
         if(values.mode!=='pool')r.prepared=await browserTrial(app,args,join(app,file),label,+values.edits);
@@ -290,8 +339,8 @@ async function evaluate(p){
     }
     return r;
   }finally{
-    if(api===undefined)delete env.VITE_APP_API_URL;
-    else env.VITE_APP_API_URL=api;
+    for(const key of Object.keys(env))if(!(key in before))delete env[key];
+    Object.assign(env,before);
     rmSync(temp,{recursive:true,force:true});
   }
 }

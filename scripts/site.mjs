@@ -28,30 +28,78 @@ function webPreset(project,files){
   return plugins;
 }
 
-export async function buildSite(files,base='./',preset=false,binary=[]) {
+// The tool worker serializes builds and expires after an idle burst. Hold at
+// most one production context. No development hooks are added to releases.
+let active;
+export function closeBuilder(){
+  const prior=active;
+  active=undefined;
+  prior?.close();
+}
+
+function changes(previous,next){
+  if(Object.keys(previous).length!==Object.keys(next).length)return;
+  const edits=Object.create(null);
+  for(const [name,data] of Object.entries(next)){
+    if(previous[name]===data)continue;
+    if(!Object.hasOwn(previous,name)||!/^src\/.*\.(?:[jt]sx?|vue)$/.test(name))return;
+    edits[name]=data;
+  }
+  return edits;
+}
+
+export async function buildSite(files,base='./',preset=false,binary=[],preview=false,owner) {
   const project=createRequire(resolve('package.json'));
-  const {build}=await projectVite(project);
-  return snapshot(files,binary,async root=>{
+  const {build,createBuilder}=await projectVite(project);
+  const reuse=owner&&!preview&&!preset&&createBuilder&&process.env.LIVEPAGE_BUILD_REUSE!=='0';
+  const edits=reuse&&active?.owner===owner&&active.base===base&&changes(active.files,files);
+  if(edits){
+    const cwd=process.cwd();
+    try{
+      active.sync(edits,binary);
+      process.chdir(active.root);
+      const output=await active.compile();
+      active.files=files;
+      return output;
+    }catch(error){
+      process.chdir(cwd);
+      closeBuilder();
+      throw error;
+    }finally{process.chdir(cwd)}
+  }
+  closeBuilder();
+  const context=reuse?{owner,base,files}:undefined;
+  const output=await snapshot(files,binary,async root=>{
     const input=Object.keys(files).filter(name=>!name.includes('/')&&name.endsWith('.html'));
-    const results=await build({
+    const config={
       root,base,logLevel:'silent',
       ...(preset?{configFile:false,resolve:{alias:{'@':resolve('src')}}}:{}),
       build:{
         ...(preset?{target:'es2022',...(input.length>1?{rollupOptions:{input}}:{})}:{}),
         write:false,copyPublicDir:false,assetsInlineLimit:()=>true
       },
-      plugins:preset?webPreset(project,files):[],
-    });
-    const output={};
-    for(const result of [results].flat())for(const file of result.output){
-      if(file.fileName.endsWith('.map'))continue;
-      // Some project builds emit fonts and images despite the inline limit.
-      // Match the binary representation used by checkout assets and ZIP export.
-      if(file.type==='chunk')output[file.fileName]=file.code;
-      else if(/\.(?:html?|txt|xml|webmanifest|json|csv|css|svg|m?js)$/.test(file.fileName))
-        output[file.fileName]=typeof file.source==='string'?file.source:new TextDecoder('utf-8',{fatal:true}).decode(file.source);
-      else output[file.fileName]=Buffer.from(file.source).toString('base64');
-    }
-    return JSON.stringify(output);
-  });
+      plugins:preset?webPreset(project,files):preview?[(await import('./bindings.mjs')).bindings(root,files,project)]:[],
+    };
+    if(!context)return collect(await build(config));
+    const builder=await createBuilder(config,true);
+    const environment=Object.values(builder.environments)[0];
+    context.compile=async()=>collect(await builder.build(environment));
+    return context.compile();
+  },undefined,undefined,context);
+  active=context;
+  return output;
+}
+
+function collect(results){
+  const output={};
+  for(const result of [results].flat())for(const file of result.output){
+    if(file.fileName.endsWith('.map'))continue;
+    // Some project builds emit fonts and images despite the inline limit.
+    // Match the binary representation used by checkout assets and ZIP export.
+    if(file.type==='chunk')output[file.fileName]=file.code;
+    else if(/\.(?:html?|txt|xml|webmanifest|json|csv|css|svg|m?js)$/.test(file.fileName))
+      output[file.fileName]=typeof file.source==='string'?file.source:new TextDecoder('utf-8',{fatal:true}).decode(file.source);
+    else output[file.fileName]=Buffer.from(file.source).toString('base64');
+  }
+  return JSON.stringify(output);
 }

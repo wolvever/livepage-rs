@@ -550,8 +550,9 @@ async fn source_archive(Extension(app): Extension<Shared>) -> Response {
             .lock()
             .map_err(|_| anyhow!("project unavailable"))?;
         anyhow::ensure!(w.saved == w.project.graph.draft.revision, "unsaved draft");
-        let sources = w.project.checkout();
+        let mut sources = w.project.checkout();
         drop(w);
+        app.objects.include(&mut sources, "public/")?;
         Release::zip(&sources)
     })
     .await;

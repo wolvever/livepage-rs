@@ -5,7 +5,7 @@ import {createHash} from 'node:crypto';
 import {dirname,join,resolve,sep} from 'node:path';
 import {tmpdir} from 'node:os';
 
-export async function snapshot(files,binary,run,mount,overlay){
+export async function snapshot(files,binary,run,mount,overlay,retain){
   const original=process.cwd();
   const root=overlay?join(overlay.slot,'app'):mount?realpathSync(mount):mkdtempSync(join(tmpdir(),'livepage-build-'));
   const cleanup=()=>{if(!mount)rmSync(root,{recursive:true,force:true})};
@@ -47,9 +47,11 @@ export async function snapshot(files,binary,run,mount,overlay){
     sync(changes,binary,!mount&&!overlay);
     symlinkSync(join(original,'node_modules'),join(root,'node_modules'),'junction');
     process.chdir(root);
-    return await run(root,sync);
+    const result=await run(root,sync);
+    if(retain)Object.assign(retain,{root,sync,close(){process.off('exit',cleanup);cleanup()}});
+    return result;
   }finally{
-    process.off('exit',cleanup);
-    try{process.chdir(original)}finally{cleanup()}
+    process.chdir(original);
+    if(!retain?.close){process.off('exit',cleanup);cleanup()}
   }
 }

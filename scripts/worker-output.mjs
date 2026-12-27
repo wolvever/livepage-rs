@@ -4,4 +4,4 @@ const write=process.stdout.write.bind(process.stdout);
 if(process.argv[2]==='--worker'){
   process.stdout.write=process.stderr.write.bind(process.stderr);
 }
-export const respond=value=>write(JSON.stringify(value)+'\n');
+export const respond=(value,done)=>write(JSON.stringify(value)+'\n',done);

@@ -53,6 +53,16 @@ export async function measure({app,name,sha,mode,args=[],file,label,editing=fals
       route.fulfill({headers:{'access-control-allow-origin':'*'},json:{full_name:'TanStack/query',description:'Query',subscribers_count:1,stargazers_count:2,forks_count:3}}));
     if(name==='gothinkster/react-redux-realworld-example-app')await page.route('**/api/**',route=>
       route.fulfill({headers:{'access-control-allow-origin':'*'},json:{articles:[],articlesCount:0,tags:[]}}));
+    if(name==='louislam/uptime-kuma'){
+      await page.route('**/api/entry-page',route=>route.fulfill({json:{type:'setup-database'}}));
+      await page.route('**/setup-database-info',route=>route.fulfill({json:{needSetup:true}}));
+    }
+    if(name==='usememos/memos')await page.route('**/memos.api.*/*',route=>{
+      const url=new URL(route.request().url());
+      if(url.pathname.endsWith('/RefreshToken'))return route.fulfill({status:401,json:{code:'unauthenticated',message:'No session'}});
+      // Anonymous instance with public reading enabled and no feed items.
+      return route.fulfill({contentType:'application/proto',body:Buffer.from(url.pathname.endsWith('/GetInstanceProfile')?[40,2]:[])});
+    });
     if(setup)await setup(page);
     page.on('pageerror',e=>errors.push(e.message.slice(0,140)));
     page.on('console',m=>{if(m.type()==='error')r.console=m.text().slice(0,140)});
@@ -78,6 +88,9 @@ export async function measure({app,name,sha,mode,args=[],file,label,editing=fals
     if(!admin.url)throw Error(admin.error??'no pool URL');
     r.readyMs=ms(start);
     const sample=()=>account(child.pid,chrome.process().pid);
+    const cdp=await page.context().newCDPSession(page);
+    r.retained=[];
+    r.bundled=env.LIVEPAGE_VITE_BUNDLED==='1';
     const source=readFileSync(join(app,file),'utf8');
     for(let i=0;i<=count;i++){
       const record={};
@@ -99,6 +112,7 @@ export async function measure({app,name,sha,mode,args=[],file,label,editing=fals
       record.dom=ms(begin);
       await visible(page,label,editing?45000:12000);
       record.start=ms(begin);
+      if(name==='louislam/uptime-kuma'&&await page.evaluate(()=>document.querySelector('iframe[data-livepage]')?.contentDocument.body.innerText.includes('Page Not Found')))throw Error('unexpected 404 route');
       if(errors.length)throw Error(errors[0]);
       if(i===0){
         r.initial=sample();
@@ -111,7 +125,8 @@ export async function measure({app,name,sha,mode,args=[],file,label,editing=fals
         });
       }
       r.stage='edit';
-      if(!source.includes(label))throw Error('label missing in source');
+      const translated=name==='usememos/memos'?'currentUser ? accountLabel : t("common.sign-in-to-memos")':null;
+      if(!source.includes(translated??label))throw Error('label missing in source');
       const next=label+' lp'+i+'!';
       // Evaluate new code in the application. The edit cannot use the
       // prepared static child-text shortcut.
@@ -124,19 +139,25 @@ export async function measure({app,name,sha,mode,args=[],file,label,editing=fals
           replacement=quote+' + ('+code+') + '+quote;
         }else replacement='{'+code+'}';
       }
-      const changes={[file]:source.replace(label,replacement)};
+      const changes={[file]:translated?source.replace(translated,'('+translated+') + " lp" + Math.floor('+i+'.9) + "!"'):source.replace(label,replacement)};
       navigations=0;
       const t=now();
       const saved=await request(workspace,'editor/draft',{base:0,changes});
       const result=await saved.json();
       record.save=ms(t);
       if(!saved.ok||result.savedRevision!==1)throw Error(result.error??'edit did not persist');
-      await visible(page,next);
+      await visible(page,next,i===0?60000:12000);
       record.edit=ms(t);
       record.navigations=navigations;
       if(errors.length)throw Error(errors[0]);
       if(i===0)r.edited=sample();
       if(i===count)r.final=sample();
+      if(i===0||i===count||i%10===0){
+        const {usedSize}=await cdp.send('Runtime.getHeapUsage');
+        const {documents,nodes,jsEventListeners}=await cdp.send('Memory.getDOMCounters');
+        const stats=i===0?r.edited:i===count?r.final:sample();
+        r.retained.push({i,usedSize,documents,nodes,jsEventListeners,...stats});
+      }
       const close=now();
       const deleted=await request(admin,'DELETE workspaces/'+workspace.id);
       record.close=ms(close);
