@@ -224,6 +224,12 @@ impl Draft {
         })
     }
 
+    // Include tombstones. Enumerating the inherited template on each save
+    // would make a one-file edit proportional to the checkout size.
+    pub fn local_names(&self) -> impl Iterator<Item = &str> {
+        self.files.keys().map(String::as_str)
+    }
+
     pub fn template_text(&self, path: &str) -> Option<&str> {
         Some(self.base.get(path)?.as_ref()?.text.as_str())
     }

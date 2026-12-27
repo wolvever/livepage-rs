@@ -13,10 +13,10 @@ import {checks} from './checks.mjs';
 import {measure} from './latency.mjs';
 
 const {positionals:[dir,...names],values}=parseArgs({allowPositionals:true,options:{
-  local:{type:'boolean'},deps:{type:'string'},edits:{type:'string',default:'20'},engine:{type:'string'},mode:{type:'string',default:'all'}
+  editing:{type:'boolean'},local:{type:'boolean'},deps:{type:'string'},edits:{type:'string',default:'20'},engine:{type:'string'},mode:{type:'string',default:'all'}
 }});
 if(!dir||!values.deps||!Number.isInteger(+values.edits)||+values.edits<0
-  ||!['all','build','browser','cold','cached','pool','latency'].includes(values.mode)
+  ||!['all','build','browser','cold','cached','pool','latency','evaluation'].includes(values.mode)
   ||(values.engine&&!['native','vite','project','single'].includes(values.engine)))throw Error('matrix.mjs CORPUS [owner/repo ...] --deps DIR');
 const bin=resolve(process.env.CARGO_TARGET_DIR??'target','release/livepage');
 const now=()=>performance.now();
@@ -136,8 +136,13 @@ async function browserTrial(app,args,path,label,edits,pool=false){
     r.stage='start';
     const start=now();
     worker=command(app,pool?['serve','--template',...args]:['dev',...args],r.stages);
+    // Keep a live process sample even if the framework exits before listening.
+    const pending=setTimeout(()=>{
+      if(worker.exitCode===null)try{r.pending=account(worker.pid,chrome.process().pid)}catch{}
+    },3000).unref();
     const [line]=await Promise.race([once(createInterface({input:worker.stdout}),'line',{signal:AbortSignal.timeout(95000)}),
       once(worker,'exit').then(()=>{throw Error(worker.error()||'server exited')})]);
+    clearTimeout(pending);
     const result=JSON.parse(line);
     let session=result[0]??result;
     if(session.error||session.waiting)throw Error(session.error||'no entry');
@@ -198,7 +203,7 @@ async function browserTrial(app,args,path,label,edits,pool=false){
         if(errors.length)throw Error(errors[0]);
       }
       const times=[...r.editsMs].sort((a,b)=>a-b);
-      r.editP95Ms=times[Math.ceil(.95*edits)-1];
+      if(edits>=20)r.editP95Ms=times[Math.ceil(.95*edits)-1];
       r.final=account(worker.pid,chrome.process().pid);
     }
     delete r.stage;
@@ -255,11 +260,12 @@ async function evaluate(p){
         else symlinkSync(deps,join(app,'node_modules'),'junction');
       }
     }
-    const args=engine==='project'?['--project']:engine==='vite'?['--vite']:engine==='single'?['--entry',file]:[];
+    const nativeEntry={'midudev/aprendiendo-react':'src/main.jsx','TanStack/query':'src/index.tsx'}[p.repo];
+    const args=engine==='project'?['--project']:engine==='vite'?['--vite']:engine==='single'?['--entry',file]:nativeEntry?['--entry',nativeEntry]:[];
     // These upstream configs set a fixed port outside package.json.
     const port={'taniarascia/takenote':'3000','hakimel/reveal.js':'8000'}[p.repo];
     const preview=engine==='project'&&port?[...args,'--port',port]:args;
-    if(['all','build'].includes(values.mode)){
+    if(['all','build','evaluation'].includes(values.mode)){
       const build=join(temp,'build');
       populate(build);
       r.build=await run(build,['build',...args,...(engine==='project'?[]:['--outDir',join(temp,'out')])]);
@@ -267,12 +273,15 @@ async function evaluate(p){
     }
     if(values.mode==='latency'&&engine==='project')return {...r,skipped:'no template pool for project scripts'};
     populate(app);
-    if(!['latency','cached','pool'].includes(values.mode))r.cold=await browserTrial(app,preview,join(app,file),label,+values.edits);
+    if((values.mode==='evaluation'&&engine==='project')||!['evaluation','latency','cached','pool'].includes(values.mode))r.cold=await browserTrial(app,preview,join(app,file),label,+values.edits);
     if(engine!=='project'&&values.mode!=='cold'){
       r.prepare=await run(app,['serve','--prepare',...args]);
+      if(r.prepare.status!=='ok'&&values.mode==='evaluation'){
+        r.cold=await browserTrial(app,preview,join(app,file),label,1);
+      }
       if(r.prepare.status==='ok'){
-        if(values.mode==='latency'){
-          r.latency=await measure({app,name:p.repo,sha:p.sha,mode:engine,args,file,label},+values.edits);
+        if(['latency','evaluation'].includes(values.mode)){
+          r.latency=await measure({app,name:p.repo,sha:p.sha,mode:engine,args,file,label,editing:values.editing,expression:values.editing&&/\.(vue|[jt]sx?)$/.test(file)},+values.edits);
           return r;
         }
         if(values.mode!=='pool')r.prepared=await browserTrial(app,args,join(app,file),label,+values.edits);

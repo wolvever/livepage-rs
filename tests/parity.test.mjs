@@ -180,7 +180,8 @@ test('local Vite dev runs project transforms, preserves live state on HMR, and b
   const child=spawn(bin,['dev',root,'--vite','--json'],{stdio:['ignore','pipe','inherit'],env:{...process.env,LIVEPAGE_BROWSER_WARM:'0'}});
   t.after(async()=>{
     if(child.exitCode===null){const done=once(child,'exit');child.kill();await done}
-    await rm(root,{recursive:true,force:true});
+    // Node flushes the compile cache while the worker exits.
+    await rm(root,{recursive:true,force:true,maxRetries:5});
   });
   const [server]=JSON.parse((await once(child.stdout,'data',{signal:AbortSignal.timeout(30000)}))[0]);
   assert(!server.error,server.error);

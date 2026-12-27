@@ -61,7 +61,9 @@ pub fn open(project: &Project, storage: Storage) -> Result<Database> {
         } else {
             project.graph.entry.as_bytes()
         });
-    if pool {
+    if let Some(id) = project.snapshot_id {
+        hash.update(&id);
+    } else if pool {
         for name in project.graph.draft.names() {
             hash.update(name.as_bytes()).update(&[0]);
             hash.update(

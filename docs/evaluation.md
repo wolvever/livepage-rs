@@ -13,7 +13,7 @@ node bench/matrix.mjs "$CORPUS" --deps "$DEPS" --edits 5 > matrix.ndjson
 node bench/matrix.mjs "$CORPUS" antfu/vitesse-lite --deps "$DEPS" --local --edits 20
 ```
 
-Set up each app as described below. The [selected checks](../bench/checks.mjs) identify a visible label and a real source file. Use the project root from the manifest, including its associated workspace for monorepos. The runner makes independent build and preview directories. For Angular, copy the pinned submodule [assets](https://github.com/realworld-apps/realworld/tree/4248dbe042138a357578c15a655a38c12abba353/assets) into `$DEPS/gothinkster/angular-realworld-example-app/realworld/assets`. Supply Node 26 for Uptime Kuma. To run a subset, give the repository names after the corpus path. Use `--mode build`, `--mode browser`, `--mode cold`, `--mode cached` or `--mode pool` to isolate a stage. Use `--engine project` to compare a framework command. The default follows the per-app choice. The native selection uses normal discovery.
+Set up each app as described below. The [selected checks](../bench/checks.mjs) identify a visible label and a real source file. Use the project root from the manifest, including its associated workspace for monorepos. The runner makes independent build and preview directories. For Angular, copy the pinned submodule [assets](https://github.com/realworld-apps/realworld/tree/4248dbe042138a357578c15a655a38c12abba353/assets) into `$DEPS/gothinkster/angular-realworld-example-app/realworld/assets`. Supply Node 26 for Uptime Kuma. To run a subset, give the repository names after the corpus path. Use `--mode build`, `--mode browser`, `--mode cold`, `--mode cached` or `--mode pool` to isolate a stage. Use `--engine project` to compare a framework command. The default follows the per-app choice. Native React cases with Vite installed select the native entry explicitly.
 
 For self-contained apps, `--local` uses an unavailable loopback proxy for external requests. This keeps Chrome HTTP caching active. The standard run intercepts requests so it can supply fixed API responses, which disables the browser HTTP cache. See [measurement details and limitations](matrix.md).
 
@@ -26,6 +26,15 @@ node bench/matrix.mjs "$CORPUS" --deps "$DEPS" --mode latency --edits 20
 This mode runs the native and Vite template cases. Use the normal matrix for projects that own their development process. The runner starts one Chrome instance per app and disables the internal inspector. It creates a new workspace and origin for each trial. It reports the first trial separately and computes nearest-rank p50 and p95 only for at least 20 more completed samples. Each edit posts the full changed file at revision zero and checks that revision one was saved. A real application label must stay visible across animation frames. The startup clock includes workspace allocation and navigation. The edit clock includes the request, save and visible result. Preparation, Chrome launch and the service startup are outside both clocks.
 
 `initial`, `edited` and `final` are point samples of the server and Chrome process trees. CPU is cumulative for processes alive at the sample. A worker that exited earlier is absent. Total memory uses physical footprint on macOS and summed RSS elsewhere. These values do not measure peak memory. The browser uses a local proxy to block external traffic. Two API-dependent examples use fixed responses. A text edit does not establish the cost of a new import, changed component logic or a rebuild.
+
+Add `--editing` to start a private Vite development session at workspace creation. This counts worker startup, configuration and loading the development app in the open time. A workspace creation retry after HTTP 503 also counts. For JavaScript, TypeScript, JSX and Vue pool cases this option inserts a computed expression in the source. HTML and JSON cases change content. The harness records frame navigations for each edit, workspace close time and counts of Vite server starts and resets. A normal prepared preview and a live editing session have different startup costs.
+
+To combine build checks, cached workspace trials and direct edits in framework projects, run the full evaluation. A failed preparation triggers a development launch for diagnostic and resource data.
+
+```sh
+node bench/matrix.mjs "$CORPUS" --deps "$DEPS" --mode evaluation --edits 20
+node bench/matrix.mjs "$CORPUS" antfu/vitesse-lite --deps "$DEPS" --mode latency --edits 20 --editing
+```
 
 ## Reproduce
 

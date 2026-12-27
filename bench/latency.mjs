@@ -14,9 +14,9 @@ const ms=t=>+(now()-t).toFixed(1);
 const percentile=(list,p)=>[...list].sort((a,b)=>a-b)[Math.ceil(p*list.length)-1];
 const bin=resolve(process.env.CARGO_TARGET_DIR??'target','release/livepage');
 
-async function visible(page,label){
-  const result=await page.evaluate(async text=>{
-    const deadline=performance.now()+12000;
+async function visible(page,label,timeout=12000){
+  const result=await page.evaluate(async ([text,timeout])=>{
+    const deadline=performance.now()+timeout;
     const frame=()=>new Promise(resolve=>requestAnimationFrame(resolve));
     const matches=()=>{
       const doc=document.querySelector('iframe[data-livepage]')?.contentDocument??document;
@@ -29,7 +29,7 @@ async function visible(page,label){
       if(matches())return true;
     }while(performance.now()<deadline);
     return false;
-  },label);
+  },[label,timeout]);
   if(!result)throw Error('Expected visible text was absent after paint');
 }
 
@@ -39,8 +39,8 @@ function account(...pids){
   return {server,browser,totalMiB:+(server[field]+browser[field]).toFixed(1),cpuMs:server.cpuMs+browser.cpuMs};
 }
 
-export async function measure({app,name,sha,mode,args=[],file,label},count=20,setup){
-  const r={name,sha,mode,samples:[],stages:{}};
+export async function measure({app,name,sha,mode,args=[],file,label,editing=false,expression=false},count=20,setup){
+  const r={name,sha,mode,editing,expression,serverStarts:0,resets:0,samples:[],stages:{}};
   let chrome,client,child,page,log='';
   const errors=[];
   try{
@@ -56,6 +56,8 @@ export async function measure({app,name,sha,mode,args=[],file,label},count=20,se
     if(setup)await setup(page);
     page.on('pageerror',e=>errors.push(e.message.slice(0,140)));
     page.on('console',m=>{if(m.type()==='error')r.console=m.text().slice(0,140)});
+    let navigations=0;
+    page.on('framenavigated',()=>navigations++);
     r.stage='start';
     const env={...process.env,LIVEPAGE_PROFILE:'1',LIVEPAGE_BROWSER_WARM:'0'};
     delete env.LIVEPAGE_TOKEN;
@@ -63,7 +65,10 @@ export async function measure({app,name,sha,mode,args=[],file,label},count=20,se
     const start=now();
     child=spawn(bin,['serve','--template',...args,'--json'],{cwd:app,env,stdio:['ignore','pipe','pipe'],detached:true});
     createInterface({input:child.stderr}).on('line',line=>{
-      const match=/^livepage ([a-z-]+) ([0-9.]+) ms$/.exec(line);
+      const match=/^livepage ([a-z0-9-]+) ([0-9.]+) ms$/.exec(line);
+      if(match?.[1]==='vite-create-server')r.serverStarts++;
+      if(match?.[1]==='vite-reset')r.resets++;
+      if(line.startsWith('livepage vite-discard '))r.discard=line.slice(22,180);
       if(match)r.stages[match[1]]=Number(match[2]);
       else log=(log+line+'\n').slice(-400);
     });
@@ -80,13 +85,19 @@ export async function measure({app,name,sha,mode,args=[],file,label},count=20,se
       else r.samples.push(record);
       r.stage='open';
       const begin=now();
-      const res=await request(admin,'workspaces');
+      let res;
+      do{
+        res=await request(admin,'workspaces',editing?{editing:true}:{});
+        if(!editing||res.status!==503||ms(begin)>3000)break;
+        await res.text();
+        await new Promise(done=>setTimeout(done,30));
+      }while(true);
       if(!res.ok)throw Error('workspace '+res.status);
       const workspace=await res.json();
       record.create=ms(begin);
       await page.goto(workspace.previewUrl,{waitUntil:'domcontentloaded',timeout:20000});
       record.dom=ms(begin);
-      await visible(page,label);
+      await visible(page,label,editing?45000:12000);
       record.start=ms(begin);
       if(errors.length)throw Error(errors[0]);
       if(i===0){
@@ -102,7 +113,19 @@ export async function measure({app,name,sha,mode,args=[],file,label},count=20,se
       r.stage='edit';
       if(!source.includes(label))throw Error('label missing in source');
       const next=label+' lp'+i+'!';
-      const changes={[file]:source.replace(label,next)};
+      // Evaluate new code in the application. The edit cannot use the
+      // prepared static child-text shortcut.
+      const code=JSON.stringify(label+' lp')+' + Math.floor('+i+'.9) + "!"';
+      let replacement=next;
+      if(expression){
+        if(file.endsWith('.vue'))replacement='{{ '+code+' }}';
+        else if(source.includes("'"+label+"'")||source.includes('"'+label+'"')){
+          const quote=source[source.indexOf(label)-1];
+          replacement=quote+' + ('+code+') + '+quote;
+        }else replacement='{'+code+'}';
+      }
+      const changes={[file]:source.replace(label,replacement)};
+      navigations=0;
       const t=now();
       const saved=await request(workspace,'editor/draft',{base:0,changes});
       const result=await saved.json();
@@ -110,10 +133,13 @@ export async function measure({app,name,sha,mode,args=[],file,label},count=20,se
       if(!saved.ok||result.savedRevision!==1)throw Error(result.error??'edit did not persist');
       await visible(page,next);
       record.edit=ms(t);
+      record.navigations=navigations;
       if(errors.length)throw Error(errors[0]);
       if(i===0)r.edited=sample();
       if(i===count)r.final=sample();
+      const close=now();
       const deleted=await request(admin,'DELETE workspaces/'+workspace.id);
+      record.close=ms(close);
       if(!deleted.ok)throw Error('cleanup '+deleted.status);
     }
     r.status='ok';
@@ -135,7 +161,7 @@ export async function measure({app,name,sha,mode,args=[],file,label},count=20,se
     if(chrome)await chrome.kill().catch(()=>{});
     if(client)await client.close().catch(()=>{});
   }
-  for(const field of ['start','edit','create','dom','save']){
+  for(const field of ['start','edit','create','dom','save','close']){
     const times=r.samples.map(s=>s[field]).filter(Number.isFinite);
     if(times.length>=20)r[field]={p50:percentile(times,.5),p95:percentile(times,.95)};
   }

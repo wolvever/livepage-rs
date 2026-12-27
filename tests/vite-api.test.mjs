@@ -20,3 +20,88 @@ for(const [file,body] of [
   assert.equal(typeof vite.createServer,'function');
   assert.equal(typeof vite.build,'function');
 });
+
+import {externalMap,generatedAtBoot,sourceCache,warmGraph,profileHooks} from '../scripts/vite-warm.mjs';
+import {snapshot} from '../scripts/snapshot.mjs';
+import {readFile,access} from 'node:fs/promises';
+test('warmup follows resolved imports once and respects its budget',async()=>{
+  const graph={'/main':['/one','/two','/node_modules/foo'],'/one':['/main','/three'],'/two':['/four']};
+  const visits=[];
+  const env={async transformRequest(url){visits.push(url)},moduleGraph:{
+    async getModuleByUrl(url){return {importedModules:(graph[url]??[]).map(url=>({url}))}}
+  }};
+  assert.equal(await warmGraph({environments:{client:env}},['/main'],3),3);
+  assert.deepEqual(visits,['/main','/one','/two']);
+});
+test('memory reads use exact source ids, discard deletes and bypass queries',()=>{
+  const {update,hook}=sourceCache('/app');
+  update({'main.ts':'initial','image.png':'bytes','../bad.ts':'no'});
+  assert.equal(hook.load('/app/main.ts'),'initial');
+  assert.equal(hook.load('/app/main.ts?raw'),undefined);
+  assert.equal(hook.load('/app/image.png'),undefined);
+  assert.equal(hook.load('/bad.ts'),undefined);
+  update({'main.ts':null});
+  assert.equal(hook.load('/app/main.ts'),undefined);
+});
+test('hook profiling preserves context, order and async errors',async()=>{
+  const ext={name:'custom',transform:{order:'post',handler(s){return this.prefix+s}},async load(){throw Error('failure')}};
+  profileHooks({plugins:[ext]});
+  assert.equal(ext.transform.order,'post');
+  assert.equal(ext.transform.handler.call({prefix:'a'},'b'),'ab');
+  await assert.rejects(ext.load(),/failure/);
+});
+test('leased snapshot replaces only the private files and clears generated outputs',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'lp-layers-'));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const layer=join(dir,'base'),slot=join(dir,'slot');
+  await mkdir(layer);await mkdir(slot);
+  await writeFile(join(layer,'entry.ts'),'base');
+  await writeFile(join(layer,'old.ts'),'old');
+  await writeFile(join(layer,'.livepage-layer'),'private');
+  const original=process.cwd();
+  for(const value of ['one','two']){
+    await snapshot({'entry.ts':value,'old.ts':null},[],async (root,sync)=>{
+      assert.equal(await readFile(join(root,'entry.ts'),'utf8'),value);
+      await assert.rejects(access(join(root,'old.ts')));
+      await assert.rejects(access(join(root,'generated.ts')));
+      await assert.rejects(access(join(root,'.livepage-layer')));
+      sync({'generated.ts':'private'},[]);
+    },undefined,{layer,slot});
+    assert.equal(process.cwd(),original);
+    assert.equal(await readFile(join(layer,'entry.ts'),'utf8'),'base');
+    await assert.rejects(access(join(slot,'app')));
+  }
+});
+test('stylesheet watches and dynamic imports never warm build-time code',async()=>{
+  const visits=[];
+  const modules={
+    '/entry.ts':{staticImportedUrls:new Set(['/page.css','/view.ts']),importedModules:[
+      {url:'/page.css'},{url:'/view.ts'},{url:'/lazy.ts'}]},
+    '/page.css':{importedModules:[{url:'/vite.config.ts'},{url:'/build-tools.ts'}]},
+    '/view.ts':{importedModules:[{url:'/postcss.config.js'},{url:'/vite-env.d.ts'}]}
+  };
+  const server={async transformRequest(url){visits.push(url)},moduleGraph:{
+    async getModuleByUrl(url){return modules[url]}
+  }};
+  await warmGraph(server,['/entry.ts']);
+  assert.deepEqual(visits,['/entry.ts','/page.css','/view.ts']);
+});
+
+test('large optimized dependencies defer inline maps to the Vite map route',()=>{
+  const body='export const n=42;\n//# sourceMappingURL=data:application/json;base64,'+'A'.repeat(70000);
+  assert.equal(externalMap('/site/@fs/dir/deps/chunk-AB.js?v=ff12',body),
+    'export const n=42;\n//# sourceMappingURL=chunk-AB.js.map?v=ff12');
+  for(const url of ['/site/main.js','/site/deps/item.js?raw','/site/deps/item.js?v=aa\ninjected'])
+    assert.equal(externalMap(url,body),body);
+  assert.equal(externalMap('/site/deps/test.js?v=a','tiny'),'tiny');
+});
+
+test('initial font assets and type declarations do not count as private source changes',()=>{
+  assert(generatedAtBoot('addDir','public/assets/fonts'));
+  assert(generatedAtBoot('add','public/fonts/display-3ae9491f.woff2'));
+  assert(generatedAtBoot('change','src/routes.d.ts'));
+  assert(!generatedAtBoot('change','src/routes.ts'));
+  assert(!generatedAtBoot('add','public/config.js'));
+  assert(!generatedAtBoot('unlink','src/routes.d.ts'));
+  assert(!generatedAtBoot('change','public/fonts/display.woff2'));
+});

@@ -100,7 +100,7 @@ fn client_script(app: &App) -> Bytes {
     };
     if frame.site.is_some() {
         let data = update(&frame.entry, &frame, None, None);
-        return Bytes::from(format!("{RUNTIME}\n{CLIENT}\nlet first={data};\n{SOCKET}"));
+        return Bytes::from(format!("let first={data};\n{SOCKET}"));
     }
     let build = || match bootstrap(&frame) {
         Ok(script) => script,
@@ -125,6 +125,7 @@ struct Pin {
 }
 
 struct App {
+    idle: vite::Idle,
     pin: Mutex<Option<Pin>>,
     access: access::Access,
     viewers: Mutex<BTreeMap<String, viewer::Viewer>>,
@@ -166,6 +167,7 @@ impl App {
         let waiting = project.waiting;
         let revision = project.graph.draft.revision;
         Ok(Arc::new(Self {
+            idle: vite::Idle::default(),
             pin: Mutex::default(),
             access: access::Access::new(&host)?,
             viewers: Mutex::default(),
@@ -243,6 +245,7 @@ impl App {
             {
                 w.save(origin)?;
             }
+            self.idle.awake();
             self.latest.send_replace(Some(Arc::clone(frame)));
         }
         let mut status = self.status();
@@ -530,8 +533,15 @@ impl App {
             {
                 continue;
             }
-            if path.is_file() && path.canonicalize()? == *path {
-                if path.metadata()?.len() > u64::try_from(MAX_BYTES)? {
+            // Reuse one metadata lookup. A transient storage error is not a deletion.
+            let meta = match path.symlink_metadata() {
+                Ok(meta) if meta.is_symlink() => continue,
+                Ok(meta) => Some(meta),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e.into()),
+            };
+            if let Some(meta) = meta.filter(|m| m.is_file()) {
+                if meta.len() > u64::try_from(MAX_BYTES)? || path.canonicalize()? != *path {
                     continue;
                 }
                 let text = fs::read_to_string(path)?;
@@ -559,8 +569,7 @@ impl App {
                 {
                     changes.insert(name.to_owned(), Some(Change::Set(text)));
                 }
-            } else if !path.is_symlink()
-                && draft.contains(name)
+            } else if draft.contains(name)
                 && (!workspace.pool || workspace.tracked.contains(name))
                 && !workspace.watch_echo(name, None)
             {
@@ -678,7 +687,7 @@ async fn stream(
         // initial payload as shared HTTP bytes and keep only deltas here.
         let msg = if prev.is_none() && seen == Some(frame.revision) {
             Message::Text(json!({"received":frame.revision}).to_string().into())
-        } else if app.template.is_some() && frame.revision == 0 {
+        } else if app.template.is_some() && frame.revision == 0 && frame.dev_port.is_none() {
             Message::Text(r#"{"template":true}"#.into())
         } else {
             let runtime = (prev.is_none() && frame.vendor.len() <= runtime_limit)
@@ -805,8 +814,14 @@ fn token() -> Result<String> {
 async fn document(app: &App) -> Html<Bytes> {
     if let Some(template) = &app.template {
         let latest = app.latest.borrow();
-        if latest.as_ref().is_some_and(|frame| frame.revision == 0) {
+        if latest
+            .as_ref()
+            .is_some_and(|frame| frame.revision == 0 && frame.dev_port.is_none())
+        {
             return Html(template.document.clone());
+        }
+        if let Some(bytes) = latest.as_deref().and_then(inline_document) {
+            return Html(bytes);
         }
         return Html(Bytes::from_static(HTML.as_bytes()));
     }
@@ -862,9 +877,23 @@ fn inline_document(frame: &Frame) -> Option<Bytes> {
     } else {
         ""
     };
-    let scripts = format!(
-        r#"{vendor}<script id="lp-first" type="application/json">{data}</script><script>{}</script>"#,
+    // Let Chrome request the Vite document while it parses the viewer.
+    // The initial frame is selected by the server, never by a user path.
+    let early = if frame.vite && frame.entry == "index.html" {
+        let src = if frame.root_route { "/" } else { "/site/" };
+        format!(
+            r#"<iframe data-livepage title="Page preview" src="{src}" style="position:fixed;inset:0;border:0;height:100%;width:100%"></iframe>"#
+        )
+    } else {
+        String::new()
+    };
+    let client = if frame.site.is_some() {
+        format!("let first;\n{SOCKET}")
+    } else {
         client()
+    };
+    let scripts = format!(
+        r#"{early}{vendor}<script id="lp-first" type="application/json">{data}</script><script>{client}</script>"#
     );
     Some(Bytes::from(HTML.replace(TAGS, &scripts)))
 }
@@ -898,6 +927,10 @@ fn preview(router: Router) -> Router {
             "/",
             get(
                 |Extension(app): Extension<Shared>, uri: Uri, headers: HeaderMap| async move {
+                    if let Err(error) = vite::Idle::wake(&app).await {
+                        return (StatusCode::SERVICE_UNAVAILABLE, error.to_string())
+                            .into_response();
+                    }
                     // Only the inner preview requests the application at /. Keep
                     // top-level and externally embedded viewers on the shell.
                     if inner_route(&app, &headers) {
@@ -1089,12 +1122,14 @@ async fn create(
     struct Create {
         id: Option<String>,
         files: Option<Vec<String>>,
+        editing: Option<bool>,
     }
     let request: Create = if body.is_empty() {
         Create::default()
     } else {
         serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?
     };
+    let editing = request.editing.unwrap_or(request.files.is_some());
     let resume = request.id.is_some();
     let id = match request.id {
         Some(name)
@@ -1110,10 +1145,11 @@ async fn create(
         None => token().map_err(|_| unavailable)?,
     };
     let db = Arc::clone(&pool.db);
-    let project = pool.template.clone();
+    let mut project = pool.template.clone();
+    project.host = Some(host.clone());
     let key = id.clone();
-    let open = move || {
-        Workspace::new(
+    let open = move || -> Result<Workspace> {
+        let mut w = Workspace::new(
             project,
             db,
             key,
@@ -1122,9 +1158,13 @@ async fn create(
             } else {
                 Session::New
             },
-        )
+        )?;
+        if editing {
+            w.project.start_editing()?;
+        }
+        Ok(w)
     };
-    let workspace = if resume {
+    let workspace = if resume || editing {
         tokio::task::spawn_blocking(open)
             .await
             .map_err(|_| unavailable)?
@@ -1162,6 +1202,9 @@ async fn create(
         }
         sessions.insert(id.to_owned(), (Arc::clone(&app), permit));
     }
+    if app.latest.borrow().as_ref().is_some_and(|f| f.vite) {
+        vite::Idle::monitor(&app);
+    }
     app.prime();
     // Layer the workspace handle around the single shared route table.
     let service = Extension(Arc::clone(&app)).layer(pool.router.clone());
@@ -1187,13 +1230,28 @@ async fn remove(
     if !authorized(&headers, &pool.bearer) {
         return StatusCode::UNAUTHORIZED;
     }
-    let Ok(mut sessions) = pool.sessions.lock() else {
-        return StatusCode::INTERNAL_SERVER_ERROR;
-    };
-    let Some((app, _permit)) = sessions.remove(&id) else {
-        return StatusCode::NOT_FOUND;
+    let (app, _permit) = {
+        let Ok(mut sessions) = pool.sessions.lock() else {
+            return StatusCode::INTERNAL_SERVER_ERROR;
+        };
+        let Some(session) = sessions.remove(&id) else {
+            return StatusCode::NOT_FOUND;
+        };
+        session
     };
     app.closed.send_replace(true);
+    if app
+        .latest
+        .send_replace(None)
+        .is_some_and(|f| f.dev_port.is_some())
+    {
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(mut workspace) = app.project.lock() {
+                workspace.project.return_worker();
+            }
+        })
+        .await;
+    }
     StatusCode::NO_CONTENT
 }
 

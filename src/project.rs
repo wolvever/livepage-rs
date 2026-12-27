@@ -1,3 +1,4 @@
+mod pack;
 use crate::assets::document;
 use crate::cache::{Cache, Stats, Usage, uses_tailwind};
 use crate::inputs::Scope;
@@ -49,7 +50,7 @@ pub struct Frame {
     style_key: u64,
     pub prepared: Option<Arc<Prepared>>,
     release: Mutex<Option<Arc<Release>>>,
-    vite_output: Mutex<Option<(String, Arc<Release>)>>,
+    vite_output: Mutex<std::collections::VecDeque<(String, Arc<Release>)>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +75,9 @@ pub struct Project {
     pub waiting: bool,
     initial_disk: bool,
     cached_vite: bool,
+    pub(crate) snapshot_id: Option<[u8; 32]>,
+    pub(crate) host: Option<String>,
+    layers: Option<Arc<crate::vite_pool::Layers>>,
     spare: Arc<Mutex<Option<Arc<crate::tools::DevServer>>>>,
     pub(crate) pending: Option<(String, Arc<String>)>,
     imports_only: bool,
@@ -322,6 +326,16 @@ fn disk_entry(root: &Path) -> Option<String> {
     Some(entry)
 }
 
+pub(crate) fn history(path: &str, source: &str) -> bool {
+    matches!(
+        path.rsplit('.').next(),
+        Some("jsx" | "tsx" | "js" | "ts" | "vue")
+    ) && (source.contains("createWebHistory()")
+        || (source.contains("BrowserRouter")
+            && source.contains("react-router")
+            && !source.contains("basename")))
+}
+
 impl Project {
     pub fn discover(root: PathBuf, entry: Option<String>) -> Result<Self> {
         let selected = entry.or_else(|| disk_entry(&root));
@@ -424,22 +438,34 @@ impl Project {
         Ok(project)
     }
 
-    fn empty(root: PathBuf, mut graph: Graph, scope: Scope, index: &mut Manifest) -> Result<Self> {
+    fn empty(root: PathBuf, graph: Graph, scope: Scope, index: &mut Manifest) -> Result<Self> {
         let mut inputs = crate::inputs::capture(&root, &graph.entry, scope, index)?;
-        let configured = crate::inputs::configured(&inputs);
         let (assets, public) = crate::assets::load(&root, &graph.entry, index)?;
-        graph.configure(crate::inputs::aliases(&inputs), assets.keys().cloned());
         inputs.extend(public);
-        Ok(Self {
+        Ok(Self::from_parts(
+            root,
+            graph,
+            Arc::new(inputs),
+            Arc::new(assets),
+        ))
+    }
+
+    fn from_parts(root: PathBuf, mut graph: Graph, inputs: Arc<Site>, assets: Arc<Site>) -> Self {
+        let configured = crate::inputs::configured(&inputs);
+        graph.configure(crate::inputs::aliases(&inputs), assets.keys().cloned());
+        Self {
+            snapshot_id: None,
             waiting: false,
             initial_disk: true,
             cached_vite: false,
+            host: None,
+            layers: None,
             spare: Default::default(),
             pending: None,
             imports_only: false,
-            inputs: Arc::new(inputs),
+            inputs,
             configured,
-            assets: Arc::new(assets),
+            assets,
             tools: Tools::new(&root),
             dev: None,
             root,
@@ -447,25 +473,74 @@ impl Project {
             frame: None,
             last_release: None,
             styles: Arc::default(),
-        })
+        }
     }
 
     pub fn vite_template(mut self) -> Result<Self> {
         self.cached_vite = true;
-        self.site(Backend::Vite)?;
+        if self.frame.is_none() {
+            self.site(Backend::Vite)?;
+        }
         self.graph.freeze()?;
-        // Warm at most the next writer. The pool never clones a live session.
-        if self
-            .frame
-            .as_ref()
-            .and_then(|f| f.site.as_deref())
-            .is_some_and(crate::limits::can_warm)
+        let layers = Arc::new(crate::vite_pool::Layers::new(self.checkout()));
+        // Viewer-only pools do not pay for an unused server. An operator can
+        // reserve one prewarmed worker for the first editor.
+        if std::env::var("LIVEPAGE_VITE_WARM").is_ok_and(|v| v == "1")
+            && self
+                .frame
+                .as_ref()
+                .and_then(|f| f.site.as_deref())
+                .is_some_and(crate::limits::can_warm)
         {
-            let dev = Arc::new(crate::tools::DevServer::private(&self.root));
-            dev.warm(self.checkout());
+            let dev = Arc::new(crate::tools::DevServer::private(
+                &self.root,
+                Arc::clone(&layers),
+            ));
+            dev.warm(Default::default());
             self.spare = Arc::new(Mutex::new(Some(dev)));
         }
+        self.layers = Some(layers);
         Ok(self)
+    }
+
+    fn claim_worker(&mut self) {
+        if let Some(layers) = &self.layers
+            && self.dev.is_none()
+        {
+            let ready = self.spare.lock().ok().and_then(|mut spare| spare.take());
+            self.dev = Some(ready.unwrap_or_else(|| {
+                Arc::new(crate::tools::DevServer::private(
+                    &self.root,
+                    Arc::clone(layers),
+                ))
+            }));
+        }
+    }
+
+    // Return at most one idle graph. A cloned in-flight transaction still
+    // needs its private worker, so it is never eligible for handoff.
+    pub fn return_worker(&mut self) {
+        self.host = None;
+        if let Some(dev) = self.dev.take()
+            && Arc::strong_count(&dev) == 1
+            && !crate::limits::pressure()
+            && dev.reset()
+            && let Ok(mut spare) = self.spare.lock()
+            && spare.is_none()
+        {
+            *spare = Some(dev);
+        }
+    }
+
+    pub fn start_editing(&mut self) -> Result<()> {
+        if self.cached_vite && self.dev.is_none() {
+            self.claim_worker();
+            if let Err(error) = self.site(Backend::Vite) {
+                self.dev = None;
+                return Err(error);
+            }
+        }
+        Ok(())
     }
 
     pub fn template(mut self) -> Result<Self> {
@@ -511,6 +586,23 @@ impl Project {
             crate::prepared::read(&self.root, &self.checkout()).ok_or_else(|| {
                 anyhow::anyhow!("missing or stale page, run serve --prepare --vite")
             })?
+        } else if let (Some(dev), Some(layer)) = (&self.dev, &self.layers) {
+            let draft = &self.graph.draft;
+            let changes = draft
+                .local_names()
+                .map(|p| (p.to_owned(), draft.shared_text(p)))
+                .collect();
+            let docs = layer.documents(&changes);
+            ensure!(
+                docs.contains_key("index.html"),
+                "dev --vite needs index.html"
+            );
+            let host = self
+                .host
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("workspace closed"))?;
+            dev_port = Some(dev.sync(changes, Some(host))?);
+            docs
         } else if let Some(dev) = &self.dev {
             let files = self.checkout();
             ensure!(
@@ -522,11 +614,19 @@ impl Project {
                 && let Some(site) = crate::prepared::read(&self.root, &files)
             {
                 if crate::limits::can_warm(&site) {
-                    dev.warm(files);
+                    dev.warm(files.into_iter().map(|(k, v)| (k, Some(v))).collect());
                 }
                 site
             } else {
-                dev_port = Some(dev.sync(&files)?);
+                dev_port = Some(
+                    dev.sync(
+                        files
+                            .iter()
+                            .map(|(k, v)| (k.clone(), Some(Arc::clone(v))))
+                            .collect(),
+                        None,
+                    )?,
+                );
                 files
                     .into_iter()
                     .filter(|(name, _)| document(name) && !name.starts_with("public/"))
@@ -610,7 +710,7 @@ impl Project {
             .vite_output
             .lock()
             .map_err(|_| anyhow::anyhow!("build unavailable"))?;
-        if let Some((_, release)) = slot.as_ref().filter(|(url, _)| url == &key) {
+        if let Some((_, release)) = slot.iter().find(|(url, _)| url == &key) {
             return Ok(Arc::clone(release));
         }
         let release = if frame.vite
@@ -630,7 +730,12 @@ impl Project {
         } else {
             build()?
         };
-        *slot = Some((key, Arc::clone(&release)));
+        // The frame owns one revision. Keep both its relative export and
+        // one alternate base, without evicting either on each switch.
+        if slot.len() == 2 {
+            slot.pop_front();
+        }
+        slot.push_back((key, Arc::clone(&release)));
         Ok(release)
     }
 
@@ -662,17 +767,15 @@ impl Project {
     // interpret that prefix as an application route, often a 404.
     fn root_route(&self) -> bool {
         let draft = &self.graph.draft;
-        draft.names().any(|path| {
-            matches!(
-                path.rsplit('.').next(),
-                Some("jsx" | "tsx" | "js" | "ts" | "vue")
-            ) && draft.text(path).is_some_and(|source| {
-                source.contains("createWebHistory()")
-                    || (source.contains("BrowserRouter")
-                        && source.contains("react-router")
-                        && !source.contains("basename"))
-            })
-        })
+        let check = |path: &str| {
+            draft
+                .text(path)
+                .is_some_and(|source| history(path, &source))
+        };
+        if let Some(layers) = &self.layers {
+            return layers.routes.iter().any(|p| check(p)) || draft.local_names().any(check);
+        }
+        draft.names().any(check)
     }
 
     fn vite_document(&self) -> bool {
@@ -689,8 +792,33 @@ impl Project {
         if !(self.configured || self.graph.entry == "index.html" && self.vite_document()) {
             return false;
         }
-        self.inputs
-            .get("package.json")
+        Self::vite_script(self.inputs.get("package.json").map(|s| s.as_str()))
+            && (self.inputs.contains_key("index.html") || self.graph.draft.contains("index.html"))
+            && self.root.join("node_modules/vite").is_dir()
+    }
+
+    pub fn auto_vite(root: &Path) -> bool {
+        root.join("index.html").is_file()
+            && root.join("node_modules/vite").is_dir()
+            && [
+                "pnpm-lock.yaml",
+                "yarn.lock",
+                "package-lock.json",
+                "bun.lock",
+            ]
+            .iter()
+            .any(|name| root.join(name).is_file())
+            && (Self::vite_script(
+                fs::read_to_string(root.join("package.json"))
+                    .ok()
+                    .as_deref(),
+            ) || ["js", "mjs", "ts", "mts", "cjs", "cts"]
+                .iter()
+                .any(|ext| root.join(format!("vite.config.{ext}")).is_file()))
+    }
+
+    fn vite_script(manifest: Option<&str>) -> bool {
+        manifest
             .and_then(|manifest| serde_json::from_str::<serde_json::Value>(manifest).ok())
             .is_some_and(|manifest| {
                 manifest["scripts"]["dev"].as_str().is_some_and(|cmd| {
@@ -710,8 +838,6 @@ impl Project {
                     true
                 })
             })
-            && (self.inputs.contains_key("index.html") || self.graph.draft.contains("index.html"))
-            && self.root.join("node_modules/vite").is_dir()
     }
 
     pub fn prepared_page(&self) -> bool {
@@ -750,12 +876,7 @@ impl Project {
         {
             return self.site(Backend::Prepared(next));
         }
-        if self.cached_vite && self.dev.is_none() {
-            let ready = self.spare.lock().ok().and_then(|mut spare| spare.take());
-            self.dev = Some(
-                ready.unwrap_or_else(|| Arc::new(crate::tools::DevServer::private(&self.root))),
-            );
-        }
+        self.claim_worker();
         if self.dev.is_some() {
             return self.site(Backend::Vite);
         }

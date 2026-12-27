@@ -1,13 +1,13 @@
 // A pod may supply a fresh private overlay of a prepared, read-only layer.
 // The owner of the mount owns its lifetime. Never remove a mounted directory.
-import {mkdtempSync,mkdirSync,rmSync,symlinkSync,writeFileSync,readFileSync,realpathSync,lstatSync} from 'node:fs';
+import {constants,cpSync,mkdtempSync,mkdirSync,rmSync,symlinkSync,writeFileSync,readFileSync,realpathSync,lstatSync} from 'node:fs';
 import {createHash} from 'node:crypto';
 import {dirname,join,resolve,sep} from 'node:path';
 import {tmpdir} from 'node:os';
 
-export async function snapshot(files,binary,run,mount){
+export async function snapshot(files,binary,run,mount,overlay){
   const original=process.cwd();
-  const root=mount?realpathSync(mount):mkdtempSync(join(tmpdir(),'livepage-build-'));
+  const root=overlay?join(overlay.slot,'app'):mount?realpathSync(mount):mkdtempSync(join(tmpdir(),'livepage-build-'));
   const cleanup=()=>{if(!mount)rmSync(root,{recursive:true,force:true})};
   process.once('exit',cleanup);
   function sync(next,binary,fresh=false){
@@ -28,6 +28,12 @@ export async function snapshot(files,binary,run,mount){
     }
   }
   try{
+    if(overlay){
+      // FICLONE uses shared file extents on APFS, Btrfs and XFS. Node
+      // falls back to copying bytes on filesystems without reflinks.
+      cpSync(overlay.layer,root,{recursive:true,mode:constants.COPYFILE_FICLONE,
+        filter:path=>path!==join(overlay.layer,'.livepage-layer')});
+    }
     let changes=files;
     if(mount){
       if(root===original)throw Error('the private overlay must be separate from the checkout');
@@ -38,7 +44,7 @@ export async function snapshot(files,binary,run,mount){
         if(index[name]!==createHash('sha256').update(data).digest('hex'))changes[name]=data;
       for(const name of Object.keys(index))if(!Object.hasOwn(files,name))changes[name]=null;
     }
-    sync(changes,binary,!mount);
+    sync(changes,binary,!mount&&!overlay);
     symlinkSync(join(original,'node_modules'),join(root,'node_modules'),'junction');
     process.chdir(root);
     return await run(root,sync);

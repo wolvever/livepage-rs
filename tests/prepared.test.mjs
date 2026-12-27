@@ -327,3 +327,131 @@ test('a Vite integration can regenerate a watched module outside the source batc
   }
   assert.fail('generated module was stale');
 });
+
+test('editing workspaces start with live Vite, preserve the iframe and reset private files',async t=>{
+  const {app,file}=await fixture(t);
+  const {rpc,request}=await import('./http.mjs');
+  const source=text=>'document.querySelector("h1").textContent="'+text+'"; if(import.meta.hot)import.meta.hot.accept()';
+  await writeFile(file,source('Before'));
+  run(['serve',app,'--prepare','--vite']);
+  const child=spawn(bin,['serve',app,'--template','--vite'],{
+    env:{...env,LIVEPAGE_MAX_FRAMEWORKS:'1',LIVEPAGE_STORE:join(app,'.livepage-store')},
+    stdio:['ignore','pipe','inherit']});
+  t.after(()=>child.kill());
+  const admin=JSON.parse((await once(child.stdout,'data',{signal:AbortSignal.timeout(15000)}))[0]);
+  const a=await rpc(admin,'workspaces',{editing:true});
+  assert.match(await (await fetch(a.url+'site/')).text(),/@vite\/client/);
+  const chrome=await chromium.launch({channel:'chrome'});
+  t.after(()=>chrome.close());
+  const page=await chrome.newPage();
+  await page.goto(a.previewUrl);
+  const frame=page.frameLocator('iframe[data-livepage]');
+  await frame.getByText('Before',{exact:true}).waitFor({timeout:12000});
+  let navigations=0;
+  page.on('framenavigated',()=>navigations++);
+  const changed=await rpc(a,'editor/draft',{base:0,changes:{'src/main.ts':source('Changed'),'src/added.ts':'export default "only A"'}});
+  assert.equal(changed.savedRevision,1);
+  await frame.getByText('Changed',{exact:true}).waitFor({timeout:12000});
+  assert.equal(navigations,0);
+  await page.close();
+  assert.equal((await request(admin,'DELETE workspaces/'+a.id)).status,204);
+  let b;
+  for(let i=0;i<40&&!b;i++){
+    const res=await request(admin,'workspaces',{editing:true});
+    if(res.ok)b=await res.json();
+    else await new Promise(done=>setTimeout(done,100));
+  }
+  assert(b);
+  assert.match(await (await fetch(b.url+'site/src/main.ts')).text(),/Before/);
+  assert.doesNotMatch(await (await fetch(b.url+'site/src/added.ts')).text(),/only A/);
+  assert.equal(await readFile(file,'utf8'),source('Before'));
+});
+
+test('a clean lease reuses the graph, restores modules and detaches the old browser',async t=>{
+  const {app,file}=await fixture(t);
+  const {rpc,request}=await import('./http.mjs');
+  const original=await readFile(file,'utf8');
+  const prep=run(['serve',app,'--prepare']);
+  assert.equal(prep.vendor,'vite');
+  const child=spawn(bin,['serve',app,'--template'],{
+    env:{...env,LIVEPAGE_PROFILE:'1',LIVEPAGE_MAX_FRAMEWORKS:'1',LIVEPAGE_STORE:join(app,'.livepage-store')},
+    stdio:['ignore','pipe','pipe']});
+  t.after(()=>child.kill());
+  let log='';
+  child.stderr.on('data',data=>log+=data);
+  const admin=JSON.parse((await once(child.stdout,'data',{signal:AbortSignal.timeout(15000)}))[0]);
+  const open=()=>rpc(admin,'workspaces',{editing:true});
+  const module=w=>fetch(w.url+'site/src/main.ts').then(r=>r.text());
+  const a=await open();
+  assert.match(await module(a),/Before/);
+  const chrome=await chromium.launch({channel:'chrome'});
+  t.after(()=>chrome.close());
+  const page=await chrome.newPage();
+  const hmr=page.waitForEvent('websocket',{predicate:socket=>socket.url().includes('/site/'),timeout:8000});
+  await page.goto(a.previewUrl);
+  const socket=await hmr;
+  await rpc(a,'editor/draft',{base:0,changes:{'src/main.ts':original.replace('Before','Private A')}});
+  assert.match(await module(a),/Private A/);
+  assert.ok((await request(admin,'DELETE workspaces/'+a.id)).ok);
+  const b=await open();
+  assert.ok(socket.isClosed());
+  assert.match(await module(b),/Before/);
+  const direct=new URL(socket.url());
+  assert.equal((await fetch('http://'+direct.host+'/site/src/main.ts')).status,403);
+  await rpc(b,'editor/draft',{base:0,changes:{'src/main.ts':original.replace('Before','Private B')}});
+  assert.match(await module(b),/Private B/);
+  assert.equal(log.match(/vite-create-server /g)?.length,1,log);
+});
+
+test('one immutable snapshot starts a pool without the checkout, rejects damage and isolates edits',async t=>{
+  const {app}=await fixture(t);
+  const {rpc,request}=await import('./http.mjs');
+  const pack=join(app,'base.lp');
+  const args=['serve',app,'--prepare','--snapshot',pack];
+  const result=run(args);
+  assert.match(result.digest,/^[a-f0-9]{64}$/);
+  const rejects=expected=>error=>error.status===1&&expected.test(JSON.parse(error.stdout).error);
+  assert.throws(()=>run(args),rejects(/new snapshot file/));
+  const bytes=await readFile(pack);
+  await rm(join(app,'src'),{recursive:true});
+  await rm(join(app,'index.html'));
+  await rm(join(app,'vite.config.mjs'));
+  const serve=['serve',app,'--template','--snapshot','-'];
+  const opts={env:{...env,LIVEPAGE_STORE:join(app,'.livepage-store')},stdio:'pipe',timeout:8000};
+  assert.throws(()=>run(serve,{...opts,input:bytes.subarray(0,-1)}),rejects(/damaged or oversized snapshot/));
+  assert.throws(()=>run(serve,{...opts,input:bytes,env:{...opts.env,VITE_TEST_NEW:'1'}}),rejects(/snapshot environment/));
+  assert.throws(()=>run(serve,{...opts,input:bytes,env:{...opts.env,LIVEPAGE_SNAPSHOT_DIGEST:'0'.repeat(64)}}),rejects(/unexpected snapshot digest/));
+  const child=spawn(bin,serve,{env:{...opts.env,LIVEPAGE_SNAPSHOT_DIGEST:result.digest},stdio:['pipe','pipe','inherit']});
+  t.after(()=>child.kill());
+  child.stdin.end(bytes);
+  const admin=JSON.parse((await once(child.stdout,'data',{signal:AbortSignal.timeout(12000)}))[0]);
+  const view=await rpc(admin,'workspaces',{});
+  assert.match(await (await fetch(view.url+'site/')).text(),/assets/);
+  const edit=await rpc(admin,'workspaces',{editing:true});
+  const source=()=>fetch(edit.url+'site/src/main.ts').then(r=>r.text());
+  assert.match(await source(),/Before/);
+  await rpc(edit,'editor/draft',{base:0,changes:{'src/main.ts':'document.title=String(6 * 7)'}});
+  assert.match(await source(),/6 \* 7/);
+  assert.ok((await request(admin,'DELETE workspaces/'+edit.id)).ok);
+  assert.deepEqual(await readFile(pack),bytes);
+});
+
+test('overlapping Vite leases see only their own edits',async t=>{
+  const {app,file}=await fixture(t);
+  const {rpc}=await import('./http.mjs');
+  await writeFile(join(app,'package.json'),JSON.stringify({type:'module',scripts:{dev:'echo disabled'}}));
+  assert.equal(run(['serve',app,'--prepare']).vendor,'vite');
+  const child=spawn(bin,['serve',app,'--template'],{
+    env:{...env,LIVEPAGE_MAX_FRAMEWORKS:'2',LIVEPAGE_STORE:join(app,'.livepage-store')},
+    stdio:['ignore','pipe','inherit']});
+  t.after(()=>child.kill());
+  const admin=JSON.parse((await once(child.stdout,'data',{signal:AbortSignal.timeout(15000)}))[0]);
+  const open=()=>rpc(admin,'workspaces',{editing:true});
+  const [a,b]=await Promise.all([open(),open()]);
+  const read=w=>fetch(w.url+'site/src/main.ts').then(r=>r.text());
+  const update=(w,value)=>rpc(w,'editor/draft',{base:0,changes:{'src/main.ts':'document.title="'+value+'"'}});
+  await Promise.all([update(a,'left'),update(b,'right')]);
+  assert.match(await read(a),/left/);
+  assert.match(await read(b),/right/);
+  assert.match(await readFile(file,'utf8'),/Before/);
+});

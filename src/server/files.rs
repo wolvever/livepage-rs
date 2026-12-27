@@ -21,8 +21,10 @@ pub(super) struct Hub {
 }
 
 fn dispatch(app: &Weak<App>, paths: Paths) {
+    // Only an empty replacement waits. On a busy volume a truncate and
+    // its write can arrive several frames apart.
     if let Some(handle) = app.upgrade()
-        && let Err(e) = handle.refresh(&paths, Some(Duration::from_millis(24)))
+        && let Err(e) = handle.refresh(&paths, Some(Duration::from_millis(72)))
     {
         eprintln!("watch: {e}");
     }

@@ -4,6 +4,7 @@ import {createServer as http} from 'node:http';
 import {createRequire} from 'node:module';
 import * as modules from 'node:module';
 import {resolve} from 'node:path';
+import {entries,externalMap,generatedAtBoot,warmGraph,sourceCache,profileHooks} from './vite-warm.mjs';
 import {projectVite} from './vite-api.mjs';
 import {createInterface} from 'node:readline';
 import {once} from 'node:events';
@@ -15,7 +16,12 @@ import {respond} from './worker-output.mjs';
 process.once('SIGTERM',()=>process.exit(143));
 process.once('SIGINT',()=>process.exit(130));
 let closed=false;
-process.stdin.once('end',()=>{closed=true});
+process.stdin.once('end',()=>{
+  closed=true;
+  // No owner remains. A third-party close hook must not hold the last
+  // framework slot forever. The parent discards a nonzero exit's cache.
+  setTimeout(()=>process.exit(1),1500).unref();
+});
 const reply=data=>!closed&&respond(data);
 const project=createRequire(resolve('package.json'));
 const lines=createInterface({input:process.stdin})[Symbol.asyncIterator]();
@@ -29,77 +35,151 @@ async function main(){
     console.error(`livepage vite-${phase} ${(now-previous).toFixed(2)} ms`);
     previous=now;
   }
-  const {files,binary,private:isolated}=JSON.parse(first.value);
+  const {files,binary,private:isolated,layer,slot,host}=JSON.parse(first.value);
   // Local sessions own a directory lease. Keep optimized dependencies outside
   // the disposable revision, and let the project version validate its cache.
-  const cacheDir=resolve('.livepage','vite');
-  if (!isolated && !process.env.NODE_COMPILE_CACHE && !process.env.NODE_DISABLE_COMPILE_CACHE)
-    modules.enableCompileCache?.(resolve('.livepage','bytecode'));
+  const cacheDir=slot?resolve(slot,'vite'):resolve('.livepage','vite');
+  if ((!isolated||slot) && !process.env.NODE_COMPILE_CACHE && !process.env.NODE_DISABLE_COMPILE_CACHE)
+    modules.enableCompileCache?.(resolve(slot??'.livepage','bytecode'));
   const {createServer,version}=await projectVite(project);
   profile('import');
   await snapshot(files,binary,async (root,sync)=>{
     profile('snapshot');
     const server=http();
+    let owner=host;
+    const sockets=new Set();
+    if(isolated){
+      server.on('connection',socket=>{
+        sockets.add(socket);
+        socket.once('close',()=>sockets.delete(socket));
+      });
+      server.on('upgrade',(req,socket)=>{
+        if(!owner||req.headers.origin!=='http://'+owner)socket.destroy();
+      });
+    }
     server.listen(0,'127.0.0.1');
     await once(server,'listening');
     const {port}=server.address();
     const socket={server,clientPort:port,host:'127.0.0.1'};
-    let vite;
+    const [major,minor]=version.split('.').map(Number);
+    const bundled=process.env.LIVEPAGE_VITE_BUNDLED==='1'&&(major>8||major===8&&minor>=1);
+    const cache=sourceCache(root);
+    const starts=entries(root);
+    let vite,warming;
     const started=performance.now();
     const timings=process.env.LIVEPAGE_PROFILE==='1'?[{
       name:'livepage-timing',
-      configResolved(){console.error(`livepage vite-config ${(performance.now()-started).toFixed(2)} ms`)},
+      configResolved(config){profileHooks(config);console.error(`livepage vite-config ${(performance.now()-started).toFixed(2)} ms`)},
       configureServer(){console.error(`livepage vite-configure ${(performance.now()-started).toFixed(2)} ms`)}
     }]:[];
     // The service is the only writer of this private source tree. Deliver
     // a batch after all bytes are in place. Respect custom watcher settings.
-    let managed=false;
+    let managed=false,readCache=false;
     const updates={
       name:'livepage-snapshot',enforce:'post',
       config(config){
         // Integrations that generate files or install their own listeners
         // require real file events, including writes outside sync().
-        const custom=config.plugins?.flat(Infinity).some(p=>p?.configureServer||p?.handleHotUpdate||p?.hotUpdate);
-        managed=parseInt(version)>=6&&!custom&&config.server?.watch===undefined;
-        if(managed)return {server:{watch:null}};
+        const extensions=config.plugins?.flat(Infinity).filter(p=>p&&!p.name?.startsWith('livepage-'))??[];
+        const custom=extensions.some(p=>p?.configureServer||p?.handleHotUpdate||p?.hotUpdate);
+        managed=major>=6&&!bundled&&!config.experimental?.bundledDev&&!custom&&config.server?.watch===undefined;
+        readCache=managed&&!extensions.some(p=>p.load);
+        // Vite drops nulls when merging a returned partial configuration.
+        if(managed)(config.server??={}).watch=null;
       }
     };
-    // Only pre-transform local entry points explicitly named in this page.
-    const entries=[];
-    for(const [_,url] of (files['index.html']??'').matchAll(/<script\b[^>]*?\bsrc=["'](?:\.\/|\/)?([a-zA-Z0-9_./-]+)["']/gi)){
-      if(Object.hasOwn(files,url)&&!url.includes('..'))entries.push(url);
-      if(entries.length===4)break;
-    }
     try{
       vite=await createServer({root,base:'/site/',logLevel:'error',clearScreen:false,
-        cacheDir:isolated?resolve(root,'.livepage-vite'):cacheDir,plugins:[...timings,updates],
+        cacheDir,plugins:[...timings,updates,cache.hook],
+        ...(bundled?{experimental:{bundledDev:true}}:{}),
         server:{middlewareMode:true,host:'127.0.0.1',open:false,cors:false,
           ...(parseInt(version)>=8?{ws:socket}:{hmr:socket})}});
       profile('create-server');
-      const tracked=managed&&vite.config.server.watch===null?new Set(Object.keys(files)):null;
-      for(const url of entries){
-        const request=vite.warmupRequest?.('/'+url)??vite.transformRequest('/'+url);
-        request.catch(()=>{}); // The real request reports transform errors.
+      const tracked=managed&&vite.config.server.watch===null;
+      if(process.env.LIVEPAGE_PROFILE==='1')
+        console.error('livepage vite-source '+(tracked&&readCache?'memory':'disk'));
+      if(!vite.config.experimental?.bundledDev){
+        const t=performance.now();
+        // Vite coalesces requests for a module. Let Chrome and the import
+        // walk proceed together rather than putting the walk before HTML.
+        warming=warmGraph(vite,starts).then(()=>{
+          if(process.env.LIVEPAGE_PROFILE==='1')
+            console.error('livepage vite-graph '+(performance.now()-t).toFixed(2)+' ms');
+        });
       }
-      server.on('request',vite.middlewares);
+      server.on('request',(req,res)=>{
+        if(isolated&&(!owner||req.headers['x-livepage-workspace']!==owner)){
+          res.writeHead(403).end();
+          return;
+        }
+        delete req.headers['x-livepage-workspace'];
+        const url=req.url;
+        if(isolated&&major>=6&&url.includes('/deps/')){
+          const end=res.end;
+          res.end=function(body,...args){
+            if(res.statusCode===200&&!res.hasHeader('content-length')&&
+              String(res.getHeader('cache-control')).includes('immutable'))
+              body=externalMap(url,body);
+            return end.call(this,body,...args);
+          };
+        }
+        vite.middlewares(req,res);
+      });
+      // A graph is only reusable after in-place source changes. Generated
+      // files, config edits and changes in module membership require a restart.
+      const written=new Set();
+      let reusable=isolated&&!vite.config.experimental?.bundledDev;
+      const cleanBoot=Object.keys(files).length===0;
+      function discard(reason){
+        if(reusable&&process.env.LIVEPAGE_PROFILE==='1')console.error('livepage vite-discard '+reason);
+        reusable=false;
+      }
+      if(isolated&&!tracked)vite.watcher.on('all',(event,path)=>{
+        if(!path.startsWith(root+'/')||written.has(path)&&event==='change')return;
+        const name=path.slice(root.length+1);
+        if(cleanBoot&&!written.size&&generatedAtBoot(event,name))return;
+        discard(event+' '+name);
+      });
       reply({output:String(port)});
       for await(const line of lines){
         const update=JSON.parse(line);
-        sync(update.changes,binary);
-        if(tracked)for(const [name,value] of Object.entries(update.changes)){
-          const event=value===null?'unlink':tracked.has(name)?'change':'add';
-          if(value===null)tracked.delete(name);
-          else tracked.add(name);
+        const added=new Set(update.added);
+        const reset=update.reset;
+        const t=reset?performance.now():0;
+        if(reset){
+          owner=null;
+          for(const socket of sockets)socket.destroy();
+          if(!reusable)throw Error('Vite needs a fresh workspace');
+          await warming;
+        }else owner=update.host;
+        for(const [name,value] of Object.entries(update.changes)){
           const path=resolve(root,name);
+          if(added.has(name)||value==null||!/^src\/.*\.(?:[mc]?[jt]sx?|vue)$/.test(name)
+            ||!vite.moduleGraph.getModulesByFile(path)?.size)discard('module '+name);
+          written.add(path);
+        }
+        if(reset&&!reusable)throw Error('Changed graph requires a fresh workspace');
+        sync(update.changes,update.binary??binary);
+        if(tracked&&readCache)cache.update(update.changes);
+        if(tracked||reset)for(const [name,value] of Object.entries(update.changes)){
+          const event=value===null?'unlink':added.has(name)?'add':'change';
+          const path=resolve(root,name);
+          // Vite waits for async watcher hooks before invalidating. A GET
+          // immediately after the save must not return the old transform.
+          if(event==='change')vite.moduleGraph.onFileChange(path);
+          if(!tracked)continue;
           vite.watcher.emit(event,path);
           vite.watcher.emit('all',event,path);
         }
+        if(reset&&process.env.LIVEPAGE_PROFILE==='1')
+          console.error('livepage vite-reset '+(performance.now()-t).toFixed(2)+' ms');
         reply({output:String(port)});
       }
     }finally{
       server.close();
       await vite?.close();
+      await warming;
     }
-  },isolated?undefined:process.env.LIVEPAGE_VITE_MOUNT);
+  },isolated?undefined:process.env.LIVEPAGE_VITE_MOUNT,layer?{layer,slot}:undefined);
 }
 main().catch(e=>{if(!closed){reply({error:e.message});process.exitCode=1;process.stdin.destroy()}});

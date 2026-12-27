@@ -24,6 +24,7 @@ const HELP: &str = "livepage dev [DIR...] [-d]    Watch and warm projects. -d ru
     --vite                    Use local Vite development and hot updates
     --project                 Run a trusted checkout's dev script in place
   serve --prepare [--vite]    Cache a native template or Vite first page
+    --snapshot FILE           Pack Vite for --template --snapshot FILE or -
   preview [CSS]               URL and revision, or inspect matching elements
     --expect TEXT             Wait for rendered text
     --sandbox                 Check the page inside the service
@@ -346,17 +347,33 @@ pub fn run(mut args: Vec<String>) -> Result<bool> {
             let entry = option(&mut args, "--entry")?;
             let prepare = flag(&mut args, "--prepare");
             let layer = option(&mut args, "--layer")?;
+            let snapshot = option(&mut args, "--snapshot")?;
             let vite = flag(&mut args, "--vite");
-            ensure!(
-                layer.is_none() || vite && prepare,
-                "--layer needs --prepare --vite"
-            );
+            ensure!(layer.is_none() || prepare, "--layer needs --prepare");
             ensure!(
                 !vite || prepare || template,
                 "use --vite with --prepare, --template or dev"
             );
             let refresh = flag(&mut args, "--refresh");
             let path = root(&args)?;
+            if let Some(file) = snapshot {
+                ensure!(
+                    prepare != template && layer.is_none() && !refresh,
+                    "use --snapshot with --prepare or --template"
+                );
+                if prepare {
+                    ensure!(file != "-", "choose a new snapshot file");
+                    let project = Project::discover(path, entry)?;
+                    return output::show("prepare", &project.pack(Path::new(&file))?, machine);
+                }
+                ensure!(entry.is_none(), "snapshot already includes the entry");
+                crate::limits::monitor();
+                server::pool(Project::unpack(path, &file)?)?;
+                return Ok(true);
+            }
+            let vite = vite
+                || layer.is_some()
+                || (prepare || template) && entry.is_none() && Project::auto_vite(&path);
             if prepare {
                 ensure!(!template, "prepare a checkout before serving a template");
                 let usage = if refresh {

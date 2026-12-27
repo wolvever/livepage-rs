@@ -1,7 +1,9 @@
 // Keep framework tools warm during a burst. The Rust graph needs none for ordinary TSX edits.
+use crate::vite_pool::{Layers, Overlay, delta};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 use serde_json::Value;
+use std::sync::Arc;
 use std::{
     io::{BufRead, BufReader, Write},
     path::Path,
@@ -33,6 +35,10 @@ impl Tools {
     }
 
     pub fn worker(root: &Path, script: &'static str) -> Self {
+        Self::with_layers(root, script, None)
+    }
+
+    fn with_layers(root: &Path, script: &'static str, layers: Option<Arc<Layers>>) -> Self {
         let (tx, rx) = mpsc::sync_channel::<Job>(0);
         let dir = root.to_owned();
         thread::spawn(move || {
@@ -51,7 +57,7 @@ impl Tools {
                     }
                 }
                 drop(vue);
-                if let Err(err) = batch(&dir, script, first, &rx) {
+                if let Err(err) = batch(&dir, script, first, &rx, layers.as_deref()) {
                     eprintln!("tools: {err}");
                 }
             }
@@ -68,7 +74,13 @@ impl Tools {
     }
 }
 
-fn batch(root: &Path, script: &str, mut job: Job, rx: &mpsc::Receiver<Job>) -> Result<()> {
+fn batch(
+    root: &Path,
+    script: &str,
+    mut job: Job,
+    rx: &mpsc::Receiver<Job>,
+    layers: Option<&Layers>,
+) -> Result<()> {
     let workers = crate::limits::workers().to_string();
     // After an idle eviction, ask DevServer to resend the full snapshot.
     if script == "vite-dev.mjs" && job.input.get("changes").is_some() {
@@ -92,7 +104,25 @@ fn batch(root: &Path, script: &str, mut job: Job, rx: &mpsc::Receiver<Job>) -> R
     } else {
         None
     };
-    let mut child = match Command::new("node")
+    let slot = match layers.map(|l| l.lease(&mut job.input)).transpose() {
+        Ok(value) => value,
+        Err(error) => {
+            job.reply
+                .send(Err(error))
+                .map_err(|_| anyhow!("caller left"))?;
+            return Ok(());
+        }
+    };
+    let mut command = Command::new("node");
+    // A retained development graph can outlive many browser origins.
+    // Favor smaller V8 heaps for the standard sandbox reservation.
+    if layers.is_some() && crate::limits::Framework::budget_mib() <= 512 {
+        command.arg("--optimize-for-size");
+        if !std::env::var("NODE_OPTIONS").is_ok_and(|s| s.contains("--max-semi-space-size")) {
+            command.arg("--max-semi-space-size=4");
+        }
+    }
+    let mut child = match command
         .env("RAYON_NUM_THREADS", &workers)
         .env("GOMAXPROCS", &workers)
         .arg(Path::new(ROOT).join("scripts").join(script))
@@ -163,50 +193,60 @@ fn batch(root: &Path, script: &str, mut job: Job, rx: &mpsc::Receiver<Job>) -> R
         job = next;
     }
     drop(input);
-    child.wait()?;
+    if child.wait()?.success()
+        && let Some(slot) = slot
+    {
+        slot.recycle();
+    }
     Ok(())
 }
 
 // Keep one source index beside the live Vite worker. Most entries are shared
 // Arc pointers. Only new bytes and tombstones cross the pipe after the first load.
 pub struct DevServer {
-    private: bool,
+    layers: Option<Arc<Layers>>,
     worker: Tools,
-    synced: std::sync::Mutex<Option<crate::project::Site>>,
+    synced: std::sync::Mutex<Option<Overlay>>,
 }
-enum Update {
+enum Update<'a> {
     Warm,
-    Edit,
+    Reset,
+    Edit(Option<&'a str>),
 }
 
 impl DevServer {
     pub fn new(root: &Path) -> Self {
         Self {
-            private: false,
+            layers: None,
             worker: Tools::worker(root, "vite-dev.mjs"),
             synced: Default::default(),
         }
     }
 
-    pub fn private(root: &Path) -> Self {
+    pub fn private(root: &Path, layers: Arc<Layers>) -> Self {
         Self {
-            private: true,
-            ..Self::new(root)
+            worker: Tools::with_layers(root, "vite-dev.mjs", Some(Arc::clone(&layers))),
+            layers: Some(layers),
+            synced: Default::default(),
         }
     }
-    pub fn warm(self: &std::sync::Arc<Self>, files: crate::project::Site) {
+    pub fn warm(self: &std::sync::Arc<Self>, files: Overlay) {
         let dev = std::sync::Arc::clone(self);
         thread::spawn(move || {
-            if let Err(e) = dev.update(&files, Update::Warm) {
+            if let Err(e) = dev.update(files, Update::Warm) {
                 eprintln!("vite warmup: {e}");
             }
         });
     }
-    pub fn sync(&self, files: &crate::project::Site) -> Result<u16> {
-        self.update(files, Update::Edit)
+    pub fn sync(&self, files: Overlay, host: Option<&str>) -> Result<u16> {
+        self.update(files, Update::Edit(host))
     }
 
-    fn update(&self, files: &crate::project::Site, update: Update) -> Result<u16> {
+    pub fn reset(&self) -> bool {
+        self.layers.is_some() && self.update(Overlay::new(), Update::Reset).is_ok()
+    }
+
+    fn update(&self, files: Overlay, update: Update) -> Result<u16> {
         let mut synced = self
             .synced
             .lock()
@@ -215,29 +255,33 @@ impl DevServer {
         if matches!(update, Update::Warm) && synced.is_some() {
             return Ok(0);
         }
-        let boot = || {
-            let binary = files
+        let reset = matches!(update, Update::Reset);
+        let host = match update {
+            Update::Edit(host) => host,
+            _ => None,
+        };
+        if reset && synced.is_none() {
+            bail!("no active worker");
+        }
+        let binary = || {
+            files
                 .keys()
                 .filter(|p| crate::assets::mime(p).is_some())
-                .collect::<Vec<_>>();
-            self.worker
-                .run(serde_json::json!({"files":files,"binary":binary,"private":self.private,"warm":matches!(update,Update::Warm)}))
+                .collect::<Vec<_>>()
+        };
+        let boot = || {
+            self.worker.run(serde_json::json!({
+                "files":files,"binary":binary(),"private":self.layers.is_some(),
+                "host":host,"warm":matches!(update,Update::Warm)
+            }))
         };
         let result = if let Some(prev) = synced.take() {
-            let mut changes = serde_json::Map::new();
-            for (name, text) in files {
-                if prev
-                    .get(name)
-                    .is_none_or(|old| !std::sync::Arc::ptr_eq(old, text) && old != text)
-                {
-                    changes.insert(name.clone(), Value::String(text.as_ref().clone()));
-                }
-            }
-            for name in prev.keys().filter(|name| !files.contains_key(*name)) {
-                changes.insert(name.clone(), Value::Null);
-            }
-            match self.worker.run(serde_json::json!({"changes":changes})) {
-                Err(error) if error.is::<std::io::Error>() || error.is::<serde_json::Error>() => {
+            let (changes, added) = delta(self.layers.as_deref(), &prev, &files);
+            match self
+                .worker
+                .run(serde_json::json!({"changes":changes,"added":added,"binary":binary(),"host":host,"reset":reset,"warm":reset}))
+            {
+                Err(error) if !reset && (error.is::<std::io::Error>() || error.is::<serde_json::Error>()) => {
                     boot()?
                 }
                 result => result?,
@@ -246,7 +290,7 @@ impl DevServer {
             boot()?
         };
         let port = result.parse()?;
-        *synced = Some(files.clone());
+        *synced = Some(files);
         Ok(port)
     }
 }

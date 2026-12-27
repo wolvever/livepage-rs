@@ -79,7 +79,7 @@ pub(crate) fn write(dir: &Path, name: &str, id: blake3::Hash, files: &Site) -> R
     Ok(())
 }
 
-fn write_layer(path: &Path, sources: &Site) -> Result<()> {
+pub(crate) fn write_layer(path: &Path, sources: &Site) -> Result<()> {
     // Prepare the lower tree once. The pod mounts one private writable
     // overlay per worker. Nothing in this tree points at a user's checkout.
     let parent = path
@@ -91,21 +91,33 @@ fn write_layer(path: &Path, sources: &Site) -> Result<()> {
         "choose a new layer path"
     );
     let staging = tempfile::tempdir_in(parent)?;
-    let mut index = std::collections::BTreeMap::new();
-    for (name, data) in sources {
-        let bytes = crate::assets::bytes(name, data)?;
-        let target = staging.path().join(name);
-        if let Some(dir) = target.parent() {
-            fs::create_dir_all(dir)?
-        }
-        fs::write(target, &bytes)?;
-        index.insert(name, crate::project::sha256(data));
-    }
+    materialize(staging.path(), sources)?;
+    let index: std::collections::BTreeMap<_, _> = sources
+        .iter()
+        .map(|(name, data)| (name, crate::project::sha256(data)))
+        .collect();
     fs::write(
         staging.path().join(".livepage-layer"),
         serde_json::to_vec(&index)?,
     )?;
     fs::rename(staging.path(), path)?;
+    Ok(())
+}
+
+// A private lower tree is never mounted externally. Skip the per-file
+// checksums and create each parent at most once.
+pub(crate) fn materialize(root: &Path, sources: &Site) -> Result<()> {
+    let mut parents = std::collections::BTreeSet::new();
+    for (name, data) in sources {
+        let target = root.join(name);
+        if let Some(dir) = target.parent()
+            && dir != root
+            && parents.insert(dir.to_path_buf())
+        {
+            fs::create_dir_all(dir)?;
+        }
+        fs::write(target, crate::assets::bytes(name, data)?)?;
+    }
     Ok(())
 }
 

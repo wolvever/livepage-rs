@@ -126,6 +126,8 @@ A changed revision or source hash invalidates the target. Repeated elements requ
 
 On the pool port, `POST /v2/workspaces` accepts `{}` or a body such as `{"id":"demo","files":["src/App.tsx"]}`. It returns workspace credentials, ID, preview URL and an optional private directory. `DELETE /v2/workspaces/{id}` closes the listener. Reuse the ID to reopen saved history. A local `dev` session instead supports owner-only `DELETE /v2/session` via `livepage stop`.
 
+For a prepared Vite pool, send `{"editing":true}` when an agent starts work. LivePage leases a private development server before returning credentials. Deleting the workspace releases the lease and can [reuse its graph](vite-workspaces.md) after restoring the template. A request with `files` defaults to editing mode. Send `{"editing":false}` to keep the compiled preview. Native templates ignore this option. The URL can load modules and attach HMR after the HTTP request returns. Wait for the actual app in Chrome before timing an edit. A full worker budget returns HTTP 503. Retry after an editor closes or a worker goes idle.
+
 ## Select the browser for a check
 
 Send the same input to `POST /v2/preview` or the MCP `preview` tool.

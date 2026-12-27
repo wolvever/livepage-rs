@@ -1,0 +1,64 @@
+# Vite workspaces on local and remote storage
+
+## Choose the working set
+
+Use one LivePage pool per trusted template revision and dependency image. Browsers get distinct workspace origins. A viewer starts from production assets. For an agent that edits the app, request `{"editing":true}` when opening the workspace. This starts development mode early. Use the preview URL and wait for application content before sending the first edit.
+
+```text
+builder             one immutable object         sandbox
+checkout + Vite  ─────── snapshot ──────────▶  Rust pool + local dependencies
+                                                  ├─ shared page and source
+                                                  ├─ workspace edits and local journal
+                                                  └─ exclusive Vite worker per active editor
+```
+
+A worker owns its Vite server and private directory. Rust sends only changes relative to the template. Deleting a workspace closes that lease, disconnects old sockets, writes the original source bytes and invalidates the affected modules. One clean worker can wait for another editor. Reusing the worker preserves the module graph and dependency optimizer. Active editors never share a writable root.
+
+Recycling is conservative. New or removed files, edits outside loaded source modules, unexpected watched writes, experimental bundled development, a failed reset or memory pressure can force a fresh worker. On an unedited template the worker accepts generated type declarations, public directories and hashed font files. After an editor changes source, those same writes retire the worker. Idle workers expire after about 15 seconds. An old HTTP request carries the previous workspace host. The HMR connection must come from the current origin. A custom Vite extension can retain arbitrary application state in its process. Only pool mutually trusted code with compatible extensions. Separate pools are needed for different trust domains.
+
+## Store the template once
+
+Run preparation in a trusted build job. Use a new file on local storage outside the checkout.
+
+```sh
+livepage serve ./shop --prepare --snapshot ./shop.lp --json
+aws s3 cp ./shop.lp "s3://templates/shop/$REVISION.lp"
+```
+
+Include the same installed dependencies and lockfile in the sandbox image under `/app`. Set `VITE_*` and `NODE_ENV` as on the builder. Pass the digest from the preparation JSON through a trusted deployment manifest. Treat snapshots as private executable source. The embedded checksum alone detects damage. It does not authenticate a publisher.
+
+```sh
+export TMPDIR=/scratch
+export LIVEPAGE_STORE=/data/workspaces
+export LIVEPAGE_SNAPSHOT_DIGEST="$DIGEST"
+aws s3 cp "s3://templates/shop/$REVISION.lp" - |
+  livepage serve /app --template --snapshot - --json
+```
+
+Use a configured S3 client for MinIO, RustFS or Ceph RGW. Credentials and endpoints stay with that client. The same input works from a mounted file on NFS, CephFS or GlusterFS.
+
+```sh
+livepage serve /app --template --snapshot /templates/shop.lp --json
+```
+
+The reader makes one sequential pass over the object. It checks the format, checksum, Vite package metadata, environment and available local lockfiles, then constructs the source graph in memory. It does not traverse the builder checkout. The 192 MiB encoded size limit applies before parsing. Allow extra space during decoding. The image owner must ensure the installed packages match the lockfile. A snapshot omits dependencies and workspace history. The host still needs Node for Vite editing and builds.
+
+* Put the dependency image on a read-only layer. Use node-local disk for `TMPDIR`. Each worker can clone the private lower tree once on filesystems that support reflinks. Other filesystems copy the tree once per worker. Reused graphs write changed files only.
+* Put `LIVEPAGE_STORE` on a durable volume with local filesystem semantics and one writer host. Preserve it across restarts. SQLite [WAL requires same-host coordination](https://www.sqlite.org/wal.html). Completed edits keep FULL synchronization. A pod-local temporary directory loses data on pod removal.
+* [S3 Mountpoint](https://docs.aws.amazon.com/AmazonS3/latest/userguide/mountpoint.html) has limited file operations. Upload complete immutable snapshots and release archives. Avoid placing mutable worker trees or the journal on an object mount.
+* Keep the dependency root stable when restoring stored workspaces. The journal identity includes the root and snapshot digest. A different snapshot gets a different history.
+* For a checkout with a real overlay mount, see [the layer instructions](cli.md). Direct filesystem editing requires a local checkout or an exported workspace directory. Object updates are explicit transfers. LivePage has no background object synchronization.
+
+## Findings from open source
+
+| Project | Useful design | LivePage now | Remaining work |
+| --- | --- | --- | --- |
+| [Vite](https://vite.dev/guide/api-environment-instances) | The environment owns a module graph and transform cache. | Hold one server across clean sequential leases. Bound the static import walk. | A fresh browser origin still requests and executes the application. Test [bundled development](https://vite.dev/blog/announcing-vite8-1) per framework as it matures. |
+| [esbuild](https://esbuild.github.io/api/#rebuild) | A long-lived build context retains incremental state. | Keep the Vite graph for development. Keep release code and URLs separate. | Reuse a validated production build context across successive export revisions. |
+| [Sandpack](https://sandpack.codesandbox.io/docs/advanced-usage/client) | An editor sends sandbox updates to the running preview. | Send file deltas. Preserve the iframe during accepted hot updates. | Correlate each HMR completion with a visible application change. A framework acknowledgement alone cannot prove paint. |
+| [WebContainers](https://webcontainers.io/guides/working-with-the-file-system) | Mount an initial file tree in one operation. | Open a packed checkout without remote directory scans. | Support lazy retrieval of large binary assets with per-object integrity checks. |
+| [Turborepo](https://turbo.build/repo/docs/core-concepts/remote-caching) and [JuiceFS](https://juicefs.com/docs/community/guide/cache/) | Share immutable results and separate metadata costs from file data. | Verify a pinned snapshot and keep the editing path local. | Test cache misses, failover and slow metadata operations on real cluster volumes. |
+
+## Measure the complete path
+
+Use the [project matrix](evaluation.md) with `--editing`. Compare the same checkout, dependencies, browser, CPU quota, storage and application action. Inspect `serverStarts`, `resets`, `create`, `start`, `save`, `edit` and `close`. The first sample includes initialization. The following samples use new workspaces. Closing a workspace includes its reset cost. Compare CPU for the full run and memory with Chrome attached. A small creation time alone says little about the user experience.

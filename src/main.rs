@@ -19,6 +19,7 @@ mod store;
 mod styles;
 mod tools;
 mod vendor;
+mod vite_pool;
 mod vue;
 use std::env;
 

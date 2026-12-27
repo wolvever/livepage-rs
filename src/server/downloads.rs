@@ -47,12 +47,21 @@ pub(super) async fn site_file(
     uri: Uri,
     headers: HeaderMap,
 ) -> Response {
+    if let Err(error) = vite::Idle::wake(&app).await {
+        return (StatusCode::SERVICE_UNAVAILABLE, error.to_string()).into_response();
+    }
     let port = app.latest.borrow().as_ref().and_then(|f| f.dev_port);
     if let Some(port) = port {
         if headers.get(header::HOST).and_then(|v| v.to_str().ok()) != Some(&app.host) {
             return StatusCode::FORBIDDEN.into_response();
         }
-        return vite::fetch(port, uri, headers.get(header::IF_NONE_MATCH).cloned()).await;
+        return vite::fetch(
+            port,
+            app.host.clone(),
+            uri,
+            headers.get(header::IF_NONE_MATCH).cloned(),
+        )
+        .await;
     }
     let frame = app.latest.borrow();
     let name = if !name.contains('.')

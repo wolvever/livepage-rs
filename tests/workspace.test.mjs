@@ -490,7 +490,7 @@ test('pool coalesces a truncate followed by a write and still accepts an empty f
   const w=await rpc(host,'workspaces',{files:['main.ts']});
   const file=join(w.directory,'main.ts');
   await writeFile(file,'');
-  await new Promise(resolve=>setTimeout(resolve,8));
+  await new Promise(resolve=>setTimeout(resolve,38));
   await writeFile(file,original.replace('template','changed'));
   await until(async()=> (await rpc(w,'GET source',{path:'main.ts'})).source.includes('changed'));
   assert.equal((await rpc(w,'preview')).savedRevision,1);

@@ -78,24 +78,30 @@ Use `--vite` for a trusted local project with an installed Vite and `index.html`
 
 ### Prepared previews
 
-For a Vite app with installed dependencies and a lockfile in the app root, prepare once after installing dependencies. Choose a local preview or a pool.
+For an app with installed Vite, a root lockfile and index.html, preparation and pools select Vite when the project has a Vite config or a standard Vite dev script. Use `--vite` to select it explicitly. An explicit `--entry` disables automatic selection. Prepare once after installing dependencies. See [Vite workspaces](vite-workspaces.md) for remote filesystems and object storage.
 
 ```sh
-livepage serve ./shop --prepare --vite
+livepage serve ./shop --prepare
 livepage dev ./shop --vite
 # Or run a pool for many agents
-livepage serve ./shop --template --vite
+livepage serve ./shop --template
 ```
 
 Preparation builds a preview for the `/site/` prefix. The startup record reports `prepared`. A pool requires a valid prepared page. A local preview can start the development server on a miss. A second preparation can reuse the page. On Unix the source index checks file identity, size and both modification and change times before reusing bytes. The scan still detects new and deleted files. Keep the template immutable. Use `--refresh` if you replace an installation in place or change build inputs outside the captured tree, lockfile and public environment.
 
-A local session or pool can start one private Vite worker in advance. A pool assigns that worker to the first workspace that needs it. The worker stops after 15 idle seconds before assignment or under memory pressure. Set `LIVEPAGE_VITE_WARM=0` to defer startup. Previews with over 64 output files or over 4 MiB of output already defer it. Other writers get separate workers within the process budget.
+In a Vite pool, an empty create request serves the prepared page with no development server. For an agent, use `{"editing":true}` on the [workspace request](api.md). This starts the project's installed Vite, warms up to 32 modules from the HTML entries and loads the development page on the first navigation. Changes that Vite can hot-update stay in that frame. Config edits or changes without an accepting module can still reload the app.
+
+The pool creates one source layer on first use. Each worker gets a private tree. Files share disk blocks where the filesystem supports reflinks. Other filesystems copy the bytes. LivePage sends only changed files after startup. Compatible JavaScript, TypeScript and Vue reads can use a bounded memory cache. The on-disk tree remains complete for tools that read files directly. Custom loaders and file watchers take precedence.
+
+Each worker slot has an exclusive dependency cache. Sequential workspaces can reuse a running graph after a clean reset. A fresh process at the same absolute path can also reuse validated optimized dependencies. Concurrent slots have separate writable caches. A worker without viewers releases its process after about 15–25 seconds of inactivity or sooner under memory pressure. A later request restores the session from its current revision.
+
+Set `LIVEPAGE_VITE_WARM=1` to reserve one worker ahead of the first editor, or `0` to disable speculative startup for local sessions. Workers stop after 15 idle seconds before assignment. Previews above 64 output files or 4 MiB skip speculative startup. Set `LIVEPAGE_PROFILE=1` to log configuration, server startup, graph warmup and individual hooks taking at least 5 ms. For tests on Vite 8.1 and later, `LIVEPAGE_VITE_BUNDLED=1` requests experimental bundled development. Verify that edits become visible before using that option on a project.
 
 A single plain JSX or Vue child text edit can reuse a prepared page. LivePage checks the source with the compiler and looks for one matching compiled child string. It updates a private copy of the affected JavaScript chunk and runs the app again in the preview frame. This path only handles a restricted set of ASCII text. Computed text, markup, ambiguous matches and other changes switch to the development server. Vite then handles hot updates. A project integration with its own server or update hooks keeps real file events. Production and development behavior can differ. Check the exported files before deployment.
 
 Prepared projects can reuse a separate default relative-base production build across process restarts. This cache only applies to the initial disk revision. An edited workspace generates its own release. Preparation with `--refresh` clears the shared release. Keep `.livepage-cache` private. It can include source, assets, executable project code and build products.
 
-`LIVEPAGE_MAX_FRAMEWORKS` limits live framework workers per process. The default is the smaller of four and the worker count. On cgroup v2, admission checks current free memory and concurrent reservations against the smaller finite memory limit. The default framework allowance is 512 MiB per worker. Change it with `LIVEPAGE_FRAMEWORK_MIB`. `LIVEPAGE_BROWSER_MIB` sets the startup allowance for the inspector. The default is 96 MiB for Headless Shell and 224 MiB for full Chrome. A service that warms Chrome reserves 224 MiB by default for admission. Close unused workspaces to free slots. A parked browser closes after another 15 idle seconds. These controls cannot enforce a per-process maximum.
+`LIVEPAGE_MAX_FRAMEWORKS` limits live framework workers per process. The default is the smaller of four and the worker count. On cgroup v2, admission checks current free memory and concurrent reservations against the smaller finite memory limit. The default framework allowance is 512 MiB per worker. Change it with `LIVEPAGE_FRAMEWORK_MIB`. With a reservation of 512 MiB or less, pooled Vite processes favor smaller heaps and use 4 MiB V8 semi-spaces unless `NODE_OPTIONS` sets their size. A larger reservation keeps the Node defaults and can reduce latency. This setting does not cap RSS. `LIVEPAGE_BROWSER_MIB` sets the startup allowance for the inspector. The default is 96 MiB for Headless Shell and 224 MiB for full Chrome. A service that warms Chrome reserves 224 MiB by default for admission. Close unused workspaces to free slots. A parked browser closes after another 15 idle seconds. These controls cannot enforce a per-process maximum.
 
 For a local Vite preview in a sandbox, add `--layer /templates/shop` to preparation. Use a new path outside the source tree. Mount that directory read-only as the lower layer of a fresh writable overlay. Set `LIVEPAGE_VITE_MOUNT` to its private merged directory for one `dev --vite` run. Livepage checks the file index and writes only changes. The sandbox must create and remove the mount. A second worker cannot claim the same view. Without the mount, Livepage uses a temporary snapshot. Pool workers always use private snapshots.
 
@@ -144,7 +150,7 @@ livepage build --web --outDir web-release
 livepage build --web --base /public/app/ --zip app.zip
 ```
 
-The default native build reuses compact JS modules, CSS and the browser runtime from the preview. Use `--web` to run a fixed Vite build from an installed web project with an HTML entry. The preset ignores the project Vite config, targets ES2022 and maps `@` to `src`. It uses installed React or Vue support, named SVG components, and optional source and error-reporting transforms. Output remains in memory until requested. The revision, preset and base URL determine reuse. The frame retains the most recent Vite result. Use `--vite` when a project needs its own config. Both modes can execute installed code. Neither performs deployment.
+The default native build reuses compact JS modules, CSS and the browser runtime from the preview. Use `--web` to run a fixed Vite build from an installed web project with an HTML entry. The preset ignores the project Vite config, targets ES2022 and maps `@` to `src`. It uses installed React or Vue support, named SVG components, and optional source and error-reporting transforms. Output remains in memory until requested. The revision, preset and base URL determine reuse. Each frame retains up to two Vite results for different presets or base URLs. Use `--vite` when a project needs its own config. Both modes can execute installed code. Neither performs deployment.
 
 ## Platform builds
 

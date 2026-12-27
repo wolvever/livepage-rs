@@ -270,7 +270,7 @@ if(viewer){
 }
 
 // Update text and attributes in place when scripts and the page structure are unchanged.
-let site, lastHTML;
+let site=document.querySelector('iframe[data-livepage]'), lastHTML;
 async function showSite(frame){
   if(!site){
     site=document.createElement('iframe');
@@ -287,9 +287,14 @@ async function showSite(frame){
   if(!lastHTML||(frame.vite&&!frame.hmr)||(frame.hmr&&lastHTML!==true)){
     // On the first edit to a prepared site, navigate only the inner frame.
     // Keep the viewer, diagnostics and control socket alive.
+    const loading=!lastHTML&&site.hasAttribute('src');
     site.dataset.path=url;
     await new Promise(resolve=>{
       site.onload=resolve;
+      if(loading){
+        if(site.contentDocument?.readyState==='complete'&&site.contentDocument.URL!=='about:blank')resolve();
+        return;
+      }
       if(frame.document)site.srcdoc=frame.document;
       else site.src=url;
     });

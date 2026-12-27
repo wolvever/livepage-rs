@@ -136,8 +136,12 @@ fn capacity(total: u64, reserve: u64, per_worker: u64) -> u64 {
 
 pub struct Framework;
 impl Framework {
+    pub fn budget_mib() -> usize {
+        configured("LIVEPAGE_FRAMEWORK_MIB").unwrap_or(512)
+    }
+
     pub fn acquire() -> anyhow::Result<Self> {
-        let budget = configured("LIVEPAGE_FRAMEWORK_MIB").unwrap_or(512);
+        let budget = Self::budget_mib();
         let limit = configured("LIVEPAGE_MAX_FRAMEWORKS").unwrap_or_else(|| workers().min(4));
         anyhow::ensure!(
             !pressure() && available_mib() >= budget as u64,
