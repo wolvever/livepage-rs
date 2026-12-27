@@ -34,7 +34,7 @@ async function fixture(t){
   return {app,layer,mount,file};
 }
 async function launch(app,args=[],overrides={}){
-  const child=spawn(bin,['dev',app,...args,'--json'],{detached:true,env:{...env,...overrides},stdio:['ignore','pipe','inherit']});
+  const child=spawn(bin,['dev',app,'--json',...args],{detached:true,env:{...env,...overrides},stdio:['ignore','pipe','inherit']});
   const stop=async()=>{
     if(child.exitCode!==null||child.signalCode!==null)return;
     const done=once(child,'exit');
@@ -664,4 +664,51 @@ test('warm pool rotates sites and keeps each workspace on its assigned host',asy
     assert((await request(admin,'DELETE workspaces/'+ws.id)).ok);
   }
   assert.deepEqual(hosts,new Set(['127.0.0.1','localhost']));
+});
+
+test('dev --project can run a local frontend without a compound dev script',async t=>{
+  const {app,file}=await fixture(t);
+  await writeFile(join(app,'package.json'),JSON.stringify({type:'module',scripts:{dev:'exit 1'}}));
+  const worker=await launch(app,['--project','--','vite','dev']);
+  try{
+    await writeFile(file,'document.title="Without backend"');
+    const reply=await fetch(new URL('/src/main.ts',worker.url));
+    assert.match(await reply.text(),/Without backend/);
+  }finally{await worker.stop()}
+  assert.throws(()=>run(['dev',app,'--project','--','../other']),/Command failed/);
+});
+
+test('project readiness asks the framework for the HTML route',async t=>{
+  const {app}=await fixture(t);
+  await writeFile(join(app,'package.json'),JSON.stringify({scripts:{dev:'node serve.mjs'}}));
+  await writeFile(join(app,'serve.mjs'),`
+    import {createServer} from 'node:http';
+    let checked=false;
+    createServer((req,res)=>{
+      if(req.method==='HEAD')checked=req.headers.accept==='text/html';
+      res.end(checked?'html':'other');
+    }).listen(+process.env.PORT,'127.0.0.1');
+  `);
+  const worker=await launch(app,['--project']);
+  try{assert.equal(await (await fetch(worker.url)).text(),'html')}
+  finally{await worker.stop()}
+});
+
+test('project tool arguments after the separator are passed unchanged',async t=>{
+  const {app}=await fixture(t);
+  const local=join(app,'tool','node_modules','.bin');
+  await mkdir(local,{recursive:true});
+  await writeFile(join(local,'frontend'),`#!/usr/bin/env node
+    const env=process.env;
+    require('node:http').createServer((req,res)=>res.end(JSON.stringify({
+      args:process.argv.slice(2),rayon:env.RAYON_NUM_THREADS,go:env.GOMAXPROCS
+    })))
+      .listen(+process.env.PORT,'127.0.0.1');
+  `,{mode:0o755});
+  const args=['--json','-C','tool-argument','--port-label','a b'];
+  const worker=await launch(join(app,'tool'),['--project','--','frontend',...args],{
+    LIVEPAGE_WORKERS:'1',RAYON_NUM_THREADS:'8',GOMAXPROCS:'8'
+  });
+  try{assert.deepEqual(await (await fetch(worker.url)).json(),{args,rayon:'1',go:'1'})}
+  finally{await worker.stop()}
 });

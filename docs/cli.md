@@ -111,11 +111,14 @@ For a local Vite preview in a sandbox, add `--layer /templates/shop` to preparat
 
 ```sh
 livepage dev ./shop --project
+livepage dev ./shop --project -- next dev
 livepage build ./shop --project
 livepage preview ./shop --project
 ```
 
 Use these commands for a trusted checkout when the framework owns routing, transforms or the server. Development and builds run the project's npm scripts in place. They can execute arbitrary project code. Install dependencies first. Livepage uses the first of `dev`, `start`, `serve` and the first of `build`, `build:prod`. The server runs in the foreground. Set `--port` for a fixed port in a framework config. The returned URL opens the project's own server. It has no Livepage API, browser connection or template pool. Edit files directly. The build uses the project's output paths.
+
+When a combined script starts an unrelated backend or a mock server, use `dev --project -- BIN ARGS`. The local CLI starts the installed tool from `node_modules/.bin` with development settings. It passes arguments directly without a shell. Put LivePage options such as `--port` before the separator. The checkout must be trusted. Use the framework's own hot update path while editing. A change to a route or server module may still reload the page.
 
 After a build, `preview --project` runs a Nitro server from `.output/server/index.mjs` if present. A built Next.js project prefers the start script. Otherwise LivePage selects the first available script from `preview`, `start` and `serve`. For a static site, use `preview --dist DIR`. Rebuild after changing source files and restart the server for server-side changes.
 
@@ -127,7 +130,13 @@ livepage build --outDir release --base /shop/
 livepage build --zip site.zip --base https://cdn.example/shop/
 livepage build --vite --outDir dist
 livepage preview --dist dist
+livepage build --dist dist --zip site.zip
+livepage build ./shop --project --zip site.zip
 ```
+
+Use `build --dist DIR --zip FILE` to package an existing deployment directory from any tool. LivePage streams files into a temporary ZIP and replaces the destination only after the archive is complete. Store the archive outside the input tree. All regular files are included, so use a dedicated output directory. Relative links within the output are preserved. External links and special files stop the export. Files use the ZIP store method to reduce CPU cost. Run this after the build finishes. Edits to source require fresh output.
+
+For a project with one static output directory, `build --project --zip FILE` first runs its build script and requires a top-level `index.html` in the detected output. For SSR, package the complete server deployment directory with `--dist`. A runtime and its external services may still be required.
 
 The first command writes `dist/`. A live session supplies a snapshot of the saved revision. Without a session the CLI builds from disk. A draft blocks a live export. The native component build reuses compiled modules, CSS and npm code. It writes hashed JS and CSS, supported public assets and finally `index.html`. It skips identical files and leaves other files in place. Reserve custom output folders for builds. Livepage records these folders under `.livepage/outputs` so their contents stay out of source scans. Use a fresh directory or a ZIP for an exact file set. No command uploads files.
 

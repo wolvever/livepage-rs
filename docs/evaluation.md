@@ -27,6 +27,14 @@ This mode runs the native and Vite template cases. Use the normal matrix for pro
 
 `initial`, `edited` and `final` are point samples of the server and Chrome process trees. CPU is cumulative for processes alive at the sample. A worker that exited earlier is absent. Total memory uses physical footprint on macOS and summed RSS elsewhere. These values do not measure peak memory. The browser uses a local proxy to block external traffic. Selected API-dependent examples use local fixture responses. A text edit does not establish the cost of a new import, changed component logic or a rebuild.
 
+Use `--logic` to add a helper module and compute the new label through a real import in supported components. The plain JS case uses an expression. HTML checks change visible content.
+
+Add `--preload` to test an [editor preview](api.md#preload-an-embedded-preview) under the managed Chrome settings. In this mode `start` ends when the pending frame has loaded and contains the expected text. `open` measures activation through the two-frame check. `total` starts at workspace allocation and includes both intervals. Compare the default navigation clock to `total` when no preload time is available. Report `open` only for an editor that has already warmed the preview.
+
+Add `--fresh-context` to measure disposable browser sessions. The benchmark closes the previous page and its storage, keeps Chrome running and includes creation of the next context in each measured startup. Combine it with `--preload` to include editor initialization. Use the default persistent context for an existing user tab.
+
+Add `--zip` to time two CLI exports after the last edit. The first includes any required production compilation. The second uses the same saved revision. The runner checks both ZIPs outside the timed interval.
+
 Use `--expressions` to measure the default workspace with executable edits in JS, TS, JSX and Vue. The computed text must match the new value in Chrome. This exercises a narrow change to a rendered label. It cannot predict arbitrary edits. Records in `retained` combine process memory with JS heap size, document, DOM node and event listener counts from Chrome every ten trials. Compare them with the first and last samples before drawing conclusions about growth.
 
 Add `--editing` to start a private Vite development session at workspace creation. This counts worker startup, configuration and loading the development app in the open time. A workspace creation retry after HTTP 503 also counts. For JavaScript, TypeScript, JSX and Vue pool cases this option inserts a computed expression in the source. HTML and JSON cases change content. The harness records frame navigations for each edit, workspace close time and counts of Vite server starts and resets. A normal prepared preview and a live editing session have different startup costs.

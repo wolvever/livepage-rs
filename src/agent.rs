@@ -94,6 +94,10 @@ impl Client {
         let mut response = self
             .http
             .post(format!("{}v2/build", self.base))
+            // A fresh project build can outlast a normal control request.
+            .config()
+            .timeout_global(Some(Duration::from_secs(300)))
+            .build()
             .header("Host", &self.host)
             .header("Authorization", &self.auth)
             .header("Accept", "application/zip")

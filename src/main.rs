@@ -25,7 +25,10 @@ use std::env;
 
 fn main() -> std::process::ExitCode {
     let args: Vec<_> = env::args().skip(1).collect();
-    let json = args.iter().any(|s| s == "--json");
+    let json = args
+        .iter()
+        .take_while(|s| *s != "--")
+        .any(|s| s == "--json");
     match cli::run(args) {
         Ok(true) => std::process::ExitCode::SUCCESS,
         Ok(false) => std::process::ExitCode::FAILURE,

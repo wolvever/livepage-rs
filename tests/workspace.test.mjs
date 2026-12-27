@@ -127,7 +127,8 @@ test('HTML directory, nested text and linked scripts',async t=>{
   const browser=await chromium.launch({channel:'chrome'});
   t.after(()=>browser.close());
   const page=await browser.newPage();
-  await page.goto(app.previewUrl);
+  const document=await page.goto(app.previewUrl);
+  assert.match(await document.text(),/<iframe data-livepage[^>]+src="\/site\/index.html"/);
   const frame=page.frameLocator('iframe');
   await frame.getByText('A',{exact:true}).waitFor({timeout:5000});
   const selector='main button:nth-child(2)';

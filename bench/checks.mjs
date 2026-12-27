@@ -32,3 +32,13 @@ export const checks = {
   'satnaing/astro-paper':['project','src/pages/index.astro','Mingalaba'],
   'gothinkster/angular-realworld-example-app':['project','src/app/core/layout/header.component.html','Sign in']
 };
+
+// Bypass compound scripts with unrelated API servers, mock clients or
+// duplicate content watchers. Keep the upstream compiler and its config.
+export const frontend = {
+  'elk-zone/elk':['nuxt','dev','--no-fork'],
+  'solidjs/solid-docs':['vite','dev','--config','livepage.config.ts'],
+  'remix-run/indie-stack':['remix','dev','--manual'],
+  'shadcn-ui/taxonomy':['next','dev'],
+  'taniarascia/takenote':['webpack','serve','--config','config/webpack.dev.js'],
+};

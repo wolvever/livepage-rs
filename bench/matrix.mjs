@@ -9,12 +9,12 @@ import {parseArgs} from 'node:util';
 import {chromium} from 'playwright-core';
 import {memory} from '../scripts/memory.mjs';
 import {checkout,projects,verify} from './corpus.mjs';
-import {checks} from './checks.mjs';
+import {checks,frontend} from './checks.mjs';
 import {stock} from './vite.mjs';
 import {fixtures,measure} from './latency.mjs';
 
 const {positionals:[dir,...names],values}=parseArgs({allowPositionals:true,options:{
-  logic:{type:'boolean'},expressions:{type:'boolean'},editing:{type:'boolean'},local:{type:'boolean'},deps:{type:'string'},edits:{type:'string',default:'20'},engine:{type:'string'},mode:{type:'string',default:'all'}
+  'fresh-context':{type:'boolean'},zip:{type:'boolean'},preload:{type:'boolean'},logic:{type:'boolean'},expressions:{type:'boolean'},editing:{type:'boolean'},local:{type:'boolean'},deps:{type:'string'},edits:{type:'string',default:'20'},engine:{type:'string'},mode:{type:'string',default:'all'}
 }});
 if(!dir||!values.deps||!Number.isInteger(+values.edits)||+values.edits<0
   ||!['all','build','browser','cold','cached','pool','latency','evaluation','stock','release'].includes(values.mode)
@@ -28,7 +28,7 @@ delete env.LIVEPAGE_VITE_MOUNT;
 delete env.LIVEPAGE_URL;
 delete env.LIVEPAGE_TOKEN;
 function command(app,args,stages={}) {
-  const proc=spawn(bin,[...args,'--json'],{env,cwd:app,stdio:['ignore','pipe','pipe'],detached:true});
+  const proc=spawn(bin,['--json',...args],{env,cwd:app,stdio:['ignore','pipe','pipe'],detached:true});
   let log='';
   createInterface({input:proc.stderr}).on('line',line=>{
     const stage=/^livepage ([a-z-]+) ([0-9.]+) ms$/.exec(line);
@@ -96,7 +96,7 @@ function account(pid,chrome){
   const mib=server.physicalMiB!=null?'physicalMiB':'rssMiB';
   return {server,browser,totalMiB:+(server[mib]+browser[mib]).toFixed(1),cpuMs:server.cpuMs+browser.cpuMs};
 }
-async function browserTrial(app,args,path,label,edits,pool=false,release){
+async function browserTrial(app,args,path,label,edits,pool=false,release,project){
   const r={stages:{}};
   let source;
   const started=now();
@@ -133,7 +133,7 @@ async function browserTrial(app,args,path,label,edits,pool=false,release){
       if(pathname.includes('/.netlify/functions/repos'))return route.fulfill({json:[]});
       return route.continue();
     });
-    if(release)await fixtures(page,release);
+    if(release||project)await fixtures(page,release??project);
     r.chromeMs=elapsed(started);
     r.stage='start';
     const start=now();
@@ -142,7 +142,7 @@ async function browserTrial(app,args,path,label,edits,pool=false,release){
     const pending=setTimeout(()=>{
       if(worker.exitCode===null)try{r.pending=account(worker.pid,chrome.process().pid)}catch{}
     },3000).unref();
-    const [line]=await Promise.race([once(createInterface({input:worker.stdout}),'line',{signal:AbortSignal.timeout(95000)}),
+    const [line]=await Promise.race([once(createInterface({input:worker.stdout}),'line',{signal:AbortSignal.timeout(150000)}),
       once(worker,'exit').then(()=>{throw Error(worker.error()||'server exited')})]);
     clearTimeout(pending);
     const result=JSON.parse(line);
@@ -220,7 +220,7 @@ async function browserTrial(app,args,path,label,edits,pool=false,release){
           r.rebuild=rebuild;
           if(rebuild.status!=='ok')throw Error(rebuild.error);
           worker=command(app,['preview',...args]);
-          const [data]=await once(createInterface({input:worker.stdout}),'line',{signal:AbortSignal.timeout(95000)});
+          const [data]=await once(createInterface({input:worker.stdout}),'line',{signal:AbortSignal.timeout(150000)});
           const address=JSON.parse(data);
           session=address[0]??address;
           if(!session.url)throw Error(session.error??'no preview URL');
@@ -229,14 +229,14 @@ async function browserTrial(app,args,path,label,edits,pool=false,release){
           r.editsMs.push(elapsed(t));
           continue;
         }
-        try{await visible(page,changed,6000)}
+        try{await visible(page,changed,project==='solidjs/solid-docs'?13000:6000)}
         catch(err){
           if(!err.message.includes('Timeout'))throw err;
           // Some dev servers rebuild HTML without notifying the browser.
           // Keep reload recovery separate from hot updates and time both.
           r.reloads=(r.reloads??0)+1;
           await page.reload({waitUntil:'domcontentloaded',timeout:30000});
-          await visible(page,changed);
+          await visible(page,changed,45000);
         }
         r.editsMs.push(elapsed(t));
       }
@@ -335,7 +335,8 @@ async function evaluate(p){
     const args=engine==='project'?['--project']:engine==='vite'?['--vite']:engine==='single'?['--entry',file]:nativeEntry?['--entry',nativeEntry]:[];
     // These upstream configs set a fixed port outside package.json.
     const port={'taniarascia/takenote':'3000','hakimel/reveal.js':'8000'}[p.repo];
-    const preview=engine==='project'&&port?[...args,'--port',port]:args;
+    const preview=engine==='project'&&frontend[p.repo]?[...args,'--',...frontend[p.repo]]:
+      engine==='project'&&port?[...args,'--port',port]:args;
     if(['all','build','evaluation'].includes(values.mode)){
       const build=checkoutApp('build');
       populate(build);
@@ -355,7 +356,15 @@ async function evaluate(p){
       r.vite=await stock({app,name:p.repo,file,label,logic:values.logic,expression:Boolean(values.expressions||values.logic)&&/\.(vue|[jt]sx?)$/.test(file)},+values.edits);
       return r;
     }
-    if((values.mode==='evaluation'&&engine==='project')||!['evaluation','latency','cached','pool'].includes(values.mode))r.cold=await browserTrial(app,preview,join(app,file),label,+values.edits);
+    if(p.repo==='solidjs/solid-docs'&&engine==='project'){
+      cpSync(new URL('./solid.config.ts',import.meta.url),join(app,'livepage.config.ts'));
+      // Both are transitive CommonJS dependencies of the pinned MDX tools.
+      for(const dep of ['source-map-js','error-stack-parser']){
+        const modules=join(app,'node_modules'),nested=join(modules,'.pnpm/node_modules',dep);
+        if(!existsSync(join(modules,dep))&&existsSync(nested))symlinkSync(nested,join(modules,dep),'junction');
+      }
+    }
+    if((values.mode==='evaluation'&&engine==='project')||!['evaluation','latency','cached','pool'].includes(values.mode))r.cold=await browserTrial(app,preview,join(app,file),label,+values.edits,false,null,p.repo);
     if(engine!=='project'&&values.mode!=='cold'){
       r.prepare=await run(app,['serve','--prepare',...args]);
       if(r.prepare.status!=='ok'&&values.mode==='evaluation'){
@@ -363,7 +372,7 @@ async function evaluate(p){
       }
       if(r.prepare.status==='ok'){
         if(['latency','evaluation'].includes(values.mode)){
-          r.latency=await measure({app,name:p.repo,sha:p.sha,mode:engine,args,file,label,editing:values.editing,logic:values.logic,expression:Boolean(values.editing||values.expressions||values.logic)&&/\.(vue|[jt]sx?)$/.test(file)},+values.edits);
+          r.latency=await measure({app,zip:values.zip,preload:values.preload,freshContext:values['fresh-context'],name:p.repo,sha:p.sha,mode:engine,args,file,label,editing:values.editing,logic:values.logic,expression:Boolean(values.editing||values.expressions||values.logic)&&/\.(vue|[jt]sx?)$/.test(file)},+values.edits);
           return r;
         }
         if(values.mode!=='pool')r.prepared=await browserTrial(app,args,join(app,file),label,+values.edits);

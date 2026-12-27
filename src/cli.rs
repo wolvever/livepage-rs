@@ -22,7 +22,7 @@ use std::{
 
 const HELP: &str = "livepage dev [DIR...] [-d]    Watch and warm projects. -d runs in background
     --vite                    Use local Vite development and hot updates
-    --project                 Run a trusted checkout's dev script in place
+    --project [-- BIN ARGS]   Run the dev script or a local frontend tool
   serve --prepare [--vite]    Cache a native template or Vite first page
     --snapshot FILE           Pack Vite for --template --snapshot FILE or -
   preview [CSS]               URL and revision, or inspect matching elements
@@ -38,6 +38,7 @@ const HELP: &str = "livepage dev [DIR...] [-d]    Watch and warm projects. -d ru
   build [DIR]                 Write dist. --outDir DIR or --zip FILE
     --base URL                Asset prefix. --web or --vite for Vite builds
     --project                 Run the project's release script in place
+    --dist DIR --zip FILE     Package existing output without rebuilding
     --target NAME             Browser editor or platform build
   stop [DIR]                  Stop this preview
 
@@ -130,9 +131,28 @@ fn running(path: &Path) -> Option<Client> {
 }
 
 fn build(mut args: Vec<String>, url: Option<&str>) -> Result<Value> {
+    if let Some(dir) = option(&mut args, "--dist")? {
+        let zip = option(&mut args, "--zip")?.context("provide --zip FILE")?;
+        ensure!(
+            args.is_empty() && url.is_none(),
+            "usage: livepage build --dist DIR --zip FILE"
+        );
+        return bundle::pack(Path::new(&dir), &env::current_dir()?.join(zip));
+    }
     if flag(&mut args, "--project") {
         ensure!(url.is_none(), "project builds require a local checkout");
-        return framework::build(&root(&args)?);
+        let zip = option(&mut args, "--zip")?;
+        let project = root(&args)?;
+        let result = framework::build(&project)?;
+        if let Some(zip) = zip {
+            let dir = project.join(result["output"].as_str().context("missing build output")?);
+            ensure!(
+                dir.join("index.html").is_file(),
+                "no static entry, use --dist with a complete deployment directory"
+            );
+            return bundle::pack(&dir, &project.join(zip));
+        }
+        return Ok(result);
     }
     let out = option(&mut args, "--outDir")?;
     let zip = option(&mut args, "--zip")?;
@@ -271,6 +291,11 @@ fn inspect(client: &Client, mut args: Vec<String>) -> Result<Value> {
 }
 
 pub fn run(mut args: Vec<String>) -> Result<bool> {
+    // Keep local tool options (including -C and --json) out of our parser.
+    let tool = args
+        .iter()
+        .position(|a| a == "--")
+        .map(|i| args.split_off(i).into_iter().skip(1).collect::<Vec<_>>());
     let machine = if flag(&mut args, "--json") {
         Format::Json
     } else {
@@ -291,6 +316,10 @@ pub fn run(mut args: Vec<String>) -> Result<bool> {
     };
     let cmd = args.remove(0);
     let name = cmd.as_str();
+    ensure!(
+        tool.is_none() || (name == "dev" && args.iter().any(|a| a == "--project")),
+        "use dev --project -- BIN ARGS"
+    );
     let value = match name {
         "-h" | "--help" | "help" => {
             println!("{HELP}");
@@ -309,7 +338,9 @@ pub fn run(mut args: Vec<String>) -> Result<bool> {
                 &root(&args)?,
                 port,
                 machine,
-                if name == "dev" {
+                if let Some(tool) = tool {
+                    framework::Run::Tool(tool)
+                } else if name == "dev" {
                     framework::Run::Dev
                 } else {
                     framework::Run::Preview

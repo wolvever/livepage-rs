@@ -879,10 +879,18 @@ fn inline_document(frame: &Frame) -> Option<Bytes> {
     } else {
         ""
     };
-    // Let Chrome request the Vite document while it parses the viewer.
+    // Start the inner document while the browser is parsing the viewer.
     // The initial frame is selected by the server, never by a user path.
-    let early = if frame.vite && frame.entry == "index.html" {
-        let src = if frame.root_route { "/" } else { "/site/" };
+    let early = if frame.entry == "index.html"
+        && (frame.vite || frame.site.as_ref().is_some_and(|files| files.len() > 1))
+    {
+        let src = if !frame.vite {
+            "/site/index.html"
+        } else if frame.root_route {
+            "/"
+        } else {
+            "/site/"
+        };
         format!(
             r#"<iframe data-livepage title="Page preview" src="{src}" style="position:fixed;inset:0;border:0;height:100%;width:100%"></iframe>"#
         )

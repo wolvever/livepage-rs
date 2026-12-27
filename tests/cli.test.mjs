@@ -109,7 +109,14 @@ test('preview can serve a Vite dist without starting a project or exposing sourc
   const {url}=JSON.parse((await once(child.stdout,'data',{signal:AbortSignal.timeout(5000)}))[0]);
   assert(url);
   assert.equal(await (await fetch(url)).text(),'<h1>Built page</h1>');
-  assert.match((await fetch(url+'app.js')).headers.get('content-type'),/javascript/);
+  const asset=await fetch(url+'app.js');
+  assert.match(asset.headers.get('content-type'),/javascript/);
+  const tag=asset.headers.get('etag');
+  assert(tag);
+  const headers={'if-none-match':tag};
+  assert.equal((await fetch(url+'app.js',{headers})).status,304);
+  await writeFile(join(out,'app.js'),'console.log(22)');
+  assert.equal(await (await fetch(url+'app.js',{headers})).text(),'console.log(22)');
   assert.equal((await fetch(url+'leak.txt')).status,404);
   assert.equal((await fetch(url+'missing.js')).status,404);
   assert.equal((await fetch(url+'dashboard',{headers:{accept:'text/html'}})).status,200);
@@ -346,4 +353,31 @@ test('pinned SDK output reuses binary files until an input changes',async t=>{
   await rm(join(app,'dist'),{recursive:true});
   await writeFile(join(app,'input'),Buffer.from([0,254]));
   assert.equal(build().source,'sdk');
+});
+
+test('project build packages the emitted site after a successful script',async t=>{
+  const {app}=await setup(t);
+  await writeFile(join(app,'package.json'),JSON.stringify({scripts:{build:'node build.cjs'}}));
+  await writeFile(join(app,'build.cjs'),`const fs=require('fs');fs.mkdirSync('dist');fs.writeFileSync('dist/index.html','compiled')`);
+  const result=raw(app,'build','--project','--zip','project.zip');
+  assert.equal(result.changed,1);
+  assert.equal(execFileSync('unzip',['-p',join(app,'project.zip'),'index.html']).toString(),'compiled');
+});
+
+test('package existing output without a build, keep binary assets and reject external links',async t=>{
+  const {app,dir}=await setup(t);
+  const dist=join(app,'public-build'),zip=join(dir,'release.zip');
+  await mkdir(join(dist,'assets'),{recursive:true});
+  await writeFile(join(dist,'index.html'),'<h1>Deployed</h1>');
+  const bytes=Buffer.from([0,255,1,127,32]);
+  await writeFile(join(dist,'assets','image.bin'),bytes);
+  await symlink('image.bin',join(dist,'assets','alias'));
+  const result=raw(app,'build','--dist',dist,'--zip',zip);
+  assert.equal(result.changed,3);
+  assert.equal(execFileSync('unzip',['-p',zip,'assets/alias']).toString(),'image.bin');
+  assert.deepEqual(execFileSync('unzip',['-p',zip,'assets/image.bin']),bytes);
+  assert.match(fail(app,'build','--dist',dist,'--zip',join(dist,'self.zip')),/outside/);
+  await symlink(join(app,'package.json'),join(dist,'link'));
+  assert.match(fail(app,'build','--dist',dist,'--zip',zip),/link/);
+  assert.deepEqual(execFileSync('unzip',['-p',zip,'assets/image.bin']),bytes);
 });

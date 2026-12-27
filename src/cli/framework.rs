@@ -63,6 +63,11 @@ fn script(root: &Path, choices: &[&str]) -> Result<(Command, String)> {
         npm.args(["--offline", "--ignore-scripts", "run", name]);
         npm
     };
+    configure(&mut cmd, root);
+    Ok((cmd, script.to_owned()))
+}
+
+fn configure(cmd: &mut Command, root: &Path) {
     cmd.current_dir(root)
         .env_remove("LIVEPAGE_TOKEN")
         .env_remove("LIVEPAGE_URL")
@@ -72,7 +77,6 @@ fn script(root: &Path, choices: &[&str]) -> Result<(Command, String)> {
         .env("GOMAXPROCS", crate::limits::workers().to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::from(io::stderr()));
-    Ok((cmd, script.to_owned()))
 }
 
 pub fn build(root: &Path) -> Result<Value> {
@@ -131,18 +135,21 @@ fn start(cmd: &mut Command) -> Result<(std::process::Child, Group)> {
 // Wait for an HTTP response before sending a browser to that address.
 fn ready(addr: SocketAddr) -> io::Result<bool> {
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(100))?;
-    stream.set_read_timeout(Some(Duration::from_secs(1)))?;
+    // A lazy SSR compiler may spend seconds on the first request. Dropping
+    // that request every second can restart work and starve the compiler.
+    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     write!(
         stream,
-        "HEAD / HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+        "HEAD / HTTP/1.1\r\nHost: {addr}\r\nAccept: text/html\r\nConnection: close\r\n\r\n"
     )?;
-    let mut prefix = [0; 5];
+    let mut prefix = [0; 12];
     stream.read_exact(&mut prefix)?;
-    Ok(&prefix == b"HTTP/")
+    Ok(prefix.starts_with(b"HTTP/") && !prefix.ends_with(b" 503"))
 }
 
 pub enum Run {
     Dev,
+    Tool(Vec<String>),
     Preview,
 }
 
@@ -151,6 +158,27 @@ pub fn serve(root: &Path, port: u16, format: Format, run: Run) -> Result<()> {
     let _budget = crate::limits::Framework::acquire()?;
     let (mut cmd, script) = match run {
         Run::Dev => script(root, &["dev", "start", "serve"])?,
+        Run::Tool(ref args) => {
+            let bin = args.first().context("provide a local tool after --")?;
+            ensure!(
+                bin.starts_with(|c: char| c.is_ascii_alphanumeric())
+                    && bin
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)),
+                "choose a tool name in node_modules/.bin"
+            );
+            let dir = root.join("node_modules/.bin");
+            let mut cmd = Command::new(dir.join(bin));
+            let mut paths = vec![dir];
+            if let Some(path) = env::var_os("PATH") {
+                paths.extend(env::split_paths(&path));
+            }
+            configure(&mut cmd, root);
+            cmd.args(&args[1..])
+                .env("PATH", env::join_paths(paths)?)
+                .env("NODE_ENV", "development");
+            (cmd, args.join(" "))
+        }
         Run::Preview if root.join(".output/server/index.mjs").is_file() => {
             // Nitro uses its own listener rather than the framework dev CLI.
             let mut node = Command::new("node");

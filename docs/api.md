@@ -122,6 +122,24 @@ Use `POST /v2/editor/actions` with `{"base":1,"action":"locate","selector":"vide
 
 A changed revision or source hash invalidates the target. Repeated elements require `scope:"all"` for a shared template change. In a direct React array map, `action:"locate"` can also find a unique string literal for the selected text. The response then includes `location.kind:"data"` with a one-based line and column. Send the same target with `scope:"one"` and `field:"text"` to change just that value. Ambiguous or computed values require a source edit. Conditional attributes, spreads and expressions can require a source edit. Copy rejects an explicit ID or key. Use the file API for structural changes beyond these operations.
 
+## Preload an embedded preview
+
+Use [previewSlot](../web/preview.js) in an editor that knows which page the user will open. Give the container a size and `position: relative`. Allocate the workspace on the host and pass only its preview URL to the browser.
+
+```js
+import {previewSlot} from './web/preview.js';
+const preview = previewSlot(document.querySelector('#canvas'));
+preview.warm(previewUrl);
+openButton.onclick = () => preview.open(previewUrl);
+closeButton.onclick = () => preview.close();
+```
+
+The slot keeps at most one pending frame beside the active one. A new selection or a `pagehide` event drops any unused frame. Selecting the active preview keeps its state. Calling `open` during loading reveals the same frame. `warm` resolves on the frame load event or returns false if cancelled. Apps can still be waiting for data. Check the rendered content separately when the task requires it.
+
+Preload only for the current user. The page runs scripts, uses storage and makes requests immediately. Cross-origin embedding requires the app to permit framing. Closing the frame releases the document. The host must also delete its workspace. Skip preloading if there is no likely next page or the sandbox has little free memory.
+
+For a sandbox that owns Chrome, keep one browser process and give each workspace its own browser context. Close the context when its workspace ends. This releases the editor and the preview together. Start a new context during template selection when startup time matters. The sandbox inspector already changes contexts on workspace switches. Keep a user's connected Chrome tab under user control.
+
 ## Workspace lifecycle
 
 On the pool port, `POST /v2/workspaces` accepts `{}` or a body such as `{"id":"demo","files":["src/App.tsx"]}`. It returns workspace credentials, ID, preview URL and an optional private directory. `DELETE /v2/workspaces/{id}` closes the listener. Reuse the ID to reopen saved history. A local `dev` session instead supports owner-only `DELETE /v2/session` via `livepage stop`.

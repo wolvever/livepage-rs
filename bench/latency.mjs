@@ -6,7 +6,10 @@ import {readFileSync} from 'node:fs';
 import {join,resolve} from 'node:path';
 import {createInterface} from 'node:readline';
 import {chromium} from 'playwright-core';
+import {chromeArgs} from '../scripts/headless.mjs';
 import {memory} from '../scripts/memory.mjs';
+import {archive} from './archive.mjs';
+import {editor} from './slot.mjs';
 import {change} from './change.mjs';
 import {request} from '../tests/http.mjs';
 
@@ -69,22 +72,29 @@ export async function fixtures(page,name){
   });
 }
 
-export async function measure({app,name,sha,mode,args=[],file,label,editing=false,expression=false,logic=false},count=20,setup){
-  const r={name,sha,mode,editing,expression,logic,serverStarts:0,resets:0,samples:[],stages:{}};
+export async function measure({app,name,sha,mode,args=[],file,label,editing=false,expression=false,logic=false,preload=false,freshContext=false,managed=preload||freshContext,zip=false},count=20,setup){
+  const r={name,sha,mode,editing,expression,logic,preload,freshContext,managed,serverStarts:0,resets:0,samples:[],stages:{}};
   let chrome,client,child,page,log='';
   const errors=[];
   try{
     r.stage='chrome';
-    chrome=await chromium.launchServer({channel:'chrome',proxy:{server:'http://127.0.0.1:1',bypass:'localhost,127.0.0.1,[::1]'}});
+    chrome=await chromium.launchServer({channel:'chrome',args:managed?chromeArgs:[],proxy:{server:'http://127.0.0.1:1',bypass:'localhost,127.0.0.1,[::1]'}});
     client=await chromium.connect(chrome.wsEndpoint());
     r.chrome=client.version();
-    page=await client.newPage({serviceWorkers:'block'});
-    await fixtures(page,name);
-    if(setup)await setup(page);
-    page.on('pageerror',e=>errors.push(e.message.slice(0,140)));
-    page.on('console',m=>{if(m.type()==='error')r.console=m.text().slice(0,140)});
-    let navigations=0;
-    page.on('framenavigated',()=>navigations++);
+    let host,cdp,navigations=0;
+    // A browser-owned page closes its private context on page.close().
+    // Keep Chrome running across workspace switches as the inspector does.
+    async function openPage(){
+      page=await client.newPage({serviceWorkers:'block'});
+      await fixtures(page,name);
+      if(setup)await setup(page);
+      host=preload?await editor(page):null;
+      page.on('pageerror',e=>errors.push(e.message.slice(0,140)));
+      page.on('console',m=>{if(m.type()==='error')r.console=m.text().slice(0,140)});
+      page.on('framenavigated',()=>navigations++);
+      cdp=await page.context().newCDPSession(page);
+    }
+    await openPage();
     r.stage='start';
     const env={...process.env,LIVEPAGE_PROFILE:'1',LIVEPAGE_BROWSER_WARM:'0'};
     delete env.LIVEPAGE_TOKEN;
@@ -105,7 +115,6 @@ export async function measure({app,name,sha,mode,args=[],file,label,editing=fals
     if(!admin.url)throw Error(admin.error??'no pool URL');
     r.readyMs=ms(start);
     const sample=()=>account(child.pid,chrome.process().pid);
-    const cdp=await page.context().newCDPSession(page);
     r.retained=[];
     r.bundled=env.LIVEPAGE_VITE_BUNDLED==='1';
     const source=readFileSync(join(app,file),'utf8');
@@ -125,15 +134,31 @@ export async function measure({app,name,sha,mode,args=[],file,label,editing=fals
       if(!res.ok)throw Error('workspace '+res.status);
       const workspace=await res.json();
       record.create=ms(begin);
-      await page.goto(workspace.previewUrl,{waitUntil:'domcontentloaded',timeout:20000});
+      if(freshContext&&i>0)await openPage();
+      const view=host?await host.warm(workspace.previewUrl):page;
+      if(!host)await page.goto(workspace.previewUrl,{waitUntil:'domcontentloaded',timeout:20000});
       record.dom=ms(begin);
-      await visible(page,label,editing?45000:12000);
+      // Chrome throttles animation in a hidden cross-site frame. During
+      // preload wait for real app content. Check paint after activation.
+      if(host){
+        await view.waitForFunction(text=>{
+          const doc=document.querySelector('iframe[data-livepage]')?.contentDocument??document;
+          return doc.body?.innerText.toLowerCase().includes(text.toLowerCase());
+        },label,{polling:16,timeout:12000});
+      }else await visible(view,label,editing?45000:12000);
       record.start=ms(begin);
-      if(name==='louislam/uptime-kuma'&&await page.evaluate(()=>document.querySelector('iframe[data-livepage]')?.contentDocument.body.innerText.includes('Page Not Found')))throw Error('unexpected 404 route');
+      if(host){
+        const reveal=now();
+        await host.open(workspace.previewUrl);
+        await visible(view,label);
+        record.open=ms(reveal);
+        record.total=ms(begin);
+      }
+      if(name==='louislam/uptime-kuma'&&await view.evaluate(()=>document.querySelector('iframe[data-livepage]')?.contentDocument.body.innerText.includes('Page Not Found')))throw Error('unexpected 404 route');
       if(errors.length)throw Error(errors[0]);
       if(i===0){
         r.initial=sample();
-        r.navigation=await page.evaluate(()=>{
+        r.navigation=await view.evaluate(()=>{
           const doc=document.querySelector('iframe[data-livepage]')?.contentDocument??document;
           const perf=doc.defaultView.performance;
           const resources=perf.getEntriesByType('resource');
@@ -149,7 +174,7 @@ export async function measure({app,name,sha,mode,args=[],file,label,editing=fals
       const result=await saved.json();
       record.save=ms(t);
       if(!saved.ok||result.savedRevision!==1)throw Error(result.error??'edit did not persist');
-      await visible(page,next,i===0?60000:12000);
+      await visible(view,next,i===0?60000:12000);
       record.edit=ms(t);
       record.navigations=navigations;
       if(errors.length)throw Error(errors[0]);
@@ -161,7 +186,10 @@ export async function measure({app,name,sha,mode,args=[],file,label,editing=fals
         const stats=i===0?r.edited:i===count?r.final:sample();
         r.retained.push({i,usedSize,documents,nodes,jsEventListeners,...stats});
       }
+      if(zip&&i===count)r.archive=archive(bin,app,workspace);
       const close=now();
+      if(host)await host.close();
+      if(freshContext)await page.close();
       const deleted=await request(admin,'DELETE workspaces/'+workspace.id);
       record.close=ms(close);
       if(!deleted.ok)throw Error('cleanup '+deleted.status);
@@ -185,7 +213,7 @@ export async function measure({app,name,sha,mode,args=[],file,label,editing=fals
     if(chrome)await chrome.kill().catch(()=>{});
     if(client)await client.close().catch(()=>{});
   }
-  for(const field of ['start','edit','create','dom','save','close']){
+  for(const field of ['start','open','total','edit','create','dom','save','close']){
     const times=r.samples.map(s=>s[field]).filter(Number.isFinite);
     if(times.length>=20)r[field]={p50:percentile(times,.5),p95:percentile(times,.95)};
   }

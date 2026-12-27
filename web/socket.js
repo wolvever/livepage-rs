@@ -297,7 +297,7 @@ async function showSite(frame){
     }finally{script.remove()}
     return;
   }
-  if(!lastHTML||(frame.vite&&!frame.hmr)||(frame.hmr&&lastHTML!==true)){
+  if(!lastHTML||(frame.vite&&!frame.hmr)||(frame.hmr&&lastHTML!==true)||(!frame.hmr&&frame.scripts)){
     // On the first edit to a prepared site, navigate only the inner frame.
     // Keep the viewer, diagnostics and control socket alive.
     const loading=!lastHTML&&site.hasAttribute('src');
@@ -336,7 +336,7 @@ async function showSite(frame){
   }
   const previous=lastHTML;
   lastHTML=next;
-  if(previous&&!frame.scripts&&parts(previous)===parts(next)&&parts(doc)===parts(next)&&
+  if(previous&&parts(previous)===parts(next)&&parts(doc)===parts(next)&&
       sync(doc.documentElement,previous.documentElement,next.documentElement)){
     for(const link of doc.querySelectorAll('link[rel="stylesheet"]')){
       const url=new URL(link.href);

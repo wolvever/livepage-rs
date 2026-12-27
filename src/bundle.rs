@@ -194,3 +194,84 @@ pub fn save(data: Vec<u8>, project: &Path, out: &Path, target: Target) -> Result
     }
     Ok(json!({"output":out,"files":names.len(),"bytes":total,"changed":changed}))
 }
+
+// The project's build tool already decided which bytes to deploy. Stream them
+// to a sibling temporary file, then publish the complete central directory.
+pub fn pack(dir: &Path, out: &Path) -> Result<Value> {
+    use std::io::{self, BufWriter};
+    use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
+
+    ensure!(
+        out.extension().is_some_and(|ext| ext == "zip"),
+        "--zip needs a .zip file"
+    );
+    let root = dir.canonicalize()?;
+    ensure!(
+        root.is_dir() && !dir.is_symlink(),
+        "choose an output directory without links"
+    );
+    let parent = out.parent().context("missing output parent")?;
+    fs::create_dir_all(parent)?;
+    ensure!(
+        !parent.canonicalize()?.starts_with(&root),
+        "write the ZIP outside the build directory"
+    );
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    let mut buffer = BufWriter::with_capacity(256 << 10, tmp.as_file_mut());
+    let mut archive = ZipWriter::new_stream(&mut buffer);
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    let mut count = 0;
+    let mut stack = vec![root.clone()];
+    while let Some(path) = stack.pop() {
+        let mut entries = fs::read_dir(path)?.collect::<io::Result<Vec<_>>>()?;
+        entries.sort_unstable_by_key(|e| e.file_name());
+        for entry in entries {
+            let path = entry.path();
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let relative = path.strip_prefix(&root)?;
+            let name = relative.to_str().context("non-UTF-8 output path")?;
+            ensure!(
+                !name.contains(':') && (cfg!(windows) || !name.contains('\\')),
+                "invalid ZIP path"
+            );
+            // Nitro and Vercel emit relative links between bundled packages.
+            // Preserve their identity, but never follow links while archiving.
+            if kind.is_symlink() {
+                let target = fs::read_link(&path)?;
+                ensure!(
+                    target.is_relative() && path.canonicalize().is_ok_and(|p| p.starts_with(&root)),
+                    "link outside build output"
+                );
+                let dest = target.to_str().context("non-UTF-8 link")?;
+                ensure!(!dest.contains([':', '\\']), "invalid link");
+                archive.add_symlink(name, dest, options)?;
+                count += 1;
+                continue;
+            }
+            ensure!(kind.is_file(), "special file in build output");
+            let mut src = fs::File::open(&path)?;
+            #[cfg(unix)]
+            let options = {
+                use std::os::unix::fs::PermissionsExt;
+                options.unix_permissions(src.metadata()?.permissions().mode() & 0o777)
+            };
+            archive.start_file_from_path(
+                relative,
+                options.large_file(src.metadata()?.len() >= u64::from(u32::MAX)),
+            )?;
+            io::copy(&mut src, &mut archive)?;
+            count += 1;
+        }
+    }
+    ensure!(count > 0, "empty build output");
+    archive.finish()?;
+    buffer.flush()?;
+    drop(buffer);
+    let bytes = tmp.as_file().metadata()?.len();
+    tmp.persist(out)?;
+    Ok(json!({"output":out,"bytes":bytes,"source":"dist","changed":count}))
+}

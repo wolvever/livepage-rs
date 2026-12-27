@@ -3,7 +3,7 @@ use super::*;
 use anyhow::{Context, ensure};
 use std::path::{Path as FsPath, PathBuf};
 
-fn read(root: &FsPath, name: &str, headers: &HeaderMap) -> Option<(&'static str, Vec<u8>)> {
+fn read(root: &FsPath, name: &str, headers: &HeaderMap) -> Option<Response> {
     let document = headers
         .get(header::ACCEPT)
         .and_then(|h| h.to_str().ok())
@@ -24,7 +24,8 @@ fn read(root: &FsPath, name: &str, headers: &HeaderMap) -> Option<(&'static str,
     if !file.exists() && document && file.extension().is_none() {
         file = root.join("index.html");
     }
-    if file.is_symlink() || !file.is_file() {
+    let metadata = file.symlink_metadata().ok()?;
+    if !metadata.is_file() {
         return None;
     }
     let mime = match file.extension()?.to_str()? {
@@ -37,18 +38,36 @@ fn read(root: &FsPath, name: &str, headers: &HeaderMap) -> Option<(&'static str,
         "html" | "htm" | "js" | "mjs" | "css" | "svg" => downloads::content(file.to_str()?),
         _ => crate::assets::mime(file.to_str()?).unwrap_or("application/octet-stream"),
     };
-    Some((mime, fs::read(file).ok()?))
+    // Revalidate the output on every request. Avoid opening, reading or
+    // sending the body again if the browser still holds this version.
+    let tag = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|time| format!(r#"W/"{:x}-{:x}""#, time.as_nanos(), metadata.len()));
+    let unchanged = headers
+        .get(header::IF_NONE_MATCH)
+        .zip(tag.as_deref())
+        .is_some_and(|(value, tag)| value == tag);
+    let mut response = if unchanged {
+        StatusCode::NOT_MODIFIED.into_response()
+    } else {
+        ([(header::CONTENT_TYPE, mime)], fs::read(file).ok()?).into_response()
+    };
+    if let Some(tag) = tag {
+        response
+            .headers_mut()
+            .insert(header::ETAG, tag.parse().ok()?);
+    }
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-cache"),
+    );
+    Some(response)
 }
 async fn serve(root: Arc<PathBuf>, path: String, headers: HeaderMap) -> Response {
     match tokio::task::spawn_blocking(move || read(&root, &path, &headers)).await {
-        Ok(Some((mime, bytes))) => (
-            [
-                (header::CONTENT_TYPE, mime),
-                (header::CACHE_CONTROL, "no-cache"),
-            ],
-            bytes,
-        )
-            .into_response(),
+        Ok(Some(response)) => response,
         _ => StatusCode::NOT_FOUND.into_response(),
     }
 }
