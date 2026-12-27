@@ -215,7 +215,8 @@ fn batch(
 // Keep one source index beside the live Vite worker. Most entries are shared
 // Arc pointers. Only new bytes and tombstones cross the pipe after the first load.
 pub struct DevServer {
-    layers: Option<Arc<Layers>>,
+    pub layers: Arc<Layers>,
+    private: bool,
     worker: Tools,
     synced: std::sync::Mutex<Option<Overlay>>,
 }
@@ -226,9 +227,10 @@ enum Update<'a> {
 }
 
 impl DevServer {
-    pub fn new(root: &Path) -> Self {
+    pub fn new(root: &Path, layers: Arc<Layers>) -> Self {
         Self {
-            layers: None,
+            layers,
+            private: false,
             worker: Tools::worker(root, "vite-dev.mjs"),
             synced: Default::default(),
         }
@@ -237,7 +239,8 @@ impl DevServer {
     pub fn private(root: &Path, layers: Arc<Layers>) -> Self {
         Self {
             worker: Tools::with_layers(root, "vite-dev.mjs", Some(Arc::clone(&layers))),
-            layers: Some(layers),
+            layers,
+            private: true,
             synced: Default::default(),
         }
     }
@@ -254,7 +257,7 @@ impl DevServer {
     }
 
     pub fn reset(&self) -> bool {
-        self.layers.is_some() && self.update(Overlay::new(), Update::Reset).is_ok()
+        self.private && self.update(Overlay::new(), Update::Reset).is_ok()
     }
 
     fn update(&self, files: Overlay, update: Update) -> Result<u16> {
@@ -274,23 +277,37 @@ impl DevServer {
         if reset && synced.is_none() {
             bail!("no active worker");
         }
-        let binary = || {
-            files
-                .keys()
-                .filter(|p| crate::assets::mime(p).is_some())
-                .collect::<Vec<_>>()
-        };
         let boot = || {
-            self.worker.run(serde_json::json!({
-                "files":files,"binary":binary(),"private":self.layers.is_some(),
+            // Pooled workers receive their base through a mounted layer.
+            // A local worker needs the whole tree only on boot or restart.
+            let mut snapshot = serde_json::to_value(&files)?;
+            let mut binary = Vec::new();
+            if !self.private {
+                let values = snapshot
+                    .as_object_mut()
+                    .ok_or_else(|| anyhow!("invalid overlay"))?;
+                for (name, text) in &self.layers.files {
+                    if !files.contains_key(name) {
+                        values.insert(name.clone(), serde_json::json!(text));
+                    }
+                    if crate::assets::mime(name).is_some() {
+                        binary.push(name);
+                    }
+                }
+                values.retain(|_, data| !data.is_null());
+            }
+            let mut input = serde_json::json!({
+                "binary":binary,"private":self.private,
                 "host":host,"warm":matches!(update,Update::Warm)
-            }))
+            });
+            input["files"] = snapshot;
+            self.worker.run(input)
         };
         let result = if let Some(prev) = synced.take() {
-            let (changes, added) = delta(self.layers.as_deref(), &prev, &files);
+            let (changes, added) = delta(Some(&self.layers), &prev, &files);
             match self
                 .worker
-                .run(serde_json::json!({"changes":changes,"added":added,"binary":binary(),"host":host,"reset":reset,"warm":reset}))
+                .run(serde_json::json!({"changes":changes,"added":added,"binary":[],"host":host,"reset":reset,"warm":reset}))
             {
                 Err(error) if !reset && (error.is::<std::io::Error>() || error.is::<serde_json::Error>()) => {
                     boot()?

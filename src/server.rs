@@ -644,7 +644,16 @@ pub(crate) fn update(
                 .iter()
                 .any(|tag| lower.contains(tag))
         });
-        return json!({"revision":frame.revision,"incomplete":frame.incomplete,"site":entry,"root":frame.root_route,"hmr":frame.dev_port.is_some(),"vite":frame.vite,"scripts":scripts,"document":inline,"binding":prev.is_some() && crate::prepared::binding::active(site)}).to_string();
+        // Send small compiled changes with their revision. A later GET can
+        // observe a newer save while the browser is still applying this one.
+        let binding = prev.is_some() && crate::prepared::binding::active(site);
+        let patch = site
+            .get(crate::prepared::binding::SCRIPT)
+            .filter(|code| binding && code.len() <= 32 * 1024);
+        return json!({"revision":frame.revision,"incomplete":frame.incomplete,"site":entry,
+            "root":frame.root_route,"hmr":frame.dev_port.is_some(),"vite":frame.vite,
+            "scripts":scripts,"document":inline,"binding":binding,"patch":patch})
+        .to_string();
     }
     let css = prev
         .is_none_or(|last| !Arc::ptr_eq(&frame.css, &last.css))
@@ -1083,13 +1092,18 @@ fn listen(start: impl FnOnce(String, String) -> Result<(Router, Option<Shared>)>
     Ok(())
 }
 
-fn local(mut project: Project, storage: Storage) -> Result<(Workspace, Option<String>)> {
+fn local(
+    mut project: Project,
+    storage: Storage,
+    vite_host: Option<String>,
+) -> Result<(Workspace, Option<String>)> {
     let mut profile = crate::profile::Startup::start();
     let db = store::open(&project, storage)?;
     if store::recover(&db, &project.root)? {
-        let dev = project.dev.take();
         project = Project::open(project.root, project.graph.entry)?;
-        project.dev = dev;
+    }
+    if let Some(host) = vite_host {
+        project.local_vite(host)?;
     }
     let mut workspace = Workspace::new(project, db, "local".into(), Session::Local)?;
     profile.mark("journal");
@@ -1102,7 +1116,7 @@ fn local(mut project: Project, storage: Storage) -> Result<(Workspace, Option<St
 }
 
 pub fn serve(project: Project, storage: Storage) -> Result<()> {
-    let (workspace, error) = local(project, storage)?;
+    let (workspace, error) = local(project, storage, None)?;
     listen(|host, token| {
         let app = App::new(workspace, host, &token, None, error)?;
         Ok((

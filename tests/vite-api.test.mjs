@@ -106,6 +106,15 @@ test('initial font assets and type declarations do not count as private source c
   assert(!generatedAtBoot('change','public/fonts/display.woff2'));
 });
 
+test('Vite client pretransforms own the import walk after the entry',async()=>{
+  const visits=[];
+  const client={config:{dev:{preTransformRequests:true}},
+    async transformRequest(url){visits.push(url)},
+    moduleGraph:{async getModuleByUrl(){return {importedModules:[{url:'/nested'}]}}}};
+  await warmGraph({environments:{client}},['/entry.ts']);
+  assert.deepEqual(visits,['/entry.ts']);
+});
+
 test('a slow sibling cannot block the next static import during warmup',async()=>{
   const visits=[];
   const slow=Promise.withResolvers();

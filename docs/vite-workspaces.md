@@ -19,7 +19,7 @@ Recycling is conservative. New or removed files, edits outside loaded source mod
 ## Which work can stay warm
 
 * A template pool can mount one unused origin in the sandbox Chrome session. The first new workspace can claim it once. When the last inspected workspace closes, the pool can prepare another clean origin. Simultaneous opens, named workspaces, edits that start Vite and new user tabs still pay for their own page loads. Set `LIVEPAGE_BROWSER_WARM=0` for a viewer-only service. Avoid preparing pages with side effects on load.
-* The prepared Vite preview marks simple static text in React 18+ JSX and Vue 3 templates. A single edit to a marked child can replace it with text or a closed expression such as `{6 * 7}` or `{{ Math.round(41.8) }}`. Rust validates the source context and expression. The browser runs a small script and the framework renders the new value in the current document. The saved source remains authoritative. Changes that require component scope, new imports or arbitrary calls go through Vite. The first such change can start a server.
+* The prepared Vite preview marks simple static text in React 18+ JSX and Vue 3 templates. A single edit to a marked child can replace it with text or a closed expression such as `{6 * 7}` or `{{ Math.round(41.8) }}`. Rust validates the source context and expression. The browser runs a small script and the framework renders the new value in the current document. The saved source remains authoritative. A marked React component or Vue interpolation can also use a new sibling JS or TS helper with named function exports. Save both files together. Further edits to the same pair can reuse the original compiled page. The socket carries updates up to 32 KiB with their revision. Larger updates and page reloads fetch a script. Unsupported imports, effects and other changes start Vite.
 * Production builds always read the source without preview bindings. Both local Vite sessions and template workspaces can keep one [Vite builder](https://vite.dev/guide/api-javascript.html) and its private directory for a burst of exports from one workspace with the same base URL. Changes to existing JS, TS, JSX, TSX or Vue files under `src/` update that directory. File additions, deletions and other input changes discard it. When a build needs a new private directory, LivePage also replaces the worker so framework modules cannot keep the old directory. Vite still runs a production build. Use `LIVEPAGE_BUILD_REUSE=0` for configurations that keep mutable build state.
 * To test bundled development on Vite 8.1 or later, set `LIVEPAGE_VITE_BUNDLED=1` and request editing mode. This is experimental. LivePage discards the server after each lease in this mode.
 
@@ -47,6 +47,15 @@ Use a configured S3 client for MinIO, RustFS or Ceph RGW. Credentials and endpoi
 ```sh
 livepage serve /app --template --snapshot /templates/shop.lp --json
 ```
+
+For repeated starts from a mounted snapshot, set `LIVEPAGE_SNAPSHOT_CACHE` to a private directory on node-local storage. Set `LIVEPAGE_SNAPSHOT_DIGEST` to the expected revision from the deployment manifest. For example, a pod can run this command.
+
+```sh
+LIVEPAGE_SNAPSHOT_CACHE=/scratch/livepage LIVEPAGE_SNAPSHOT_DIGEST="$DIGEST" \
+  livepage serve /app --template --snapshot /templates/shop.lp --json
+```
+
+On a hit the reader verifies the local checksum and pinned digest before opening the pool. A miss or damaged entry triggers a read of the mounted file. A successful read replaces the cache file atomically. Each digest occupies one `<digest>.lp` file. The host can delete old revisions to bound disk use. Use a separate directory for the remote source and the local cache. A cache write failure leaves the verified in-memory template usable. A stream on stdin always consumes the supplied object. To reuse a download from S3, mount the object or stage the pinned file locally before launch.
 
 The reader makes one sequential pass over the object. It checks the format, checksum, Vite package metadata, environment and available local lockfiles, then constructs the source graph in memory. It does not traverse the builder checkout. The 192 MiB encoded size limit applies before parsing. Allow extra space during decoding. The image owner must ensure the installed packages match the lockfile. A snapshot omits dependencies and workspace history. The host still needs Node for Vite editing and builds.
 

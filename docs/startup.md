@@ -28,7 +28,9 @@ LIVEPAGE_PROFILE=1 livepage dev . --json
 
 The URL and status stay on stdout. Stage timings in milliseconds go to stderr. `workspace-and-render` includes journal work, compilation and any Vite work. The nested `journal`, `vite-import`, `vite-snapshot` and `vite-create-server` times are parts of that total. The last stage includes configuration and framework initialization. Process launch and the browser are outside these Rust timers.
 
-Vite starts up to three transforms at once and follows up to 32 modules. A completed transform can start the next static import while a sibling is still running. The import walk overlaps the first navigation. On Vite 6 and later, large versioned dependencies that Vite marks immutable can use the optimizer's separate source map. The browser can request the map when debugging.
+LivePage starts at the HTML entries and lets Vite schedule static imports when the client has pretransforms enabled. The fallback walk starts up to three transforms at once and follows up to 32 modules. A completed transform can start the next static import while a sibling is still running. The import walk overlaps the first navigation. On Vite 6 and later, large versioned dependencies that Vite marks immutable can use the optimizer's separate source map. The browser can request the map when debugging. For local optimizer JavaScript with a version hash and Vite’s immutable response, Chrome can reuse its private cache for one hour. Source requests still revalidate.
+
+Direct Vite sessions keep the initial checkout in a shared Rust layer. Each save compares the local overlay with the last synchronized overlay. A worker restart receives the full current tree. Discovery shares up to 32,768 names and directory records between source, asset and configuration scans. With `LIVEPAGE_PROFILE=1`, the `directories` line reports actual listings and repeated visits served from this in-memory index. Each new checkout scan builds a fresh index.
 
 With `LIVEPAGE_PROFILE=1`, use the following boundaries. Start the server with this variable to profile a build served by an existing session.
 

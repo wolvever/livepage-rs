@@ -11,7 +11,7 @@ use swc_core::{
     },
 };
 
-pub(super) const SCRIPT: &str = "__lp_value.js";
+pub(crate) const SCRIPT: &str = "__lp_value.js";
 const TAG: &str = r#"<script src="/site/__lp_value.js"></script>"#;
 
 fn closed(expr: &Expr, functions: &[String]) -> bool {

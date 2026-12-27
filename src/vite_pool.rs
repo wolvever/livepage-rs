@@ -42,7 +42,7 @@ pub fn delta(base: Option<&Layers>, before: &Overlay, after: &Overlay) -> (Value
 }
 
 pub struct Layers {
-    files: Site,
+    pub files: Site,
     objects: Arc<crate::project::objects::Objects>,
     documents: Site,
     pub routes: Vec<String>,

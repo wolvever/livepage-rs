@@ -465,7 +465,13 @@ impl Workspace {
         let pending = self
             .project
             .prepared_page()
-            .then(|| crate::prepared::component::Pending::new(original, edit))
+            .then(|| {
+                crate::prepared::component::Pending::new(
+                    original,
+                    edit,
+                    self.project.pending.as_ref(),
+                )
+            })
             .flatten();
         self.project.graph.apply(edit)?;
         self.project.pending = pending;

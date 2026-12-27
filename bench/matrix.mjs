@@ -16,9 +16,10 @@ import {stock} from './vite.mjs';
 import {fixtures,measure} from './latency.mjs';
 
 const {positionals:[dir,...names],values}=parseArgs({allowPositionals:true,options:{
-  'fresh-context':{type:'boolean'},zip:{type:'boolean'},preload:{type:'boolean'},logic:{type:'boolean'},expressions:{type:'boolean'},editing:{type:'boolean'},local:{type:'boolean'},deps:{type:'string'},edits:{type:'string',default:'20'},engine:{type:'string'},mode:{type:'string',default:'all'}
+  navigations:{type:'string',default:'1'},'fresh-context':{type:'boolean'},zip:{type:'boolean'},preload:{type:'boolean'},logic:{type:'boolean'},expressions:{type:'boolean'},editing:{type:'boolean'},local:{type:'boolean'},deps:{type:'string'},edits:{type:'string',default:'20'},engine:{type:'string'},mode:{type:'string',default:'all'}
 }});
 if(!dir||!values.deps||!Number.isInteger(+values.edits)||+values.edits<0
+  ||!Number.isSafeInteger(+values.navigations)||+values.navigations<1
   ||!['all','build','browser','cold','cached','pool','latency','evaluation','stock','release'].includes(values.mode)
   ||(values.engine&&!['native','vite','project','single'].includes(values.engine)))throw Error('matrix.mjs CORPUS [owner/repo ...] --deps DIR');
 const bin=resolve(process.env.CARGO_TARGET_DIR??'target','release/livepage');
@@ -210,14 +211,16 @@ async function browserTrial(app,args,path,label,edits,pool=false,release,project
     const vite=args.includes('--vite')&&!release;
     if(vite)r.firstTraffic=await traffic(page);
     const repeats=[];
-    for(let n=0;n<(release?20:1);n++){
+    const count=release?20:+values.navigations;
+    for(let n=0;n<count;n++){
       const repeat=now();
       await load();
       repeats.push(elapsed(repeat));
     }
     r.warmMs=repeats[0];
     if(vite)r.repeatTraffic=await traffic(page);
-    if(release)r.warmP95Ms=repeats.sort((a,b)=>a-b)[18];
+    if(repeats.length>1)r.navigationsMs=repeats;
+    if(repeats.length>=20)r.warmP95Ms=[...repeats].sort((a,b)=>a-b)[Math.ceil(.95*count)-1];
     r.stage='account';
     r.initial=account(worker.pid,chrome.process().pid);
     if(edits){

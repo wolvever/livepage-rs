@@ -5,6 +5,20 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs, io::Write, path::Path, sync::Arc};
 
+type Entry = (std::ffi::OsString, fs::FileType);
+type Listing = Box<dyn Iterator<Item = std::io::Result<Entry>>>;
+
+// Source, input and asset discovery overlap. Retain names and types only
+// for this scan, without keeping a descriptor open for each directory.
+#[derive(Default)]
+struct Scan {
+    directories: BTreeMap<std::path::PathBuf, Arc<Vec<Entry>>>,
+    outputs: BTreeMap<std::path::PathBuf, bool>,
+    count: usize,
+    hits: usize,
+    reads: usize,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 pub struct Manifest {
     stamps: BTreeMap<String, [u64; 7]>,
@@ -13,6 +27,8 @@ pub struct Manifest {
     learning: bool,
     #[serde(skip)]
     changed: bool,
+    #[serde(skip)]
+    scan: Scan,
 }
 
 impl Manifest {
@@ -39,6 +55,58 @@ impl Manifest {
         .unwrap_or_default();
         cache.learning = usage.is_some();
         cache
+    }
+
+    pub fn entries(&mut self, dir: &Path) -> std::io::Result<Listing> {
+        let scan = &mut self.scan;
+        let items = if let Some(items) = scan.directories.get(dir) {
+            scan.hits += 1;
+            Arc::clone(items)
+        } else {
+            scan.reads += 1;
+            let mut stream = fs::read_dir(dir)?.map(|item| {
+                let item = item?;
+                Ok((item.file_name(), item.file_type()?))
+            });
+            let budget = 32768usize.saturating_sub(scan.count);
+            if budget == 0 {
+                return Ok(Box::new(stream));
+            }
+            let entries = stream
+                .by_ref()
+                .take(budget)
+                .collect::<std::io::Result<Vec<_>>>()?;
+            if entries.len() == budget {
+                return Ok(Box::new(entries.into_iter().map(Ok).chain(stream)));
+            }
+            scan.count += entries.len() + 1;
+            let items = Arc::new(entries);
+            scan.directories.insert(dir.to_owned(), Arc::clone(&items));
+            items
+        };
+        Ok(Box::new(
+            (0..items.len()).map(move |i| Ok(items[i].clone())),
+        ))
+    }
+
+    pub fn is_output(&mut self, root: &Path, path: &Path) -> bool {
+        // An absent output registry is common on a read-only template.
+        // Check once per root instead of probing a marker for every folder.
+        let exists = *self
+            .scan
+            .outputs
+            .entry(root.to_owned())
+            .or_insert_with(|| root.join(".livepage/outputs").is_dir());
+        exists && crate::bundle::is_output(root, path)
+    }
+
+    pub fn profile(&self) {
+        if std::env::var_os("LIVEPAGE_PROFILE").as_deref() == Some("1".as_ref()) {
+            eprintln!(
+                "livepage directories read={} reused={}",
+                self.scan.reads, self.scan.hits
+            );
+        }
     }
 
     pub fn get(
