@@ -134,17 +134,39 @@ fn ready(addr: SocketAddr) -> io::Result<bool> {
     stream.set_read_timeout(Some(Duration::from_secs(1)))?;
     write!(
         stream,
-        "OPTIONS / HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+        "HEAD / HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
     )?;
     let mut prefix = [0; 5];
     stream.read_exact(&mut prefix)?;
     Ok(&prefix == b"HTTP/")
 }
 
-pub fn dev(root: &Path, port: u16, format: Format) -> Result<()> {
+pub enum Run {
+    Dev,
+    Preview,
+}
+
+pub fn serve(root: &Path, port: u16, format: Format, run: Run) -> Result<()> {
     crate::limits::monitor();
     let _budget = crate::limits::Framework::acquire()?;
-    let (mut cmd, script) = script(root, &["dev", "start", "serve"])?;
+    let (mut cmd, script) = match run {
+        Run::Dev => script(root, &["dev", "start", "serve"])?,
+        Run::Preview if root.join(".output/server/index.mjs").is_file() => {
+            // Nitro uses its own listener rather than the framework dev CLI.
+            let mut node = Command::new("node");
+            node.arg(".output/server/index.mjs")
+                .current_dir(root)
+                .env_remove("LIVEPAGE_TOKEN")
+                .env_remove("LIVEPAGE_URL")
+                .stdin(Stdio::null())
+                .stdout(Stdio::from(io::stderr()));
+            (node, "node".into())
+        }
+        Run::Preview if root.join(".next/BUILD_ID").is_file() => {
+            script(root, &["start", "preview"])?
+        }
+        Run::Preview => script(root, &["preview", "start", "serve"])?,
+    };
     let cli = script.split_whitespace().next().unwrap_or("");
     if cli == "astro" {
         // Astro detects coding agents and forks another server. LivePage
@@ -167,6 +189,9 @@ pub fn dev(root: &Path, port: u16, format: Format) -> Result<()> {
         "project specifies port {}",
         addr.port()
     );
+    if matches!(run, Run::Preview) {
+        cmd.env("NODE_ENV", "production");
+    }
     cmd.env("HOST", "127.0.0.1")
         .env("PORT", addr.port().to_string());
     if matches!(

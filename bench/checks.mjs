@@ -13,7 +13,7 @@ export const checks = {
   'excalidraw/excalidraw':['project','components/AppWelcomeScreen.tsx','Browser storage can be cleared unexpectedly.'],
   'TanStack/query':['native','src/index.tsx','✨'],
   'gothinkster/react-redux-realworld-example-app':['native','src/components/Home/Banner.js','A place to share your knowledge.'],
-  'taniarascia/takenote':['project','src/client/utils/constants.ts','All Notes'],
+  'taniarascia/takenote':['project','src/client/components/LandingPage.tsx','A web-based notes app for developers.'],
   'shadcn-ui/taxonomy':['project','app/(marketing)/layout.tsx','Login'],
   'vercel/commerce':['project','components/layout/footer.tsx','All rights reserved.'],
   'tldraw/make-real':['project','app/components/MakeRealButton.tsx','Make Real'],
@@ -27,7 +27,7 @@ export const checks = {
   'nuxt/hackernews':['project','utils/api.ts','Ask'],
   'elk-zone/elk':['project','locales/en.json','Sign in'],
   'sveltejs/realworld':['project','src/routes/+page.svelte','A place to share your knowledge.'],
-  'solidjs/solid-docs':['project','osmium/src/i18n/dictionaries/en/ui.ts','Effortless UIs with Reactive Precision.'],
+  'solidjs/solid-docs':['project','src/routes/(0)index.mdx','Solid is a modern JavaScript framework'],
   'preactjs/preact-www':['project','content/en/index.md','Switch to Preact'],
   'satnaing/astro-paper':['project','src/pages/index.astro','Mingalaba'],
   'gothinkster/angular-realworld-example-app':['project','src/app/core/layout/header.component.html','Sign in']

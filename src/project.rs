@@ -81,7 +81,7 @@ pub struct Project {
     pub(crate) host: Option<String>,
     layers: Option<Arc<crate::vite_pool::Layers>>,
     spare: Arc<Mutex<Option<Arc<crate::tools::DevServer>>>>,
-    pub(crate) pending: Option<(String, Arc<String>)>,
+    pub(crate) pending: Option<crate::prepared::component::Pending>,
     imports_only: bool,
     pub root: PathBuf,
     pub assets: Arc<Site>,
@@ -877,14 +877,12 @@ impl Project {
                 })?;
             self.waiting = false;
         }
-        if let Some((name, old)) = self.pending.take()
+        if let Some(pending) = self.pending.take()
             && let Some(frame) = &self.frame
             && frame.revision + 1 == self.graph.draft.revision
             && !self.graph.draft.is_open()
-            && let Some(new) = self.graph.draft.text(&name)
             && let Some(page) = frame.site.as_deref()
-            && let Some(next) = crate::prepared::binding::patch(page, &name, &old, &new)
-                .or_else(|| crate::prepared::literal(&self.tools, page, &name, &old, &new))
+            && let Some(next) = pending.patch(&self.tools, page, &self.graph.draft)
         {
             return self.site(Backend::Prepared(next));
         }

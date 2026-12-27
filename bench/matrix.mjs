@@ -10,13 +10,14 @@ import {chromium} from 'playwright-core';
 import {memory} from '../scripts/memory.mjs';
 import {checkout,projects,verify} from './corpus.mjs';
 import {checks} from './checks.mjs';
-import {measure} from './latency.mjs';
+import {stock} from './vite.mjs';
+import {fixtures,measure} from './latency.mjs';
 
 const {positionals:[dir,...names],values}=parseArgs({allowPositionals:true,options:{
-  expressions:{type:'boolean'},editing:{type:'boolean'},local:{type:'boolean'},deps:{type:'string'},edits:{type:'string',default:'20'},engine:{type:'string'},mode:{type:'string',default:'all'}
+  logic:{type:'boolean'},expressions:{type:'boolean'},editing:{type:'boolean'},local:{type:'boolean'},deps:{type:'string'},edits:{type:'string',default:'20'},engine:{type:'string'},mode:{type:'string',default:'all'}
 }});
 if(!dir||!values.deps||!Number.isInteger(+values.edits)||+values.edits<0
-  ||!['all','build','browser','cold','cached','pool','latency','evaluation'].includes(values.mode)
+  ||!['all','build','browser','cold','cached','pool','latency','evaluation','stock','release'].includes(values.mode)
   ||(values.engine&&!['native','vite','project','single'].includes(values.engine)))throw Error('matrix.mjs CORPUS [owner/repo ...] --deps DIR');
 const bin=resolve(process.env.CARGO_TARGET_DIR??'target','release/livepage');
 const now=()=>performance.now();
@@ -95,7 +96,7 @@ function account(pid,chrome){
   const mib=server.physicalMiB!=null?'physicalMiB':'rssMiB';
   return {server,browser,totalMiB:+(server[mib]+browser[mib]).toFixed(1),cpuMs:server.cpuMs+browser.cpuMs};
 }
-async function browserTrial(app,args,path,label,edits,pool=false){
+async function browserTrial(app,args,path,label,edits,pool=false,release){
   const r={stages:{}};
   let source;
   const started=now();
@@ -132,10 +133,11 @@ async function browserTrial(app,args,path,label,edits,pool=false){
       if(pathname.includes('/.netlify/functions/repos'))return route.fulfill({json:[]});
       return route.continue();
     });
+    if(release)await fixtures(page,release);
     r.chromeMs=elapsed(started);
     r.stage='start';
     const start=now();
-    worker=command(app,pool?['serve','--template',...args]:['dev',...args],r.stages);
+    worker=command(app,pool?['serve','--template',...args]:[release?'preview':'dev',...args],r.stages);
     // Keep a live process sample even if the framework exits before listening.
     const pending=setTimeout(()=>{
       if(worker.exitCode===null)try{r.pending=account(worker.pid,chrome.process().pid)}catch{}
@@ -191,9 +193,14 @@ async function browserTrial(app,args,path,label,edits,pool=false){
     await load();
     r.startToPageMs=elapsed(start);
     r.freshChromeMs=elapsed(started);
-    const repeat=now();
-    await load();
-    r.warmMs=elapsed(repeat);
+    const repeats=[];
+    for(let n=0;n<(release?20:1);n++){
+      const repeat=now();
+      await load();
+      repeats.push(elapsed(repeat));
+    }
+    r.warmMs=repeats[0];
+    if(release)r.warmP95Ms=repeats.sort((a,b)=>a-b)[18];
     r.stage='account';
     r.initial=account(worker.pid,chrome.process().pid);
     if(edits){
@@ -207,6 +214,21 @@ async function browserTrial(app,args,path,label,edits,pool=false){
         const next=source.replace(key,key===label?changed:key+" lp"+i+"!");
         const t=now();
         writeFileSync(path,next);
+        if(release){
+          await stop(worker);
+          const rebuild=await run(app,['build','--project']);
+          r.rebuild=rebuild;
+          if(rebuild.status!=='ok')throw Error(rebuild.error);
+          worker=command(app,['preview',...args]);
+          const [data]=await once(createInterface({input:worker.stdout}),'line',{signal:AbortSignal.timeout(95000)});
+          const address=JSON.parse(data);
+          session=address[0]??address;
+          if(!session.url)throw Error(session.error??'no preview URL');
+          await page.goto(session.url,{waitUntil:'domcontentloaded',timeout:60000});
+          await visible(page,changed,60000);
+          r.editsMs.push(elapsed(t));
+          continue;
+        }
         try{await visible(page,changed,6000)}
         catch(err){
           if(!err.message.includes('Timeout'))throw err;
@@ -322,6 +344,17 @@ async function evaluate(p){
     }
     if(values.mode==='latency'&&engine==='project')return {...r,skipped:'no template pool for project scripts'};
     populate(app);
+    if(values.mode==='release'){
+      r.build=await run(app,['build','--project']);
+      if(r.build.status!=='ok')return r;
+      const serve=['solidjs/solid-docs','taniarascia/takenote'].includes(p.repo)?['--dist','dist']:['--project'];
+      r.release=await browserTrial(app,serve,join(app,file),label,1,false,p.repo);
+      return r;
+    }
+    if(values.mode==='stock'){
+      r.vite=await stock({app,name:p.repo,file,label,logic:values.logic,expression:Boolean(values.expressions||values.logic)&&/\.(vue|[jt]sx?)$/.test(file)},+values.edits);
+      return r;
+    }
     if((values.mode==='evaluation'&&engine==='project')||!['evaluation','latency','cached','pool'].includes(values.mode))r.cold=await browserTrial(app,preview,join(app,file),label,+values.edits);
     if(engine!=='project'&&values.mode!=='cold'){
       r.prepare=await run(app,['serve','--prepare',...args]);
@@ -330,7 +363,7 @@ async function evaluate(p){
       }
       if(r.prepare.status==='ok'){
         if(['latency','evaluation'].includes(values.mode)){
-          r.latency=await measure({app,name:p.repo,sha:p.sha,mode:engine,args,file,label,editing:values.editing,expression:Boolean(values.editing||values.expressions)&&/\.(vue|[jt]sx?)$/.test(file)},+values.edits);
+          r.latency=await measure({app,name:p.repo,sha:p.sha,mode:engine,args,file,label,editing:values.editing,logic:values.logic,expression:Boolean(values.editing||values.expressions||values.logic)&&/\.(vue|[jt]sx?)$/.test(file)},+values.edits);
           return r;
         }
         if(values.mode!=='pool')r.prepared=await browserTrial(app,args,join(app,file),label,+values.edits);

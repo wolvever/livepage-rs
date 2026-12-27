@@ -1,6 +1,7 @@
 // A first page is an immutable production build. The first source change switches
 // to the live development server. Do not put /site/ URLs into a release archive.
 pub mod binding;
+pub mod component;
 use crate::project::{Project, Site, ViteConfig};
 use anyhow::{Result, ensure};
 use std::{fs, io::Write, path::Path};

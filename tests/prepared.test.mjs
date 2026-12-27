@@ -582,3 +582,86 @@ test('a failed Vite startup releases the worker even when project timers survive
   const timeout=setTimeout(()=>child.kill(),4000);
   try{assert.deepEqual(await exit,[1,null])}finally{clearTimeout(timeout)}
 });
+
+test('preview --project serves built Nitro output without running the dev script',async t=>{
+  const {app}=await fixture(t);
+  await mkdir(join(app,'.output/server'),{recursive:true});
+  await writeFile(join(app,'.output/server/index.mjs'),"import http from 'node:http';http.createServer((q,s)=>s.end(process.env.NODE_ENV)).listen(+process.env.PORT,process.env.HOST)");
+  const child=spawn(bin,['preview','--project',app,'--json'],{env});
+  t.after(()=>child.kill());
+  const [line]=await once(child.stdout,'data',{signal:AbortSignal.timeout(5000)});
+  const [result]=JSON.parse(line);
+  assert.equal(await (await fetch(result.url)).text(),'production');
+});
+
+for(const vue of [false,true])test('prepared '+(vue?'Vue':'React')+' applies a local import and component logic in one save',async t=>{
+  const {app}=await fixture(t);
+  const {rpc}=await import('./http.mjs');
+  const file=vue?'src/App.vue':'src/App.jsx';
+  const original=vue?'<script setup>const count=1</script><template><h2>Price</h2></template>':
+    'export default function App(){return <h2>Price</h2>}';
+  await writeFile(join(app,file),original);
+  await writeFile(join(app,'src/main.jsx'),vue?"import {createApp} from 'vue';import App from './App.vue';createApp(App).mount('#root')":
+    "import {createRoot} from 'react-dom/client';import App from './App.jsx';createRoot(document.getElementById('root')).render(<App />)");
+  await writeFile(join(app,'index.html'),'<div id="root"></div><script type="module" src="/src/main.jsx"></script>');
+  await writeFile(join(app,'vite.config.mjs'),vue?"import vue from '@vitejs/plugin-vue';export default {plugins:[vue()]}":"export default {esbuild:{jsx:'automatic'}}");
+  run(['serve',app,'--prepare','--vite']);
+  const child=spawn(bin,['serve',app,'--template','--vite'],{env:{...env,PATH:'',LIVEPAGE_STORE:join(app,'.livepage-store')},stdio:['ignore','pipe','inherit']});
+  t.after(()=>child.kill());
+  const admin=JSON.parse((await once(child.stdout,'data',{signal:AbortSignal.timeout(15000)}))[0]);
+  const a=await rpc(admin,'workspaces',{});
+  const chrome=await chromium.launch({channel:'chrome'});
+  t.after(()=>chrome.close());
+  const page=await chrome.newPage();
+  await page.goto(a.previewUrl);
+  const frame=page.frameLocator('iframe[data-livepage]');
+  const check=text=>frame.getByText(text,{exact:true}).waitFor({timeout:5000});
+  await check('Price');
+  const imp="import {tax} from './math.js';";
+  const change=vue?original.replace('<script setup>','<script setup>'+imp).replace('Price','{{ "Total " + (tax(8) + 2) }}'):
+    imp+original.replace('return','const cost=tax(8);return').replace('Price','Total {cost + 2}');
+  const saved=await rpc(a,'editor/draft',{base:0,changes:{[file]:change,'src/math.js':'export function tax(n){return n*3}'}});
+  assert.equal(saved.savedRevision,1);
+  await check('Total 26');
+  await page.reload();
+  await check('Total 26');
+});
+
+test('prepared React leaves erased imports unused before project transforms',async()=>{
+  const {bindings}=await import('../scripts/bindings.mjs');
+  const file='src/Widget.tsx';
+  const source=`import {NeverRead} from './absent';
+    import {Props} from './types';
+    import {Title} from './Title';
+    export default function Widget(props:Props){return <Title value={props.title}/>}`;
+  const hooks=bindings('/app',{[file]:source},()=>({version:'19.0.0'}));
+  const {code}=hooks.load('/app/'+file);
+  const wrapper=code.slice(code.lastIndexOf('export default'));
+  assert.match(wrapper,/lp-module-/);
+  assert.match(wrapper,/Title/);
+  assert.doesNotMatch(wrapper,/NeverRead|Props/);
+  assert.equal(hooks.load('/app/src/Widget.tsx?raw'),undefined);
+});
+
+test('warm pool rotates sites and keeps each workspace on its assigned host',async t=>{
+  const {app}=await fixture(t);
+  const {rpc,request}=await import('./http.mjs');
+  run(['serve',app,'--prepare']);
+  const child=spawn(bin,['serve',app,'--template'],{env:{...env,LIVEPAGE_STORE:join(app,'.livepage-store')},stdio:['ignore','pipe','inherit']});
+  t.after(()=>child.kill());
+  const admin=JSON.parse((await once(child.stdout,'data',{signal:AbortSignal.timeout(15000)}))[0]);
+  const hosts=new Set();
+  for(let i=0;i<13;i++){
+    const ws=await rpc(admin,'workspaces',{});
+    const url=new URL(ws.previewUrl);
+    assert.equal(url.origin,new URL(ws.url).origin);
+    if(!hosts.has(url.hostname)){
+      const result=run(['preview'],{env:{...env,LIVEPAGE_URL:ws.url,LIVEPAGE_TOKEN:ws.token}});
+      assert.equal(result.url,ws.previewUrl);
+    }
+    hosts.add(url.hostname);
+    assert.equal((await fetch(url)).status,200);
+    assert((await request(admin,'DELETE workspaces/'+ws.id)).ok);
+  }
+  assert.deepEqual(hosts,new Set(['127.0.0.1','localhost']));
+});

@@ -7,6 +7,7 @@ import {join,resolve} from 'node:path';
 import {createInterface} from 'node:readline';
 import {chromium} from 'playwright-core';
 import {memory} from '../scripts/memory.mjs';
+import {change} from './change.mjs';
 import {request} from '../tests/http.mjs';
 
 const now=()=>performance.now();
@@ -14,7 +15,7 @@ const ms=t=>+(now()-t).toFixed(1);
 const percentile=(list,p)=>[...list].sort((a,b)=>a-b)[Math.ceil(p*list.length)-1];
 const bin=resolve(process.env.CARGO_TARGET_DIR??'target','release/livepage');
 
-async function visible(page,label,timeout=12000){
+export async function visible(page,label,timeout=12000){
   const result=await page.evaluate(async ([text,timeout])=>{
     const deadline=performance.now()+timeout;
     const frame=()=>new Promise(resolve=>requestAnimationFrame(resolve));
@@ -33,14 +34,43 @@ async function visible(page,label,timeout=12000){
   if(!result)throw Error('Expected visible text was absent after paint');
 }
 
-function account(...pids){
+export function account(...pids){
   const [server,browser]=memory(...pids);
   const field=server.physicalMiB==null?'rssMiB':'physicalMiB';
   return {server,browser,totalMiB:+(server[field]+browser[field]).toFixed(1),cpuMs:server.cpuMs+browser.cpuMs};
 }
 
-export async function measure({app,name,sha,mode,args=[],file,label,editing=false,expression=false},count=20,setup){
-  const r={name,sha,mode,editing,expression,serverStarts:0,resets:0,samples:[],stages:{}};
+export async function fixtures(page,name){
+  // Offline application dependencies. Do not intercept source or page URLs.
+  if(name==='shadcn-ui/taxonomy')await page.route('**/_vercel/insights/script.js',route=>
+    route.fulfill({contentType:'application/javascript',body:'/* no analytics in local preview */'}));
+  if(name==='elk-zone/elk'){
+    const replies={
+      '/api/v2/instance':{domain:'m.webtoo.ls',title:'Local test',version:'4.3.0',languages:['en'],configuration:{urls:{streaming:null},statuses:{max_characters:500},media_attachments:{supported_mime_types:[]}},usage:{users:{active_month:0}},registrations:{enabled:false}},
+      '/nodeinfo/2.0':{version:'2.0',software:{name:'mastodon',version:'4.3.0'},protocols:['activitypub']},
+      '/api/v1/timelines/public':[]
+    };
+    for(const [path,json] of Object.entries(replies))await page.route(url=>url.origin==='https://m.webtoo.ls'&&url.pathname===path,
+      route=>route.fulfill({headers:{'access-control-allow-origin':'*'},json}));
+  }
+  if(name==='TanStack/query')await page.route('https://api.github.com/repos/TanStack/query*',route=>
+    route.fulfill({headers:{'access-control-allow-origin':'*'},json:{full_name:'TanStack/query',description:'Query',subscribers_count:1,stargazers_count:2,forks_count:3}}));
+  if(name==='gothinkster/react-redux-realworld-example-app')await page.route('**/api/**',route=>
+    route.fulfill({headers:{'access-control-allow-origin':'*'},json:{articles:[],articlesCount:0,tags:[]}}));
+  if(name==='louislam/uptime-kuma'){
+    await page.route('**/api/entry-page',route=>route.fulfill({json:{type:'setup-database'}}));
+    await page.route('**/setup-database-info',route=>route.fulfill({json:{needSetup:true}}));
+  }
+  if(name==='usememos/memos')await page.route('**/memos.api.*/*',route=>{
+    const url=new URL(route.request().url());
+    if(url.pathname.endsWith('/RefreshToken'))return route.fulfill({status:401,json:{code:'unauthenticated',message:'No session'}});
+    // Anonymous instance with public reading enabled and no feed items.
+    return route.fulfill({contentType:'application/proto',body:Buffer.from(url.pathname.endsWith('/GetInstanceProfile')?[40,2]:[])});
+  });
+}
+
+export async function measure({app,name,sha,mode,args=[],file,label,editing=false,expression=false,logic=false},count=20,setup){
+  const r={name,sha,mode,editing,expression,logic,serverStarts:0,resets:0,samples:[],stages:{}};
   let chrome,client,child,page,log='';
   const errors=[];
   try{
@@ -49,20 +79,7 @@ export async function measure({app,name,sha,mode,args=[],file,label,editing=fals
     client=await chromium.connect(chrome.wsEndpoint());
     r.chrome=client.version();
     page=await client.newPage({serviceWorkers:'block'});
-    if(name==='TanStack/query')await page.route('https://api.github.com/repos/TanStack/query*',route=>
-      route.fulfill({headers:{'access-control-allow-origin':'*'},json:{full_name:'TanStack/query',description:'Query',subscribers_count:1,stargazers_count:2,forks_count:3}}));
-    if(name==='gothinkster/react-redux-realworld-example-app')await page.route('**/api/**',route=>
-      route.fulfill({headers:{'access-control-allow-origin':'*'},json:{articles:[],articlesCount:0,tags:[]}}));
-    if(name==='louislam/uptime-kuma'){
-      await page.route('**/api/entry-page',route=>route.fulfill({json:{type:'setup-database'}}));
-      await page.route('**/setup-database-info',route=>route.fulfill({json:{needSetup:true}}));
-    }
-    if(name==='usememos/memos')await page.route('**/memos.api.*/*',route=>{
-      const url=new URL(route.request().url());
-      if(url.pathname.endsWith('/RefreshToken'))return route.fulfill({status:401,json:{code:'unauthenticated',message:'No session'}});
-      // Anonymous instance with public reading enabled and no feed items.
-      return route.fulfill({contentType:'application/proto',body:Buffer.from(url.pathname.endsWith('/GetInstanceProfile')?[40,2]:[])});
-    });
+    await fixtures(page,name);
     if(setup)await setup(page);
     page.on('pageerror',e=>errors.push(e.message.slice(0,140)));
     page.on('console',m=>{if(m.type()==='error')r.console=m.text().slice(0,140)});
@@ -125,21 +142,7 @@ export async function measure({app,name,sha,mode,args=[],file,label,editing=fals
         });
       }
       r.stage='edit';
-      const translated=name==='usememos/memos'?'currentUser ? accountLabel : t("common.sign-in-to-memos")':null;
-      if(!source.includes(translated??label))throw Error('label missing in source');
-      const next=label+' lp'+i+'!';
-      // Evaluate new code in the application. The edit cannot use the
-      // prepared static child-text shortcut.
-      const code=JSON.stringify(label+' lp')+' + Math.floor('+i+'.9) + "!"';
-      let replacement=next;
-      if(expression){
-        if(file.endsWith('.vue'))replacement='{{ '+code+' }}';
-        else if(source.includes("'"+label+"'")||source.includes('"'+label+'"')){
-          const quote=source[source.indexOf(label)-1];
-          replacement=quote+' + ('+code+') + '+quote;
-        }else replacement='{'+code+'}';
-      }
-      const changes={[file]:translated?source.replace(translated,'('+translated+') + " lp" + Math.floor('+i+'.9) + "!"'):source.replace(label,replacement)};
+      const {changes,next}=change({file,label,name,source,logic,expression},i);
       navigations=0;
       const t=now();
       const saved=await request(workspace,'editor/draft',{base:0,changes});

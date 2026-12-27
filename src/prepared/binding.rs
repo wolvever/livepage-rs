@@ -11,18 +11,18 @@ use swc_core::{
     },
 };
 
-const SCRIPT: &str = "__lp_value.js";
+pub(super) const SCRIPT: &str = "__lp_value.js";
 const TAG: &str = r#"<script src="/site/__lp_value.js"></script>"#;
 
-fn closed(expr: &Expr) -> bool {
+fn closed(expr: &Expr, functions: &[String]) -> bool {
     match expr {
         Expr::Lit(Lit::Str(_) | Lit::Num(_)) => true,
-        Expr::Paren(e) => closed(&e.expr),
+        Expr::Paren(e) => closed(&e.expr, functions),
         Expr::Unary(e) => {
             matches!(
                 e.op,
                 swc_core::ecma::ast::UnaryOp::Minus | swc_core::ecma::ast::UnaryOp::Plus
-            ) && closed(&e.arg)
+            ) && closed(&e.arg, functions)
         }
         Expr::Bin(e) => {
             matches!(
@@ -32,13 +32,19 @@ fn closed(expr: &Expr) -> bool {
                     | swc_core::ecma::ast::BinaryOp::Mul
                     | swc_core::ecma::ast::BinaryOp::Div
                     | swc_core::ecma::ast::BinaryOp::Mod
-            ) && closed(&e.left)
-                && closed(&e.right)
+            ) && closed(&e.left, functions)
+                && closed(&e.right, functions)
         }
         Expr::Call(e) => {
             let Callee::Expr(callee) = &e.callee else {
                 return false;
             };
+            if let Expr::Ident(id) = &**callee {
+                return functions.iter().any(|name| id.sym == *name)
+                    && e.args
+                        .iter()
+                        .all(|a| a.spread.is_none() && closed(&a.expr, functions));
+            }
             let Expr::Member(member) = &**callee else {
                 return false;
             };
@@ -50,13 +56,15 @@ fn closed(expr: &Expr) -> bool {
                     method.sym.as_ref(),
                     "floor" | "ceil" | "round" | "min" | "max" | "abs" | "trunc" | "sqrt" | "pow"
                 )
-                && e.args.iter().all(|a| a.spread.is_none() && closed(&a.expr))
+                && e.args
+                    .iter()
+                    .all(|a| a.spread.is_none() && closed(&a.expr, functions))
         }
         _ => false,
     }
 }
 
-fn expression(s: &str, name: &str) -> Option<String> {
+pub(super) fn expression(s: &str, name: &str, functions: &[String]) -> Option<String> {
     let (start, end) = if name.ends_with(".vue") {
         ("{{", "}}")
     } else {
@@ -80,7 +88,7 @@ fn expression(s: &str, name: &str) -> Option<String> {
     if parsed.span().lo != file.start_pos || parsed.span().hi != file.end_pos {
         return None;
     }
-    (errors.is_empty() && closed(&parsed)).then(|| to_code(&*parsed))
+    (errors.is_empty() && closed(&parsed, functions)).then(|| to_code(&*parsed))
 }
 
 pub fn active(site: &Site) -> bool {
@@ -90,7 +98,7 @@ pub fn active(site: &Site) -> bool {
             .is_some_and(|html| html.contains(TAG))
 }
 
-pub fn patch(site: &Site, name: &str, old: &str, new: &str) -> Option<Site> {
+pub(super) fn eligible(site: &Site, name: &str, old: &str) -> Option<()> {
     let html = site.get("index.html")?;
     if !(name.ends_with(".vue") || name.ends_with(".tsx") || name.ends_with(".jsx"))
         || old.len() > 512 * 1024
@@ -101,6 +109,15 @@ pub fn patch(site: &Site, name: &str, old: &str, new: &str) -> Option<Site> {
     {
         return None;
     }
+    Some(())
+}
+
+pub(super) fn leaf<'a>(
+    site: &Site,
+    name: &str,
+    old: &str,
+    new: &'a str,
+) -> Option<(String, &'a str)> {
     let common = old
         .chars()
         .zip(new.chars())
@@ -130,11 +147,30 @@ pub fn patch(site: &Site, name: &str, old: &str, new: &str) -> Option<Site> {
     {
         return None;
     }
-    let code = expression(after.trim(), name)?;
-    // A locally bound Math can change the meaning of the expression.
-    if code.contains("Math.") && (old[..start].contains("Math") || old[end..].contains("Math")) {
+    // The previous interpolation can itself use Math. Only declarations
+    // outside the replaced child could shadow the global in the new code.
+    if after.contains("Math") && (old[..start].contains("Math") || old[end..].contains("Math")) {
         return None;
     }
+    Some((key, after.trim()))
+}
+
+pub fn patch(site: &Site, name: &str, old: &str, new: &str) -> Option<Site> {
+    eligible(site, name, old)?;
+    let (key, after) = leaf(site, name, old, new)?;
+    let code = expression(after, name, &[])?;
+    value(site, &key, &code)
+}
+
+pub(super) fn value(site: &Site, key: &str, code: &str) -> Option<Site> {
+    apply(
+        site,
+        format!("globalThis.__lpValues={{\"{key}\":({code})}};"),
+    )
+}
+
+pub(super) fn apply(site: &Site, mut script: String) -> Option<Site> {
+    let html = site.get("index.html")?;
     let mut next = site.clone();
     if !active(site) {
         let at = html
@@ -144,12 +180,8 @@ pub fn patch(site: &Site, name: &str, old: &str, new: &str) -> Option<Site> {
         index.insert_str(at, TAG);
         next.insert("index.html".into(), Arc::new(index));
     }
-    next.insert(
-        SCRIPT.into(),
-        Arc::new(format!(
-            "globalThis.__lpValues={{\"{key}\":({code})}};dispatchEvent(new Event('lp:value'));"
-        )),
-    );
+    script.push_str("dispatchEvent(new Event('lp:value'));");
+    next.insert(SCRIPT.into(), Arc::new(script));
     Some(next)
 }
 
@@ -169,8 +201,8 @@ mod tests {
             "{this}",
             "{...a}",
         ] {
-            assert!(expression(s, "x.tsx").is_none(), "{s}");
+            assert!(expression(s, "x.tsx", &[]).is_none(), "{s}");
         }
-        assert!(expression("{'sum ' + (2 + Math.ceil(3.5))}", "x.tsx").is_some());
+        assert!(expression("{'sum ' + (2 + Math.ceil(3.5))}", "x.tsx", &[]).is_some());
     }
 }

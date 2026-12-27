@@ -12,6 +12,7 @@ use std::{
 
 pub struct Client {
     base: String,
+    host: String,
     auth: String,
     http: ureq::Agent,
 }
@@ -57,11 +58,22 @@ impl Client {
     }
 
     fn connect(url: &str, token: &str) -> Result<Self> {
-        let addr: SocketAddrV4 = url
+        let host = url
             .trim_end_matches('/')
             .strip_prefix("http://")
-            .context("expected a local HTTP URL")?
-            .parse()?;
+            .context("expected a local HTTP URL")?;
+        // A pool may rotate the advertised site for Chrome. Keep the
+        // control connection numeric, without DNS or proxy resolution.
+        let addr: SocketAddrV4 = if let Some(port) = host.strip_prefix("localhost:") {
+            let port = port.parse::<u16>()?;
+            ensure!(
+                host == format!("localhost:{port}"),
+                "invalid workspace host"
+            );
+            SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, port)
+        } else {
+            host.parse()?
+        };
         ensure!(addr.ip().is_loopback(), "expected a loopback workspace");
         ensure!(!token.is_empty(), "empty token");
         let config = ureq::Agent::config_builder()
@@ -72,6 +84,7 @@ impl Client {
             .build();
         Ok(Self {
             base: format!("http://{addr}/"),
+            host: host.to_owned(),
             auth: format!("Bearer {token}"),
             http: config.into(),
         })
@@ -81,6 +94,7 @@ impl Client {
         let mut response = self
             .http
             .post(format!("{}v2/build", self.base))
+            .header("Host", &self.host)
             .header("Authorization", &self.auth)
             .header("Accept", "application/zip")
             .header("Content-Type", "application/json")
@@ -106,6 +120,7 @@ impl Client {
             "preview" | "lint" | "build" => self
                 .http
                 .post(format!("{url}{name}"))
+                .header("Host", &self.host)
                 .header("Authorization", auth)
                 .header("Content-Type", "application/json")
                 .send(serde_json::to_vec(input)?)?,
@@ -114,6 +129,7 @@ impl Client {
                 let mut req = self
                     .http
                     .get(format!("{url}source"))
+                    .header("Host", &self.host)
                     .header("Authorization", auth);
                 if let Some(path) = read.path {
                     req = req.query("path", path);
@@ -126,12 +142,14 @@ impl Client {
             "edit" => self
                 .http
                 .patch(format!("{url}source"))
+                .header("Host", &self.host)
                 .header("Authorization", auth)
                 .header("Content-Type", "application/json")
                 .send(serde_json::to_vec(input)?)?,
             "connect" => self
                 .http
                 .post(format!("{url}viewers"))
+                .header("Host", &self.host)
                 .header("Authorization", auth)
                 .header("Content-Type", "application/json")
                 .send("{}")?,
@@ -145,12 +163,14 @@ impl Client {
                 );
                 self.http
                     .delete(format!("{url}viewers/{id}"))
+                    .header("Host", &self.host)
                     .header("Authorization", auth)
                     .call()?
             }
             "stop" => self
                 .http
                 .delete(format!("{url}session"))
+                .header("Host", &self.host)
                 .header("Authorization", auth)
                 .call()?,
             _ => bail!("unknown workspace tool: {name}"),

@@ -33,6 +33,7 @@ const HELP: &str = "livepage dev [DIR...] [-d]    Watch and warm projects. -d ru
     --connect                 Invite Chrome. --viewer ID selects a tab
     --disconnect ID           Revoke a paired tab
     --dist DIR                Serve a static build
+    --project [DIR]           Serve a built project with its own server
   lint [FILE]                 Project rules. --ignore RULE --tool NAME
   build [DIR]                 Write dist. --outDir DIR or --zip FILE
     --base URL                Asset prefix. --web or --vite for Vite builds
@@ -295,19 +296,28 @@ pub fn run(mut args: Vec<String>) -> Result<bool> {
             println!("{HELP}");
             return Ok(true);
         }
+        "dev" | "preview" if flag(&mut args, "--project") => {
+            let port = option(&mut args, "--port")?
+                .map(|s| s.parse::<u16>())
+                .transpose()?
+                .unwrap_or_default();
+            ensure!(
+                !args.iter().any(|a| a.starts_with('-')),
+                "--project runs one foreground checkout"
+            );
+            framework::serve(
+                &root(&args)?,
+                port,
+                machine,
+                if name == "dev" {
+                    framework::Run::Dev
+                } else {
+                    framework::Run::Preview
+                },
+            )?;
+            return Ok(true);
+        }
         "dev" => {
-            if flag(&mut args, "--project") {
-                let port = option(&mut args, "--port")?
-                    .map(|s| s.parse::<u16>())
-                    .transpose()?
-                    .unwrap_or_default();
-                ensure!(
-                    !args.iter().any(|a| a.starts_with('-')),
-                    "--project runs one foreground checkout"
-                );
-                framework::dev(&root(&args)?, port, machine)?;
-                return Ok(true);
-            }
             if flag(&mut args, "-d") {
                 daemon(&args, machine)?;
                 return Ok(true);

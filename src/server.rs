@@ -1104,6 +1104,20 @@ pub fn serve(project: Project, storage: Storage) -> Result<()> {
     })
 }
 
+// Ports separate origins, but Chrome can keep the same renderer for all
+// loopback ports. Periodically change the site at a new workspace boundary.
+// Each workspace keeps its own advertised host and exact Host/Origin checks.
+fn pool_host(port: u16) -> String {
+    static SEQUENCE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let index = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let host = if (index / 6).is_multiple_of(2) {
+        "127.0.0.1"
+    } else {
+        "localhost"
+    };
+    format!("{host}:{port}")
+}
+
 struct Reservation {
     id: String,
     secret: String,
@@ -1159,7 +1173,7 @@ async fn create(
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|_| unavailable)?;
-    let host = listener.local_addr().map_err(|_| unavailable)?.to_string();
+    let host = pool_host(listener.local_addr().map_err(|_| unavailable)?.port());
     let secret = token().map_err(|_| unavailable)?;
     let resume = request.id.is_some();
     let id = match request.id {
@@ -1262,7 +1276,7 @@ impl Pool {
         }
         let socket = std::net::TcpListener::bind("127.0.0.1:0")?;
         socket.set_nonblocking(true)?;
-        let host = socket.local_addr()?.to_string();
+        let host = pool_host(socket.local_addr()?.port());
         let listener = tokio::net::TcpListener::from_std(socket)?;
         let (secret, id) = (token()?, token()?);
         let mut project = self.template.clone();

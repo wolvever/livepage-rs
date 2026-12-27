@@ -97,7 +97,9 @@ Each worker slot has an exclusive dependency cache. Sequential workspaces can re
 
 Set `LIVEPAGE_VITE_WARM=1` to reserve one worker ahead of the first editor, or `0` to disable speculative startup for local sessions. Workers stop after 15 idle seconds before assignment. Previews above 64 output files or 4 MiB skip speculative startup. Set `LIVEPAGE_PROFILE=1` to log configuration, server startup, graph warmup and individual hooks taking at least 5 ms. For tests on Vite 8.1 and later, `LIVEPAGE_VITE_BUNDLED=1` requests experimental bundled development. Verify that edits become visible before using that option on a project.
 
-A single plain JSX or Vue child text edit can reuse a prepared page. LivePage checks the source with the compiler and looks for one matching compiled child string. It updates a private copy of the affected JavaScript chunk and runs the app again in the preview frame. This path only handles a restricted set of ASCII text. Computed text, markup, ambiguous matches and other changes switch to the development server. Vite then handles hot updates. A project integration with its own server or update hooks keeps real file events. Production and development behavior can differ. Check the exported files before deployment.
+A prepared React 18+ or Vue 3 page can update one marked text child in place. For a first component edit, LivePage can also compile a default React function component against its original imports. The component remounts. Local state inside it resets. Vue supports a new setup import used in a self-contained interpolation. A save can add one adjacent JS or TS helper with named function exports. Use an explicit file extension. A change outside these limits can start Vite. Deployment builds always use source files.
+
+A browser can retain many old documents when a tab visits different ports on the same site. The local pool alternates batches between `127.0.0.1` and `localhost` so Chrome can release the previous renderer. Use the returned URLs unchanged. Each workspace keeps the same host for its lifetime.
 
 Prepared projects can reuse a separate default relative-base production build across process restarts. This cache only applies to the initial disk revision. An edited workspace generates its own release. Preparation with `--refresh` clears the shared release. Keep `.livepage-cache` private. It can include source, assets, executable project code and build products.
 
@@ -110,9 +112,12 @@ For a local Vite preview in a sandbox, add `--layer /templates/shop` to preparat
 ```sh
 livepage dev ./shop --project
 livepage build ./shop --project
+livepage preview ./shop --project
 ```
 
-Use these commands for a trusted checkout when the framework owns routing, transforms or the server. Both run the project's npm scripts in place. They can execute arbitrary project code. Install dependencies first. Livepage uses the first of `dev`, `start`, `serve` and the first of `build`, `build:prod`. The server runs in the foreground. Set `--port` for a fixed port in a framework config. The returned URL opens the project's own server. It has no Livepage API, browser connection or template pool. Edit files directly. The build uses the project's output paths.
+Use these commands for a trusted checkout when the framework owns routing, transforms or the server. Development and builds run the project's npm scripts in place. They can execute arbitrary project code. Install dependencies first. Livepage uses the first of `dev`, `start`, `serve` and the first of `build`, `build:prod`. The server runs in the foreground. Set `--port` for a fixed port in a framework config. The returned URL opens the project's own server. It has no Livepage API, browser connection or template pool. Edit files directly. The build uses the project's output paths.
+
+After a build, `preview --project` runs a Nitro server from `.output/server/index.mjs` if present. A built Next.js project prefers the start script. Otherwise LivePage selects the first available script from `preview`, `start` and `serve`. For a static site, use `preview --dist DIR`. Rebuild after changing source files and restart the server for server-side changes.
 
 ## Files, ZIPs and Vite
 
@@ -135,7 +140,7 @@ dist  891878 B  0 changed  memory
 
 Use `--vite` for the installed project's Vite configuration. The first compile reads the current source snapshot and asks Vite for in-memory output. Repeating the same build reuses the last result for that revision and base. A changed revision requires a new Vite build. Restart after changing configuration, dependencies, environment or binary assets. The adapter inlines imported assets and omits source maps. It does not reproduce every custom build script.
 
-`preview` requires a live session. Use `preview --dist DIR` to serve files, including output from `vite build`. The Rust server supports local static files and extensionless SPA routes. Use the project's Vite server when it needs custom middleware or proxies. Livepage does not install a `vite` alias, change npm scripts or reserve Vite's ports.
+Inspecting a page with `preview` requires a live session. Use `preview --dist DIR` to serve files, including output from `vite build`. The Rust server supports local static files and extensionless SPA routes. Use the project's Vite server when it needs custom middleware or proxies. Livepage does not install a `vite` alias, change npm scripts or reserve Vite's ports.
 
 For a coding assistant, add this instruction to the project workflow if desired.
 

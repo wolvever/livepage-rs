@@ -462,14 +462,11 @@ impl Workspace {
             .filter(|name| !self.prior.contains_key(*name))
             .map(|name| (name.clone(), original.shared_text(name)))
             .collect();
-        let pending = if edit.changes.len() == 1 && self.project.prepared_page() {
-            edit.changes
-                .keys()
-                .next()
-                .and_then(|key| Some((key.clone(), original.shared_text(key)?)))
-        } else {
-            None
-        };
+        let pending = self
+            .project
+            .prepared_page()
+            .then(|| crate::prepared::component::Pending::new(original, edit))
+            .flatten();
         self.project.graph.apply(edit)?;
         self.project.pending = pending;
         self.prior.extend(before);

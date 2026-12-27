@@ -165,7 +165,7 @@ The browser tests need Google Chrome.
 
 ## Evaluation
 
-Use the [30-project corpus](docs/evaluation.md) for compatibility and performance. It covers HTML, React, Vue, Preact, Angular, SvelteKit, SolidStart, Astro, Next, Nuxt and more. Each source tree is pinned to a GitHub commit. Keep the corpus separate from the Livepage checkout.
+See the [preview performance comparison](PERF.md). Use the [30-project corpus](docs/evaluation.md) for compatibility and performance. It covers HTML, React, Vue, Preact, Angular, SvelteKit, SolidStart, Astro, Next, Nuxt and more. Each source tree is pinned to a GitHub commit. Keep the corpus separate from the Livepage checkout.
 
 ```sh
 python3 bench/fetch.py "$CORPUS"
