@@ -49,8 +49,16 @@ function changes(previous,next){
 }
 
 export async function buildSite(files,base='./',preset=false,binary=[],preview=false,owner) {
+  let start=process.env.LIVEPAGE_PROFILE==='1'?performance.now():undefined;
+  function mark(stage){
+    if(start===undefined)return;
+    const now=performance.now();
+    console.error('livepage vite-build-'+stage+' '+(now-start).toFixed(2)+' ms');
+    start=now;
+  }
   const project=createRequire(resolve('package.json'));
   const {build,createBuilder}=await projectVite(project);
+  mark('import');
   const reuse=owner&&!preview&&!preset&&createBuilder&&process.env.LIVEPAGE_BUILD_REUSE!=='0';
   const edits=reuse&&active?.owner===owner&&active.base===base&&changes(active.files,files);
   if(edits){
@@ -58,7 +66,8 @@ export async function buildSite(files,base='./',preset=false,binary=[],preview=f
     try{
       active.sync(edits,binary);
       process.chdir(active.root);
-      const output=await active.compile();
+      mark('sync');
+      const output=await active.compile(mark);
       active.files=files;
       return output;
     }catch(error){
@@ -70,6 +79,7 @@ export async function buildSite(files,base='./',preset=false,binary=[],preview=f
   closeBuilder();
   const context=reuse?{owner,base,files}:undefined;
   const output=await snapshot(files,binary,async root=>{
+    mark('snapshot');
     const input=Object.keys(files).filter(name=>!name.includes('/')&&name.endsWith('.html'));
     const config={
       root,base,logLevel:'silent',
@@ -80,17 +90,19 @@ export async function buildSite(files,base='./',preset=false,binary=[],preview=f
       },
       plugins:preset?webPreset(project,files):preview?[(await import('./bindings.mjs')).bindings(root,files,project)]:[],
     };
-    if(!context)return collect(await build(config));
+    if(!context)return collect(await build(config),mark);
     const builder=await createBuilder(config,true);
     const environment=Object.values(builder.environments)[0];
-    context.compile=async()=>collect(await builder.build(environment));
-    return context.compile();
+    mark('config');
+    context.compile=async profile=>collect(await builder.build(environment),profile);
+    return context.compile(mark);
   },undefined,undefined,context);
   active=context;
   return output;
 }
 
-function collect(results){
+function collect(results,mark){
+  mark('compile');
   const output={};
   for(const result of [results].flat())for(const file of result.output){
     if(file.fileName.endsWith('.map'))continue;
@@ -101,5 +113,7 @@ function collect(results){
       output[file.fileName]=typeof file.source==='string'?file.source:new TextDecoder('utf-8',{fatal:true}).decode(file.source);
     else output[file.fileName]=Buffer.from(file.source).toString('base64');
   }
-  return JSON.stringify(output);
+  const json=JSON.stringify(output);
+  mark('encode');
+  return json;
 }

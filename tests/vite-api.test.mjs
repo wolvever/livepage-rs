@@ -105,3 +105,21 @@ test('initial font assets and type declarations do not count as private source c
   assert(!generatedAtBoot('unlink','src/routes.d.ts'));
   assert(!generatedAtBoot('change','public/fonts/display.woff2'));
 });
+
+test('a slow sibling cannot block the next static import during warmup',async()=>{
+  const visits=[];
+  const slow=Promise.withResolvers();
+  const graph={'/main':['/slow.css','/component'],'/component':['/child']};
+  const env={async transformRequest(url){
+    visits.push(url);
+    if(url==='/slow.css')await slow.promise;
+  },moduleGraph:{
+    async getModuleByUrl(url){return {importedModules:(graph[url]??[]).map(url=>({url}))}}
+  }};
+  const work=warmGraph(env,['/main']);
+  await new Promise(resolve=>setImmediate(resolve));
+  const beforeRelease=[...visits];
+  slow.resolve();
+  assert.equal(await work,4);
+  assert(beforeRelease.includes('/child'));
+});

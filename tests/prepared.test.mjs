@@ -721,3 +721,24 @@ test('project tool arguments after the separator are passed unchanged',async t=>
   try{assert.deepEqual(await (await fetch(worker.url)).json(),{args,rayon:'1',go:'1'})}
   finally{await worker.stop()}
 });
+
+test('local Vite defers optimizer maps and still serves them to the debugger',async t=>{
+  const {app,file}=await fixture(t);
+  await writeFile(file,'import {createRoot} from "react-dom/client"; console.log(createRoot)');
+  const worker=await launch(app,['--vite']);
+  t.after(worker.stop);
+  const get=async path=>{
+    const response=await fetch(new URL(path,worker.url));
+    assert.equal(response.status,200);
+    return response.text();
+  };
+  const source=await get('/site/src/main.ts');
+  const path=source.match(/["']([^"']*\/deps\/react-dom_client\.js\?v=[a-f0-9]+)["']/)?.[1];
+  assert(path,'expected a versioned React dependency');
+  const code=await get(path);
+  const map=code.match(/\/\/# sourceMappingURL=([^\n]+)$/)?.[1];
+  assert(map?.startsWith('react-dom_client.js.map?v='),'expected an external map');
+  const debug=JSON.parse(await get(new URL(map,new URL(path,worker.url))));
+  assert(debug.sources.length>0);
+  assert(debug.mappings.length>0);
+});
