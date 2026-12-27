@@ -4,6 +4,8 @@
 
 **The direct startup goal is still open.** All six previously slow apps passed 100 ms p95 when an editor had already loaded the preview. Only Vitesse Lite passed from a new workspace on the cached pool. For fast direct edits and lower memory use, keep one managed tab. For a predictable next page, warm one frame in the editor.
 
+See the [Vite operation profile](docs/vite-profile.md) for separate direct-development measurements on two pinned projects, including network traffic, first and repeated ZIPs, and the remaining bottlenecks.
+
 ## What the editor waits for
 
 - **A fresh workspace on a cached pool** took **215.8 ms p95** to show actual app content. The first saved edit appeared in **64.4 ms p95**. 8/15 apps passed the 100 ms startup target and 14/15 passed the edit target. The clock includes workspace creation (2.9 ms p95) or the save (11.6 ms p95) respectively.
