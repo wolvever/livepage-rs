@@ -21,6 +21,9 @@ export async function warmGraph(server,urls,limit=32){
   async function visit(url){
     try{
       await env.transformRequest(url);
+      // Vite's client already schedules static imports during analysis.
+      // Keep the bounded walk for versions without that capability.
+      if(env.config?.dev?.preTransformRequests)return;
       // A stylesheet can watch every project file for class names.
       // Watch edges must never pull build tools into the browser graph.
       if(/\.(?:css|s[ac]ss|less|styl|pcss)$/i.test(url))return;

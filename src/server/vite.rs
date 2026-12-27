@@ -38,7 +38,23 @@ pub(super) async fn fetch(
                 headers.insert(name, value.clone());
             }
         }
-        let policy = if headers.contains_key(header::ETAG) {
+        // Only local optimizer output carries both a project cache path and
+        // a Vite version. Pooled origins and source still revalidate.
+        let immutable = status == StatusCode::OK
+            && uri.path().contains("/.livepage/vite/deps/")
+            && uri.path().ends_with(".js")
+            && uri
+                .query()
+                .and_then(|q| q.strip_prefix("v="))
+                .is_some_and(|v| v.len() >= 8 && v.bytes().all(|c| c.is_ascii_hexdigit()))
+            && response
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.split(',').any(|s| s.trim() == "immutable"));
+        let policy = if immutable {
+            "private, max-age=3600, immutable"
+        } else if headers.contains_key(header::ETAG) {
             "private, no-cache"
         } else {
             "no-store"

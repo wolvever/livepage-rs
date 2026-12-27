@@ -64,7 +64,18 @@ pub struct Pending {
 }
 
 impl Pending {
-    pub fn new(draft: &Draft, edit: &Edit) -> Option<Self> {
+    pub fn new(draft: &Draft, edit: &Edit, previous: Option<&Self>) -> Option<Self> {
+        // Recompile the pair against the original Vite boundary. The edited
+        // component's hash and imports no longer describe the built module.
+        if let Some(pair) = previous
+            && let Some(helper) = &pair.added
+            && edit
+                .changes
+                .iter()
+                .all(|(path, change)| change.is_some() && (path == &pair.name || path == helper))
+        {
+            return Some(pair.clone());
+        }
         if edit.changes.len() > 2 {
             return None;
         }
@@ -97,7 +108,7 @@ impl Pending {
             }
         }
         binding::eligible(site, name, old)?;
-        if site.contains_key(binding::SCRIPT) || new.len() > 512 * 1024 {
+        if new.len() > 512 * 1024 {
             return None;
         }
         if name.ends_with(".vue") {
@@ -105,6 +116,12 @@ impl Pending {
         }
         let hash = sha256(&format!("{name}\0{old}"));
         let key = format!("lp-module-{}", &hash[..32]);
+        if let Some(script) = site.get(binding::SCRIPT)
+            && (!binding::active(site)
+                || !script.starts_with(&format!("globalThis.__lpComponents={{\"{key}\":")))
+        {
+            return None;
+        }
         if !site
             .iter()
             .any(|(p, src)| p.ends_with(".js") && src.contains(&key))

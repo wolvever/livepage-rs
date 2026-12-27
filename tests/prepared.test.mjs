@@ -448,6 +448,32 @@ test('one immutable snapshot starts a pool without the checkout, rejects damage 
   assert.deepEqual(await readFile(pack),bytes);
 });
 
+test('pinned snapshot survives a missing mount and repairs a corrupt local copy',async t=>{
+  const {app}=await fixture(t);
+  const pack=join(app,'base.lp'),cache=join(app,'..','local');
+  const {digest}=run(['serve',app,'--prepare','--snapshot',pack]);
+  const settings={...env,LIVEPAGE_SNAPSHOT_DIGEST:digest,LIVEPAGE_SNAPSHOT_CACHE:cache};
+  const args=['serve',app,'--template','--snapshot',pack,'--json'];
+  async function open(){
+    const child=spawn(bin,args,{env:settings,stdio:['ignore','pipe','pipe']});
+    const done=once(child,'exit');
+    try{
+      const [line]=await once(child.stdout,'data',{signal:AbortSignal.timeout(10000)});
+      assert(JSON.parse(line).url);
+    }finally{child.kill();await done}
+  }
+  await open();
+  const local=join(cache,digest+'.lp');
+  assert.deepEqual(await readFile(local),await readFile(pack));
+  await writeFile(local,'corrupt');
+  await open();
+  assert.deepEqual(await readFile(local),await readFile(pack));
+  await rm(pack);
+  await open();
+  const miss={...settings,LIVEPAGE_SNAPSHOT_DIGEST:'0'.repeat(64)};
+  assert.throws(()=>run(args.slice(0,-1),{env:miss,timeout:3000}),e=>e.status===1);
+});
+
 test('overlapping Vite leases see only their own edits',async t=>{
   const {app,file}=await fixture(t);
   const {rpc}=await import('./http.mjs');
@@ -626,14 +652,38 @@ for(const vue of [false,true])test('prepared '+(vue?'Vue':'React')+' applies a l
   const frame=page.frameLocator('iframe[data-livepage]');
   const check=text=>frame.getByText(text,{exact:true}).waitFor({timeout:5000});
   await check('Price');
+  const patchRequests=[];
+  page.on('request',req=>{
+    if(new URL(req.url()).pathname==='/site/__lp_value.js')patchRequests.push(req.url());
+  });
   const imp="import {tax} from './math.js';";
   const change=vue?original.replace('<script setup>','<script setup>'+imp).replace('Price','{{ "Total " + (tax(8) + 2) }}'):
     imp+original.replace('return','const cost=tax(8);return').replace('Price','Total {cost + 2}');
   const saved=await rpc(a,'editor/draft',{base:0,changes:{[file]:change,'src/math.js':'export function tax(n){return n*3}'}});
   assert.equal(saved.savedRevision,1);
   await check('Total 26');
+  const second=await rpc(a,'editor/draft',{base:1,changes:{[file]:change.replace('tax(8)','tax(9)')}});
+  assert.equal(second.savedRevision,2);
+  await check('Total 29');
+  const third=await rpc(a,'editor/draft',{base:2,changes:{'src/math.js':'export function tax(n){return n*4}'}});
+  assert.equal(third.savedRevision,3);
+  await check('Total 38');
+  assert.deepEqual(patchRequests,[]);
   await page.reload();
-  await check('Total 26');
+  await check('Total 38');
+  assert.equal(patchRequests.length,1);
+
+  // A project can require external scripts even for same-origin updates.
+  await frame.locator('body').evaluate(body=>{
+    const meta=body.ownerDocument.createElement('meta');
+    meta.httpEquiv='Content-Security-Policy';
+    meta.content="script-src 'self'";
+    body.ownerDocument.head.append(meta);
+  });
+  const fourth=await rpc(a,'editor/draft',{base:3,changes:{[file]:change.replace('tax(8)','tax(10)')}});
+  assert.equal(fourth.savedRevision,4);
+  await check('Total 42');
+  assert.equal(patchRequests.length,2);
 });
 
 test('prepared React leaves erased imports unused before project transforms',async()=>{
@@ -735,7 +785,11 @@ test('local Vite defers optimizer maps and still serves them to the debugger',as
   const source=await get('/site/src/main.ts');
   const path=source.match(/["']([^"']*\/deps\/react-dom_client\.js\?v=[a-f0-9]+)["']/)?.[1];
   assert(path,'expected a versioned React dependency');
-  const code=await get(path);
+  const optimized=await fetch(new URL(path,worker.url));
+  assert.match(optimized.headers.get('cache-control'),/^private, max-age=\d+, immutable$/);
+  const regular=await fetch(new URL('/site/src/main.ts?v=abcdef',worker.url));
+  assert.doesNotMatch(regular.headers.get('cache-control'),/immutable/);
+  const code=await optimized.text();
   const map=code.match(/\/\/# sourceMappingURL=([^\n]+)$/)?.[1];
   assert(map?.startsWith('react-dom_client.js.map?v='),'expected an external map');
   const debug=JSON.parse(await get(new URL(map,new URL(path,worker.url))));

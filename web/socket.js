@@ -287,8 +287,13 @@ async function showSite(frame){
   if(lastHTML==='compiled'&&frame.binding){
     const document=site.contentDocument;
     const script=document.createElement('script');
-    script.src='/site/__lp_value.js?r='+frame.revision;
     try{
+      if(frame.patch&&!document.querySelector('meta[http-equiv="Content-Security-Policy" i]')){
+        script.text=frame.patch;
+        document.head.append(script);
+        return;
+      }
+      script.src='/site/__lp_value.js?r='+frame.revision;
       await new Promise((resolve,reject)=>{
         script.onload=resolve;
         script.onerror=()=>reject(Error('Failed to update the compiled preview'));

@@ -48,16 +48,14 @@ fn open(
     } else {
         Storage::Auto
     };
-    let mut project = Project::discover(root.clone(), entry)?;
+    let project = Project::discover(root.clone(), entry)?;
     profile.mark("discovery");
-    if engine == Engine::Vite || storage == Storage::Auto && project.prefers_vite_dev() {
+    let use_vite = engine == Engine::Vite || storage == Storage::Auto && project.prefers_vite_dev();
+    if use_vite {
         ensure!(
             root.join("node_modules/vite").is_dir(),
             "install project Vite first"
         );
-        // Give consecutive production exports the same owner for this session.
-        project.host = Some(host.clone());
-        project.dev = Some(Arc::new(crate::tools::DevServer::new(&root)));
     }
     let dir = source_root(&root, &project.graph.entry);
     let state = root.join(".livepage");
@@ -86,7 +84,7 @@ fn open(
         anyhow::bail!("already running, use livepage preview or livepage stop")
     }
     profile.mark("session-lock");
-    let (workspace, error) = super::local(project, storage)?;
+    let (workspace, error) = super::local(project, storage, use_vite.then(|| host.clone()))?;
     profile.mark("workspace-and-render");
     let prepared = workspace.project.dev.is_some()
         && workspace

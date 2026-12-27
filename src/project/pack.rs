@@ -36,6 +36,61 @@ fn context(root: &Path) -> Result<String> {
     Ok(hash.finalize().to_string())
 }
 
+fn read(mut input: impl Read, pin: Option<blake3::Hash>) -> Result<([u8; 32], Vec<u8>)> {
+    let mut expected = [0; 32];
+    input.read_exact(&mut expected).context("short snapshot")?;
+    if let Some(pin) = pin {
+        ensure!(pin.as_bytes() == &expected, "unexpected snapshot digest");
+    }
+    let mut bytes = Vec::new();
+    input.take(LIMIT + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        u64::try_from(bytes.len())? <= LIMIT && blake3::hash(&bytes).as_bytes() == &expected,
+        "damaged or oversized snapshot"
+    );
+    Ok((expected, bytes))
+}
+
+fn load(path: &str) -> Result<([u8; 32], Vec<u8>)> {
+    let pin = env::var("LIVEPAGE_SNAPSHOT_DIGEST")
+        .ok()
+        .map(blake3::Hash::from_hex)
+        .transpose()?;
+    if path == "-" {
+        return read(std::io::stdin().lock(), pin);
+    }
+    // A trusted revision lets a pod restart without even statting the
+    // remote mount. Always verify the local bytes before deserializing.
+    let Some((digest, dir)) =
+        pin.zip(env::var_os("LIVEPAGE_SNAPSHOT_CACHE").filter(|p| !p.is_empty()))
+    else {
+        return read(fs::File::open(path)?, pin);
+    };
+    let dir = PathBuf::from(dir);
+    let local = dir.join(format!("{digest}.lp"));
+    if !dir.is_symlink()
+        && local.symlink_metadata().is_ok_and(|m| m.is_file())
+        && let Ok(file) = fs::File::open(&local)
+        && let Ok(hit) = read(file, pin)
+    {
+        return Ok(hit);
+    }
+    let (expected, bytes) = read(fs::File::open(path)?, pin)?;
+    let save = || -> Result<()> {
+        fs::create_dir_all(&dir)?;
+        ensure!(!dir.is_symlink(), "symlinked snapshot cache");
+        let mut file = tempfile::NamedTempFile::new_in(&dir)?;
+        file.write_all(&expected)?;
+        file.write_all(&bytes)?;
+        file.persist(local)?;
+        Ok(())
+    };
+    if let Err(error) = save() {
+        eprintln!("snapshot cache: {error}");
+    }
+    Ok((expected, bytes))
+}
+
 impl Project {
     pub fn pack(&self, path: &Path) -> Result<serde_json::Value> {
         ensure!(
@@ -84,25 +139,7 @@ impl Project {
     }
 
     pub fn unpack(root: PathBuf, path: &str) -> Result<Self> {
-        let mut input: Box<dyn Read> = if path == "-" {
-            Box::new(std::io::stdin().lock())
-        } else {
-            Box::new(fs::File::open(path)?)
-        };
-        let mut expected = [0; 32];
-        input.read_exact(&mut expected).context("short snapshot")?;
-        let mut bytes = Vec::new();
-        input.take(LIMIT + 1).read_to_end(&mut bytes)?;
-        ensure!(
-            u64::try_from(bytes.len())? <= LIMIT && blake3::hash(&bytes).as_bytes() == &expected,
-            "damaged or oversized snapshot"
-        );
-        if let Ok(digest) = env::var("LIVEPAGE_SNAPSHOT_DIGEST") {
-            ensure!(
-                blake3::Hash::from_hex(digest)?.as_bytes() == &expected,
-                "unexpected snapshot digest"
-            );
-        }
+        let (expected, bytes) = load(path)?;
         let pack: Pack = serde_json::from_slice(&bytes).context("invalid snapshot")?;
         drop(bytes);
         ensure!(
@@ -129,13 +166,12 @@ impl Project {
             "bun.lock",
             "yarn.lock",
         ] {
-            if let Some(data) = pack.inputs.get(lock)
-                && root.join(lock).try_exists()?
-            {
-                ensure!(
-                    fs::read(root.join(lock))? == data.as_bytes(),
-                    "snapshot lockfile mismatch"
-                );
+            if let Some(data) = pack.inputs.get(lock) {
+                match fs::read(root.join(lock)) {
+                    Ok(bytes) => ensure!(bytes == data.as_bytes(), "snapshot lockfile mismatch"),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
             }
         }
         let mut graph = Graph::new(pack.entry);

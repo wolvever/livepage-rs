@@ -52,15 +52,13 @@ pub fn capture(
         size: &mut u64,
         index: &mut crate::manifest::Manifest,
     ) -> Result<()> {
-        for item in fs::read_dir(dir)? {
-            let item = item?;
-            let path = item.path();
-            let name = item.file_name();
+        for item in index.entries(dir)? {
+            let (name, kind) = item?;
+            let path = dir.join(&name);
             let Some(name) = name.to_str() else { continue };
             if name.starts_with('.') {
                 continue;
             }
-            let kind = item.file_type()?;
             if kind.is_dir()
                 && (root != dir || matches!(name, "src" | "vite" | "locales"))
                 && !matches!(name, "node_modules" | "dist" | "target" | "public")
@@ -103,7 +101,10 @@ pub fn capture(
             if !include {
                 continue;
             }
-            let meta = item.metadata()?;
+            let meta = path.symlink_metadata()?;
+            if !meta.is_file() {
+                continue;
+            }
             *size += meta.len();
             ensure!(
                 *size <= 64 << 20 && files.len() < 16384,

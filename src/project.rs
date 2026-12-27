@@ -153,19 +153,17 @@ fn load(
     size: &mut usize,
     index: &mut Manifest,
 ) -> Result<()> {
-    for file in fs::read_dir(dir)? {
-        let file = file?;
-        let path = file.path();
+    for item in index.entries(dir)? {
+        let (file_name, kind) = item?;
+        let path = dir.join(&file_name);
         let Some(name) = path.strip_prefix(root)?.to_str() else {
             continue;
         };
-        let kind = file.file_type()?;
-        let file_name = file.file_name();
         if file_name.to_string_lossy().starts_with('.') {
             continue;
         }
         if kind.is_dir()
-            && !crate::bundle::is_output(root, &path)
+            && !index.is_output(root, &path)
             && !matches!(
                 file_name.to_str(),
                 Some("node_modules" | "target" | "dist" | "public")
@@ -177,7 +175,10 @@ fn load(
             && !name.ends_with(".d.ts")
             && !crate::inputs::project_file(name)
         {
-            let meta = file.metadata()?;
+            let meta = path.symlink_metadata()?;
+            if !meta.is_file() {
+                continue;
+            }
             *size += usize::try_from(meta.len())?;
             ensure!(
                 *size <= MAX_BYTES && edit.changes.len() < MAX_FILES,
@@ -435,6 +436,7 @@ impl Project {
         }
         graph.draft.revision = 0;
         let project = Self::empty(root, graph, Scope::Checkout, &mut index)?;
+        index.profile();
         if usage.is_some() {
             index.save(&project.root, &project.checkout())?
         }
@@ -478,6 +480,17 @@ impl Project {
             last_release: None,
             styles: Arc::default(),
         }
+    }
+
+    pub fn local_vite(&mut self, host: String) -> Result<()> {
+        self.host = Some(host);
+        self.graph.freeze()?;
+        let layers = Arc::new(crate::vite_pool::Layers::new(
+            self.checkout(),
+            Arc::clone(&self.objects),
+        ));
+        self.dev = Some(Arc::new(crate::tools::DevServer::new(&self.root, layers)));
+        Ok(())
     }
 
     pub fn vite_template(mut self) -> Result<Self> {
@@ -593,51 +606,32 @@ impl Project {
             crate::prepared::read(&self.root, &self.checkout()).ok_or_else(|| {
                 anyhow::anyhow!("missing or stale page, run serve --prepare --vite")
             })?
-        } else if let (Some(dev), Some(layer)) = (&self.dev, &self.layers) {
+        } else if let Some(dev) = &self.dev {
             let draft = &self.graph.draft;
             let changes = draft
                 .local_names()
                 .map(|p| (p.to_owned(), draft.shared_text(p)))
                 .collect();
-            let docs = layer.documents(&changes);
+            let docs = dev.layers.documents(&changes);
             ensure!(
                 docs.contains_key("index.html"),
                 "dev --vite needs index.html"
             );
-            let host = self
-                .host
-                .as_deref()
-                .ok_or_else(|| anyhow::anyhow!("workspace closed"))?;
-            dev_port = Some(dev.sync(changes, Some(host))?);
-            docs
-        } else if let Some(dev) = &self.dev {
-            let files = self.checkout();
-            ensure!(
-                files.contains_key("index.html"),
-                "dev --vite needs index.html"
-            );
             if self.frame.is_none()
-                && !self.graph.draft.is_open()
-                && let Some(site) = crate::prepared::read(&self.root, &files)
+                && changes.is_empty()
+                && let Some(site) = crate::prepared::read(&self.root, &dev.layers.files)
             {
                 if crate::limits::can_warm(&site) {
-                    dev.warm(files.into_iter().map(|(k, v)| (k, Some(v))).collect());
+                    dev.warm(changes);
                 }
                 site
             } else {
-                dev_port = Some(
-                    dev.sync(
-                        files
-                            .iter()
-                            .map(|(k, v)| (k.clone(), Some(Arc::clone(v))))
-                            .collect(),
-                        None,
-                    )?,
-                );
-                files
-                    .into_iter()
-                    .filter(|(name, _)| document(name) && !name.starts_with("public/"))
-                    .collect()
+                let host = self
+                    .host
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("workspace closed"))?;
+                dev_port = Some(dev.sync(changes, Some(host))?);
+                docs
             }
         } else if vite {
             if self.imports_only {
@@ -783,7 +777,11 @@ impl Project {
                 .text(path)
                 .is_some_and(|source| history(path, &source))
         };
-        if let Some(layers) = &self.layers {
+        if let Some(layers) = self
+            .layers
+            .as_ref()
+            .or_else(|| self.dev.as_ref().map(|d| &d.layers))
+        {
             return layers.routes.iter().any(|p| check(p)) || draft.local_names().any(check);
         }
         draft.names().any(check)
@@ -884,7 +882,9 @@ impl Project {
             && let Some(page) = frame.site.as_deref()
             && let Some(next) = pending.patch(&self.tools, page, &self.graph.draft)
         {
-            return self.site(Backend::Prepared(next));
+            let frame = self.site(Backend::Prepared(next))?;
+            self.pending = Some(pending);
+            return Ok(frame);
         }
         self.claim_worker();
         if self.dev.is_some() {

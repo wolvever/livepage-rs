@@ -67,30 +67,34 @@ pub fn load(
         if dir.is_symlink() || !dir.is_dir() {
             return Ok(());
         }
-        for child in fs::read_dir(dir)? {
-            let child = child?;
-            let name = child.file_name();
-            let Some(name) = name.to_str() else { continue };
+        for child in index.entries(dir)? {
+            let (file_name, kind) = child?;
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
             if name.starts_with('.')
                 || matches!(name, "target" | "dist" | "node_modules" | "public")
             {
                 continue;
             }
-            let path = child.path();
-            if child.file_type()?.is_dir() {
-                if !crate::bundle::is_output(root, &path) {
+            let path = dir.join(&file_name);
+            if kind.is_dir() {
+                if !index.is_output(root, &path) {
                     scan(root, &path, files, total, index)?;
                 }
                 continue;
             }
-            if !child.file_type()?.is_file() {
+            if !kind.is_file() {
                 continue;
             }
             let binary = mime(name).is_some();
             if !(binary || root.ends_with("public") && text_mime(name).is_some()) {
                 continue;
             }
-            let meta = child.metadata()?;
+            let meta = path.symlink_metadata()?;
+            if !meta.is_file() {
+                continue;
+            }
             *total += meta.len();
             ensure!(*total <= 64 << 20, "public assets exceed 64 MiB");
             let key = path
