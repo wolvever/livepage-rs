@@ -28,6 +28,24 @@ LIVEPAGE_PROFILE=1 livepage dev . --json
 
 The URL and status stay on stdout. Stage timings in milliseconds go to stderr. `workspace-and-render` includes journal work, compilation and any Vite work. The nested `journal`, `vite-import`, `vite-snapshot` and `vite-create-server` times are parts of that total. The last stage includes configuration and framework initialization. Process launch and the browser are outside these Rust timers.
 
+Vite starts up to three transforms at once and follows up to 32 modules. A completed transform can start the next static import while a sibling is still running. The import walk overlaps the first navigation. On Vite 6 and later, large versioned dependencies that Vite marks immutable can use the optimizer's separate source map. The browser can request the map when debugging.
+
+With `LIVEPAGE_PROFILE=1`, use the following boundaries. Start the server with this variable to profile a build served by an existing session.
+
+| Stage | What it measures |
+| --- | --- |
+| `vite-config`, `vite-configure` | Elapsed time from the start of server setup to each callback. Both are inside `vite-create-server`. |
+| `vite-graph` | Time to finish the bounded import walk. It can overlap rendering. |
+| `vite-sync` | Apply a batch to the private tree and dispatch managed file events. The browser can still be waiting for an update. |
+| `vite-reset` | Return a reusable graph to its clean template. |
+| `vite-build-import` | Resolve and load the project's Vite API. |
+| `vite-build-snapshot` or `vite-build-sync` | Set up a new build tree or synchronize edits in a retained builder. |
+| `vite-build-config` | Create the production builder and select its environment. |
+| `vite-build-compile` | Execute the build. A one-shot build also includes configuration here. |
+| `vite-build-encode` | Collect output files and serialize the response to Rust. ZIP creation and disk writes happen later. |
+
+The [Vite measurements](vite-profile.md) explain how to compare these stages with browser and ZIP timings.
+
 For visible page timings, use the [pinned corpus](evaluation.md). The following run includes a relaunch on the same checkout after restoring the sample. The benchmark captures the stage timings under `browser.startup` and `browser.restart`.
 
 ```sh

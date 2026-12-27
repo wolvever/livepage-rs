@@ -288,7 +288,13 @@ test('owner CLI pairs one Chrome tab for live inspection and revokes the link',a
   await page.goto(url);
   const title=page.frameLocator('iframe').locator('h1');
   await title.evaluate(h=>h.textContent='This tab only',{},{timeout:5000});
+  const status=run(app,'preview');
+  assert(status.includes('livepage preview --viewer '+viewer));
+  assert.doesNotMatch(status,/--connect/);
   assert.match(run(app,'preview','h1','--viewer',viewer),/This tab only/);
+  const miss=fail(app,'preview','h2','--viewer',viewer);
+  assert(miss.includes('livepage preview --viewer '+viewer),miss);
+  assert.doesNotMatch(miss,/--sandbox/);
   assert.equal(raw(app,'preview','h1','--sandbox').text,'Start');
   assert.match(fail(app,'preview','--sandbox','--viewer',viewer),/choose sandbox or viewer/);
   assert.equal(raw(app,'preview','--disconnect',viewer).revoked,true);
@@ -380,4 +386,40 @@ test('package existing output without a build, keep binary assets and reject ext
   await symlink(join(app,'package.json'),join(dist,'link'));
   assert.match(fail(app,'build','--dist',dist,'--zip',zip),/link/);
   assert.deepEqual(execFileSync('unzip',['-p',zip,'assets/image.bin']),bytes);
+});
+
+test('text guides the agent from a preview to an inspectable page and a deployment',async t=>{
+  const {dir,app,blank}=await setup(t);
+  await writeFile(join(app,'index.html'),'<button onclick="this.textContent=\'Saved\'">Save</button>');
+  const started=run(dir,'dev','-d','app','blank');
+  const status=raw(app,'preview');
+  assert(started.includes(status.url));
+  assert(started.includes('livepage -C '+app+' preview'));
+  assert(started.includes('livepage stop '+app));
+  assert.match(started,/index\.html.*App\.tsx/);
+  const summary=run(dir,'-C','app','preview');
+  assert(summary.startsWith(status.url));
+  for(const cmd of ['--sandbox','--screenshot','--connect'])
+    assert(summary.includes('livepage -C app preview '+cmd),summary);
+  assert.doesNotMatch(run(blank,'preview'),/--sandbox|--screenshot/);
+  const inspection=run(app,'preview','--sandbox');
+  assert(inspection.includes(status.url));
+  assert.match(inspection,/--steps/);
+  const id=inspection.match(/(@[a-f0-9]+-\d+) Save/)[1];
+  const steps=inspection.match(/--steps '([^']+)'/)[1];
+  assert.deepEqual(JSON.parse(steps),[{click:id}]);
+  const result=run(app,'preview','--steps',steps);
+  assert.match(result,/Saved/);
+  assert.doesNotMatch(result,/--steps/);
+  const invite=run(app,'preview','--connect');
+  assert.match(invite,/livepage preview --viewer /);
+  const out="Sam's web";
+  const built=run(dir,'build','app','--outDir',out);
+  assert.equal(built.split('\n')[0],join(app,out,'index.html'));
+  assert(built.includes("livepage preview --dist '"+app+"/Sam'\\''s web'"),built);
+  assert.match(built,/livepage build --dist .* --zip /);
+  assert.equal(raw(dir,'build','app','--outDir',out).output,out);
+  const zip=run(dir,'build','app','--zip','site.zip');
+  assert(zip.includes(join(app,'site.zip')),zip);
+  assert.doesNotMatch(zip,/--dist/);
 });

@@ -55,6 +55,8 @@ fn open(
             root.join("node_modules/vite").is_dir(),
             "install project Vite first"
         );
+        // Give consecutive production exports the same owner for this session.
+        project.host = Some(host.clone());
         project.dev = Some(Arc::new(crate::tools::DevServer::new(&root)));
     }
     let dir = source_root(&root, &project.graph.entry);

@@ -72,6 +72,15 @@ test('prepared page starts without Node and rejects changed source, lock and cor
   }
 });
 
+test('prepare prints the location of a layer or snapshot before its statistics',async t=>{
+  const {app,layer}=await fixture(t);
+  for(const [flag,path] of [['--layer',layer],['--snapshot',layer+'.lp']]){
+    const output=execFileSync(bin,['serve',app,'--prepare',flag,path],{env,encoding:'utf8'});
+    assert.equal(output.split('\n')[0],path);
+    assert.match(output,/compiled, .* reused/);
+  }
+});
+
 test('a private layer leaves unchanged files alone and switches the first page to live Vite on edit',async t=>{
   const {app,layer,mount,file}=await fixture(t);
   run(['serve',app,'--prepare','--vite','--layer',layer]);
@@ -711,4 +720,68 @@ test('project tool arguments after the separator are passed unchanged',async t=>
   });
   try{assert.deepEqual(await (await fetch(worker.url)).json(),{args,rayon:'1',go:'1'})}
   finally{await worker.stop()}
+});
+
+test('local Vite defers optimizer maps and still serves them to the debugger',async t=>{
+  const {app,file}=await fixture(t);
+  await writeFile(file,'import {createRoot} from "react-dom/client"; console.log(createRoot)');
+  const worker=await launch(app,['--vite']);
+  t.after(worker.stop);
+  const get=async path=>{
+    const response=await fetch(new URL(path,worker.url));
+    assert.equal(response.status,200);
+    return response.text();
+  };
+  const source=await get('/site/src/main.ts');
+  const path=source.match(/["']([^"']*\/deps\/react-dom_client\.js\?v=[a-f0-9]+)["']/)?.[1];
+  assert(path,'expected a versioned React dependency');
+  const code=await get(path);
+  const map=code.match(/\/\/# sourceMappingURL=([^\n]+)$/)?.[1];
+  assert(map?.startsWith('react-dom_client.js.map?v='),'expected an external map');
+  const debug=JSON.parse(await get(new URL(map,new URL(path,worker.url))));
+  assert(debug.sources.length>0);
+  assert(debug.mappings.length>0);
+});
+
+test('a local Vite session reuses its production builder across source edits',async t=>{
+  const {app,file}=await fixture(t);
+  const {rpc,asset}=await import('./http.mjs');
+  await writeFile(join(app,'vite.config.mjs'),'export default {define:{ROOT:JSON.stringify(process.cwd())}}');
+  await writeFile(file,'console.log(ROOT,"first-version")');
+  const worker=await launch(app,['--vite'],{LIVEPAGE_BUILD_REUSE:'1'});
+  t.after(worker.stop);
+  const session=JSON.parse(await readFile(join(app,'.livepage/session.json'),'utf8'));
+  const release=async base=>{
+    const build=await rpc(session,'build',{base,mode:'vite'});
+    return asset(build,build.changed.find(name=>name.endsWith('.js')));
+  };
+  const first=await release(0);
+  const saved=await rpc(session,'PATCH source',{path:'src/main.ts',old:'first-version',new:'second-version'});
+  const second=await release(saved.revision);
+  assert.match(first,/first-version/);
+  assert.match(second,/second-version/);
+  assert.doesNotMatch(second,/first-version/);
+  const root=chunk=>chunk.match(/livepage-build-[\w-]+/)[0];
+  assert.equal(root(second),root(first));
+});
+
+test('fresh Vite builds do not retain module state from a discarded checkout',async t=>{
+  const {app,file}=await fixture(t);
+  const {rpc,asset}=await import('./http.mjs');
+  // Some routing packages remember their first checkout when Node loads them.
+  await writeFile(join(app,'vite.config.mjs'),`
+    globalThis.routesRoot??=process.cwd();
+    export default {define:{SAME_ROOT:String(globalThis.routesRoot===process.cwd())}};
+  `);
+  await writeFile(file,'console.log(SAME_ROOT ? "original-route" : "missing-route")');
+  const worker=await launch(app,['--vite'],{LIVEPAGE_BUILD_REUSE:'0'});
+  t.after(worker.stop);
+  const session=JSON.parse(await readFile(join(app,'.livepage/session.json'),'utf8'));
+  const release=async()=>{
+    const build=await rpc(session,'build',{mode:'vite'});
+    return asset(build,build.changed.find(name=>name.endsWith('.js')));
+  };
+  assert.match(await release(),/original-route/);
+  await rpc(session,'PATCH source',{path:'src/main.ts',old:'original-route',new:'edited-route'});
+  assert.match(await release(),/edited-route/);
 });

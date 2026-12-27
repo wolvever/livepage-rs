@@ -114,7 +114,7 @@ async function main(){
         }
         delete req.headers['x-livepage-workspace'];
         const url=req.url;
-        if(isolated&&major>=6&&url.includes('/deps/')){
+        if(major>=6&&url.includes('/deps/')){
           const end=res.end;
           res.end=function(body,...args){
             if(res.statusCode===200&&!res.hasHeader('content-length')&&
@@ -145,7 +145,7 @@ async function main(){
         const update=JSON.parse(line);
         const added=new Set(update.added);
         const reset=update.reset;
-        const t=reset?performance.now():0;
+        const t=process.env.LIVEPAGE_PROFILE==='1'?performance.now():undefined;
         if(reset){
           owner=null;
           for(const socket of sockets)socket.destroy();
@@ -171,8 +171,8 @@ async function main(){
           vite.watcher.emit(event,path);
           vite.watcher.emit('all',event,path);
         }
-        if(reset&&process.env.LIVEPAGE_PROFILE==='1')
-          console.error('livepage vite-reset '+(performance.now()-t).toFixed(2)+' ms');
+        if(t!==undefined)
+          console.error('livepage vite-'+(reset?'reset':'sync')+' '+(performance.now()-t).toFixed(2)+' ms');
         reply({output:String(port)});
       }
     }finally{

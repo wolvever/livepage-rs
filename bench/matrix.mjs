@@ -4,7 +4,9 @@ import {once} from 'node:events';
 import {createInterface} from 'node:readline';
 import {constants,cpSync,existsSync,mkdtempSync,readdirSync,readFileSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
-import {join,resolve} from 'node:path';
+import {join,resolve,relative} from 'node:path';
+import {archive} from './archive.mjs';
+import {change} from './change.mjs';
 import {parseArgs} from 'node:util';
 import {chromium} from 'playwright-core';
 import {memory} from '../scripts/memory.mjs';
@@ -49,7 +51,9 @@ async function stop(proc){
     try{signal(proc,'SIGTERM')}catch(e){if(e.code!=='EPERM')throw e}
     return;
   }
-  const done=once(proc,'exit');
+  // Vite inherits stderr. Wait for the worker to finish flushing its
+  // bytecode cache before removing the checkout, even if Rust exits first.
+  const done=once(proc,'close');
   signal(proc,'SIGTERM');
   const kill=setTimeout(()=>signal(proc,'SIGKILL'),3000);
   try{await done}finally{clearTimeout(kill)}
@@ -96,12 +100,22 @@ function account(pid,chrome){
   const mib=server.physicalMiB!=null?'physicalMiB':'rssMiB';
   return {server,browser,totalMiB:+(server[mib]+browser[mib]).toFixed(1),cpuMs:server.cpuMs+browser.cpuMs};
 }
+// Read the frame's own resource timings after the visible-content clock.
+async function traffic(page){
+  return page.evaluate(()=>{
+    const perf=document.querySelector('iframe[data-livepage]')?.contentWindow.performance??performance;
+    const items=perf.getEntriesByType('resource').filter(e=>new URL(e.name).origin===location.origin);
+    const deps=items.filter(e=>new URL(e.name).pathname.includes('/deps/'));
+    const bytes=list=>list.reduce((sum,e)=>sum+e.transferSize,0);
+    return {requests:items.length,bytes:bytes(items),dependencies:deps.length,dependencyBytes:bytes(deps)};
+  });
+}
 async function browserTrial(app,args,path,label,edits,pool=false,release,project){
   const r={stages:{}};
   let source;
   const started=now();
   let chrome,client,worker,page;
-  const errors=[];
+  const errors=[],helpers=new Set();
   try{
     r.stage='source';
     source=readFileSync(path,'utf8');
@@ -193,6 +207,8 @@ async function browserTrial(app,args,path,label,edits,pool=false,release,project
     await load();
     r.startToPageMs=elapsed(start);
     r.freshChromeMs=elapsed(started);
+    const vite=args.includes('--vite')&&!release;
+    if(vite)r.firstTraffic=await traffic(page);
     const repeats=[];
     for(let n=0;n<(release?20:1);n++){
       const repeat=now();
@@ -200,6 +216,7 @@ async function browserTrial(app,args,path,label,edits,pool=false,release,project
       repeats.push(elapsed(repeat));
     }
     r.warmMs=repeats[0];
+    if(vite)r.repeatTraffic=await traffic(page);
     if(release)r.warmP95Ms=repeats.sort((a,b)=>a-b)[18];
     r.stage='account';
     r.initial=account(worker.pid,chrome.process().pid);
@@ -208,12 +225,22 @@ async function browserTrial(app,args,path,label,edits,pool=false,release,project
       r.editsMs=[];
       const translated='{t("welcomeScreen.app.center_heading_line2")}';
       const key=source.includes(label)?label:source.includes(translated)?translated:null;
-      if(!key)throw Error('edit text missing from source');
+      const logic=vite&&values.logic;
+      if(!key&&!logic)throw Error('edit text missing from source');
+      const file=relative(app,path);
       for(let i=1;i<=edits;i++){
-        const changed=label+' lp'+i+'!';
-        const next=source.replace(key,key===label?changed:key+" lp"+i+"!");
+        const patch=logic?change({name:project,file,label,source,logic},i):null;
+        const changed=patch?.next??label+' lp'+i+'!';
+        const changes=patch?.changes??{[file]:source.replace(key,key===label?changed:key+" lp"+i+"!")};
         const t=now();
-        writeFileSync(path,next);
+        for(const [name,body] of Object.entries(changes)){
+          if(name===file)writeFileSync(path,body);
+          else if(i===1){
+            const helper=join(app,name);
+            writeFileSync(helper,body,{flag:'wx'});
+            helpers.add(helper);
+          }
+        }
         if(release){
           await stop(worker);
           const rebuild=await run(app,['build','--project']);
@@ -244,6 +271,11 @@ async function browserTrial(app,args,path,label,edits,pool=false,release,project
       if(edits>=20)r.editP95Ms=times[Math.ceil(.95*edits)-1];
       r.final=account(worker.pid,chrome.process().pid);
     }
+    if(vite&&values.zip){
+      r.stage='archive';
+      r.archive=archive(bin,app,JSON.parse(readFileSync(join(app,'.livepage/session.json'),'utf8')));
+      if(r.archive.error)throw Error(r.archive.error);
+    }
     r.verified=true;
     if(errors.length)throw Error(errors[0]);
     delete r.stage;
@@ -265,6 +297,7 @@ async function browserTrial(app,args,path,label,edits,pool=false,release,project
     if(chrome)await chrome.kill().catch(()=>{});
     if(client)await client.close().catch(()=>{});
     if(r.editsMs)writeFileSync(path,source);
+    for(const helper of helpers)rmSync(helper,{force:true});
   }
   return r;
 }
@@ -383,7 +416,8 @@ async function evaluate(p){
   }finally{
     for(const key of Object.keys(env))if(!(key in before))delete env[key];
     Object.assign(env,before);
-    rmSync(temp,{recursive:true,force:true});
+    // Exiting Node workers may still be flushing their bytecode cache.
+    rmSync(temp,{recursive:true,force:true,maxRetries:5});
   }
 }
 for(const name of names.length?names:projects.map(p=>p.repo)){

@@ -113,8 +113,9 @@ async function render({render:entry, modules, env}) {
   return project('react-dom/server').renderToString(project('react').createElement(component));
 }
 
+const restart=Symbol();
 async function run(request) {
-  if(request.vite)return (await import('./site.mjs')).buildSite(request.vite,request.base,request.preset,request.binary,request.preview,request.owner);
+  if(request.vite)return (await import('./site.mjs')).buildSite(request.vite,request.base,request.preset,request.binary,request.preview,request.owner,restart);
   if(request.select||request.mark){
     const {mark,select}=await import('./selection.mjs');
     return JSON.stringify(request.mark?mark(request.mark):select(request.select));
@@ -143,7 +144,12 @@ if(process.argv[2]==='--runtimes'){
   }
 }else for await (const line of createInterface({input:process.stdin})) {
   try {
-    respond({output:await run(JSON.parse(line))});
+    const output=await run(JSON.parse(line));
+    if(output===restart){
+      respond({restart:true},()=>process.exit(0));
+      break;
+    }
+    respond({output});
   } catch (e) {
     respond({error:String(e)});
   }

@@ -18,29 +18,37 @@ export async function warmGraph(server,urls,limit=32){
   const queue=new Set(urls),seen=new Set(urls);
   const env=server.environments?.client??server;
   let count=0;
-  while(queue.size&&count<limit){
-    const batch=[...queue].slice(0,Math.min(3,limit-count));
-    batch.forEach(url=>queue.delete(url));
-    count+=batch.length;
-    await Promise.all(batch.map(async url=>{
-      try{
-        await env.transformRequest(url);
-        // A stylesheet can watch every project file for class names.
-        // Watch edges must never pull build tools into the browser graph.
-        if(/\.(?:css|s[ac]ss|less|styl|pcss)$/i.test(url))return;
-        const mod=await env.moduleGraph.getModuleByUrl(url);
-        for(const dep of mod?.importedModules??[]){
-          if(count+queue.size>=limit)break;
-          if(mod.staticImportedUrls&&!mod.staticImportedUrls.has(dep.url))continue;
-          if(dep.url.startsWith('/')&&!dep.url.startsWith('/@')&&!dep.url.includes('node_modules')
-            &&!dep.url.includes('?')&&!seen.has(dep.url)
-            &&!/(?:^|\/)[^/]+\.config\.[a-z]+$|\.d\.ts$/i.test(dep.url)){
-            seen.add(dep.url);
-            queue.add(dep.url);
-          }
+  async function visit(url){
+    try{
+      await env.transformRequest(url);
+      // A stylesheet can watch every project file for class names.
+      // Watch edges must never pull build tools into the browser graph.
+      if(/\.(?:css|s[ac]ss|less|styl|pcss)$/i.test(url))return;
+      const mod=await env.moduleGraph.getModuleByUrl(url);
+      for(const dep of mod?.importedModules??[]){
+        if(count+queue.size>=limit)break;
+        if(mod.staticImportedUrls&&!mod.staticImportedUrls.has(dep.url))continue;
+        if(dep.url.startsWith('/')&&!dep.url.startsWith('/@')&&!dep.url.includes('node_modules')
+          &&!dep.url.includes('?')&&!seen.has(dep.url)
+          &&!/(?:^|\/)[^/]+\.config\.[a-z]+$|\.d\.ts$/i.test(dep.url)){
+          seen.add(dep.url);
+          queue.add(dep.url);
         }
-      }catch{/* The browser request owns the diagnostic. */}
-    }));
+      }
+    }catch{/* The browser request owns the diagnostic. */}
+  }
+  // A slow stylesheet should only occupy one slot. Refill the others as
+  // soon as a transform discovers more imports.
+  const pending=new Set();
+  while(pending.size||(queue.size&&count<limit)){
+    while(queue.size&&pending.size<3&&count<limit){
+      const url=queue.values().next().value;
+      queue.delete(url);
+      count++;
+      const task=visit(url).finally(()=>pending.delete(task));
+      pending.add(task);
+    }
+    await Promise.race(pending);
   }
   return count;
 }
