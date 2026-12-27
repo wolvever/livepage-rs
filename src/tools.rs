@@ -27,6 +27,8 @@ pub struct Tools(SyncSender<Job>);
 struct Reply {
     output: Option<String>,
     error: Option<String>,
+    #[serde(default)]
+    restart: bool,
 }
 
 impl Tools {
@@ -42,7 +44,8 @@ impl Tools {
         let (tx, rx) = mpsc::sync_channel::<Job>(0);
         let dir = root.to_owned();
         thread::spawn(move || {
-            'worker: while let Ok(mut first) = rx.recv() {
+            let mut pending = None;
+            'worker: while let Some(mut first) = pending.take().or_else(|| rx.recv().ok()) {
                 // Release the compiler heap after the edit burst. No idle Node
                 // process or JS context is needed in a React-only workspace.
                 let mut vue = crate::vue::Compiler::default();
@@ -57,8 +60,9 @@ impl Tools {
                     }
                 }
                 drop(vue);
-                if let Err(err) = batch(&dir, script, first, &rx, layers.as_deref()) {
-                    eprintln!("tools: {err}");
+                match batch(&dir, script, first, &rx, layers.as_deref()) {
+                    Ok(next) => pending = next,
+                    Err(err) => eprintln!("tools: {err}"),
                 }
             }
         });
@@ -80,7 +84,7 @@ fn batch(
     mut job: Job,
     rx: &mpsc::Receiver<Job>,
     layers: Option<&Layers>,
-) -> Result<()> {
+) -> Result<Option<Job>> {
     let workers = crate::limits::workers().to_string();
     // After an idle eviction, ask DevServer to resend the full snapshot.
     if script == "vite-dev.mjs" && job.input.get("changes").is_some() {
@@ -89,7 +93,7 @@ fn batch(
                 std::io::Error::from(std::io::ErrorKind::BrokenPipe).into()
             ))
             .map_err(|_| anyhow!("caller left"))?;
-        return Ok(());
+        return Ok(None);
     }
     let _budget = if script == "vite-dev.mjs" {
         match crate::limits::Framework::acquire() {
@@ -98,7 +102,7 @@ fn batch(
                 job.reply
                     .send(Err(error))
                     .map_err(|_| anyhow!("caller left"))?;
-                return Ok(());
+                return Ok(None);
             }
         }
     } else {
@@ -110,7 +114,7 @@ fn batch(
             job.reply
                 .send(Err(error))
                 .map_err(|_| anyhow!("caller left"))?;
-            return Ok(());
+            return Ok(None);
         }
     };
     let mut command = Command::new("node");
@@ -139,12 +143,13 @@ fn batch(
             job.reply
                 .send(Err(err.into()))
                 .map_err(|_| anyhow!("caller left"))?;
-            return Ok(());
+            return Ok(None);
         }
     };
     let mut input = child.stdin.take().context("missing tool input")?;
     let mut reader = BufReader::new(child.stdout.take().context("missing tool output")?);
-    loop {
+    let mut first = true;
+    let pending = loop {
         let mut response = String::new();
         let mut request = || -> Result<Reply> {
             let mut line = serde_json::to_vec(&job.input)?;
@@ -154,6 +159,11 @@ fn batch(
             Ok(serde_json::from_str(&response)?)
         };
         let reply = request();
+        // The worker can decline a new build before loading its config. Send
+        // that job to a fresh process before accepting the next request.
+        if !first && script == "tools.mjs" && reply.as_ref().is_ok_and(|r| r.restart) {
+            break Some(job);
+        }
         let stopped = reply.is_err()
             || (script == "vite-dev.mjs" && reply.as_ref().is_ok_and(|r| r.error.is_some()));
         let result = reply.and_then(|reply| {
@@ -163,7 +173,7 @@ fn batch(
             reply.output.context("missing output")
         });
         if job.reply.send(result).is_err() || stopped {
-            break;
+            break None;
         }
         let Some(next) = (if script == "vite-dev.mjs" {
             if job.input["warm"] == true {
@@ -188,17 +198,18 @@ fn batch(
         } else {
             rx.recv_timeout(Duration::from_millis(1500)).ok()
         }) else {
-            break;
+            break None;
         };
+        first = false;
         job = next;
-    }
+    };
     drop(input);
     if child.wait()?.success()
         && let Some(slot) = slot
     {
         slot.recycle();
     }
-    Ok(())
+    Ok(pending)
 }
 
 // Keep one source index beside the live Vite worker. Most entries are shared

@@ -742,3 +742,46 @@ test('local Vite defers optimizer maps and still serves them to the debugger',as
   assert(debug.sources.length>0);
   assert(debug.mappings.length>0);
 });
+
+test('a local Vite session reuses its production builder across source edits',async t=>{
+  const {app,file}=await fixture(t);
+  const {rpc,asset}=await import('./http.mjs');
+  await writeFile(join(app,'vite.config.mjs'),'export default {define:{ROOT:JSON.stringify(process.cwd())}}');
+  await writeFile(file,'console.log(ROOT,"first-version")');
+  const worker=await launch(app,['--vite'],{LIVEPAGE_BUILD_REUSE:'1'});
+  t.after(worker.stop);
+  const session=JSON.parse(await readFile(join(app,'.livepage/session.json'),'utf8'));
+  const release=async base=>{
+    const build=await rpc(session,'build',{base,mode:'vite'});
+    return asset(build,build.changed.find(name=>name.endsWith('.js')));
+  };
+  const first=await release(0);
+  const saved=await rpc(session,'PATCH source',{path:'src/main.ts',old:'first-version',new:'second-version'});
+  const second=await release(saved.revision);
+  assert.match(first,/first-version/);
+  assert.match(second,/second-version/);
+  assert.doesNotMatch(second,/first-version/);
+  const root=chunk=>chunk.match(/livepage-build-[\w-]+/)[0];
+  assert.equal(root(second),root(first));
+});
+
+test('fresh Vite builds do not retain module state from a discarded checkout',async t=>{
+  const {app,file}=await fixture(t);
+  const {rpc,asset}=await import('./http.mjs');
+  // Some routing packages remember their first checkout when Node loads them.
+  await writeFile(join(app,'vite.config.mjs'),`
+    globalThis.routesRoot??=process.cwd();
+    export default {define:{SAME_ROOT:String(globalThis.routesRoot===process.cwd())}};
+  `);
+  await writeFile(file,'console.log(SAME_ROOT ? "original-route" : "missing-route")');
+  const worker=await launch(app,['--vite'],{LIVEPAGE_BUILD_REUSE:'0'});
+  t.after(worker.stop);
+  const session=JSON.parse(await readFile(join(app,'.livepage/session.json'),'utf8'));
+  const release=async()=>{
+    const build=await rpc(session,'build',{mode:'vite'});
+    return asset(build,build.changed.find(name=>name.endsWith('.js')));
+  };
+  assert.match(await release(),/original-route/);
+  await rpc(session,'PATCH source',{path:'src/main.ts',old:'original-route',new:'edited-route'});
+  assert.match(await release(),/edited-route/);
+});

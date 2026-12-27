@@ -30,7 +30,7 @@ function webPreset(project,files){
 
 // The tool worker serializes builds and expires after an idle burst. Hold at
 // most one production context. No development hooks are added to releases.
-let active;
+let active,started=false;
 export function closeBuilder(){
   const prior=active;
   active=undefined;
@@ -48,7 +48,7 @@ function changes(previous,next){
   return edits;
 }
 
-export async function buildSite(files,base='./',preset=false,binary=[],preview=false,owner) {
+export async function buildSite(files,base='./',preset=false,binary=[],preview=false,owner,restart) {
   let start=process.env.LIVEPAGE_PROFILE==='1'?performance.now():undefined;
   function mark(stage){
     if(start===undefined)return;
@@ -76,6 +76,10 @@ export async function buildSite(files,base='./',preset=false,binary=[],preview=f
       throw error;
     }finally{process.chdir(cwd)}
   }
+  // Framework modules may cache process.cwd() at import. Once this worker
+  // has used a checkout, a different root requires a fresh module cache.
+  if(started&&restart)return restart;
+  started=true;
   closeBuilder();
   const context=reuse?{owner,base,files}:undefined;
   const output=await snapshot(files,binary,async root=>{
