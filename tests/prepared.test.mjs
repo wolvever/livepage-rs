@@ -72,6 +72,15 @@ test('prepared page starts without Node and rejects changed source, lock and cor
   }
 });
 
+test('prepare prints the location of a layer or snapshot before its statistics',async t=>{
+  const {app,layer}=await fixture(t);
+  for(const [flag,path] of [['--layer',layer],['--snapshot',layer+'.lp']]){
+    const output=execFileSync(bin,['serve',app,'--prepare',flag,path],{env,encoding:'utf8'});
+    assert.equal(output.split('\n')[0],path);
+    assert.match(output,/compiled, .* reused/);
+  }
+});
+
 test('a private layer leaves unchanged files alone and switches the first page to live Vite on edit',async t=>{
   const {app,layer,mount,file}=await fixture(t);
   run(['serve',app,'--prepare','--vite','--layer',layer]);

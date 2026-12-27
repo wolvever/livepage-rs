@@ -29,8 +29,10 @@ const HELP: &str = "livepage dev [DIR...] [-d]    Watch and warm projects. -d ru
     --expect TEXT             Wait for rendered text
     --sandbox                 Check the page inside the service
     --steps JSON              Run sandbox click and fill steps
+    --viewer ID               Inspect a connected user tab
+    --route PATH              Check the displayed route
     --screenshot FILE.png     Capture sandbox PNG
-    --connect                 Invite Chrome. --viewer ID selects a tab
+    --connect                 Invite a user to connect Chrome
     --disconnect ID           Revoke a paired tab
     --dist DIR                Serve a static build
     --project [DIR]           Serve a built project with its own server
@@ -76,17 +78,7 @@ pub fn started(list: &Value, json_output: Format) -> Result<()> {
         println!("{list}")
     } else {
         for row in list.as_array().context("daemon failed to start")? {
-            let label = if row["waiting"] == true {
-                "waiting for entry"
-            } else {
-                row["entry"].as_str().unwrap_or_default()
-            };
-            println!(
-                "{}  {}  {}",
-                row["root"].as_str().unwrap_or_default(),
-                row["url"].as_str().unwrap_or_default(),
-                label
-            );
+            output::started(row);
             if let Some(msg) = row["error"].as_str() {
                 eprintln!("error: {msg}")
             }
@@ -130,14 +122,19 @@ fn running(path: &Path) -> Option<Client> {
     Client::local(path).ok()
 }
 
-fn build(mut args: Vec<String>, url: Option<&str>) -> Result<Value> {
+fn build(mut args: Vec<String>, url: Option<&str>, machine: Format) -> Result<bool> {
     if let Some(dir) = option(&mut args, "--dist")? {
         let zip = option(&mut args, "--zip")?.context("provide --zip FILE")?;
         ensure!(
             args.is_empty() && url.is_none(),
             "usage: livepage build --dist DIR --zip FILE"
         );
-        return bundle::pack(Path::new(&dir), &env::current_dir()?.join(zip));
+        let cwd = env::current_dir()?;
+        return output::build(
+            &cwd,
+            bundle::pack(Path::new(&dir), &cwd.join(zip))?,
+            machine,
+        );
     }
     if flag(&mut args, "--project") {
         ensure!(url.is_none(), "project builds require a local checkout");
@@ -150,9 +147,9 @@ fn build(mut args: Vec<String>, url: Option<&str>) -> Result<Value> {
                 dir.join("index.html").is_file(),
                 "no static entry, use --dist with a complete deployment directory"
             );
-            return bundle::pack(&dir, &project.join(zip));
+            return output::build(&project, bundle::pack(&dir, &project.join(zip))?, machine);
         }
-        return Ok(result);
+        return output::build(&project, result, machine);
     }
     let out = option(&mut args, "--outDir")?;
     let zip = option(&mut args, "--zip")?;
@@ -193,7 +190,7 @@ fn build(mut args: Vec<String>, url: Option<&str>) -> Result<Value> {
         } else {
             project.export(&dest, crate::project::Output::Browser)?;
         }
-        return Ok(json!({"output":output}));
+        return output::build(&path, json!({"output":output}), machine);
     }
     if let Some(target) = target {
         ensure!(
@@ -205,7 +202,7 @@ fn build(mut args: Vec<String>, url: Option<&str>) -> Result<Value> {
                 && base.is_none(),
             "platform builds need a local checkout and --outDir"
         );
-        return platform::build(&path, &target, &output);
+        return output::build(&path, platform::build(&path, &target, &output)?, machine);
     }
     let options = json!({"baseUrl":base,"vite":vite,"web":web});
     let session = if entry.is_some() {
@@ -232,7 +229,7 @@ fn build(mut args: Vec<String>, url: Option<&str>) -> Result<Value> {
     let mut value = bundle::save(bytes, &path, &dest, archive)?;
     value["output"] = json!(output);
     value["source"] = json!(source);
-    Ok(value)
+    output::build(&path, value, machine)
 }
 
 fn inspect(client: &Client, mut args: Vec<String>) -> Result<Value> {
@@ -301,8 +298,9 @@ pub fn run(mut args: Vec<String>) -> Result<bool> {
     } else {
         Format::Text
     };
-    let url = if let Some(dir) = option(&mut args, "-C")? {
-        env::set_current_dir(folder(&dir)?)?;
+    let cwd = option(&mut args, "-C")?;
+    let url = if let Some(dir) = &cwd {
+        env::set_current_dir(folder(dir)?)?;
         None
     } else {
         env::var("LIVEPAGE_URL").ok()
@@ -405,7 +403,11 @@ pub fn run(mut args: Vec<String>) -> Result<bool> {
                 if prepare {
                     ensure!(file != "-", "choose a new snapshot file");
                     let project = Project::discover(path, entry)?;
-                    return output::show("prepare", &project.pack(Path::new(&file))?, machine);
+                    return output::prepared(
+                        &project.pack(Path::new(&file))?,
+                        machine,
+                        Some(&file),
+                    );
                 }
                 ensure!(entry.is_none(), "snapshot already includes the entry");
                 crate::limits::monitor();
@@ -426,10 +428,10 @@ pub fn run(mut args: Vec<String>) -> Result<bool> {
                     let project = Project::prepare_checkout(path, entry, &usage)?;
                     let (compiled, reused) =
                         crate::prepared::prepare(&project, layer.as_deref().map(Path::new), usage)?;
-                    return output::show(
-                        "prepare",
+                    return output::prepared(
                         &json!({"compiled":compiled,"reused":reused,"vendor":"vite","tailwind":"vite"}),
                         machine,
+                        layer.as_deref(),
                     );
                 }
                 return output::show(
@@ -459,7 +461,7 @@ pub fn run(mut args: Vec<String>) -> Result<bool> {
             }
             return Ok(true);
         }
-        "build" => build(args, url.as_deref())?,
+        "build" => return build(args, url.as_deref(), machine),
         "lint" => {
             let positional = args.first().is_some_and(|s| !s.starts_with('-'));
             let cwd = if positional && Path::new(&args[0]).is_dir() {
@@ -491,7 +493,8 @@ pub fn run(mut args: Vec<String>) -> Result<bool> {
                 server::site::run(&folder(&dir)?, port.unwrap_or_default(), machine)?;
                 return Ok(true);
             }
-            inspect(&client()?, args)?
+            let value = inspect(&client()?, args)?;
+            return output::preview(&value, machine, cwd.as_deref());
         }
         "stop" => {
             let session = if args.is_empty() {

@@ -16,7 +16,7 @@ livepage stop scratch
 livepage stop shop
 ```
 
-Each folder gets a loopback port, watcher and warm cache. The default foreground process stops on Ctrl+C. `-d` leaves the process running. Use `--port N` with one folder, or `--entry src/main.tsx` for an explicit entry. A blank folder waits for the first supported file. Existing dev sessions can be reused by path. Protect `.livepage/session.json` and keep it out of version control.
+The text output gives each folder its own URL, preview command and stop command. Each folder gets a loopback port, watcher and warm cache. The default foreground process stops on Ctrl+C. `-d` leaves the process running. Use `--port N` with one folder, or `--entry src/main.tsx` for an explicit entry. A blank folder waits for the first supported file. Existing dev sessions can be reused by path. Protect `.livepage/session.json` and keep it out of version control.
 
 `-C DIR` selects a local project and makes output paths relative to that directory. Without it, `LIVEPAGE_URL` and `LIVEPAGE_TOKEN` select a service workspace for remote requests. See [the reference](reference.md#cli) for all seven commands.
 
@@ -38,7 +38,7 @@ livepage preview h1 --viewer ID --expect Welcome
 livepage preview --disconnect ID
 ```
 
-Open the first command's one-use link in Chrome and substitute the printed ID in the next two commands. The owner controls pairing. Agents can inspect a connected viewer with their workspace credential. See [Claude Code and Codex](agents.md#claude-code-and-codex).
+Open the one-use link in Chrome. Use the printed commands to inspect or disconnect that tab. Keep the invitation private. The owner controls pairing. Agents can inspect a connected viewer with their workspace credential. See [Claude Code and Codex](agents.md#claude-code-and-codex).
 
 ## Short results and visual checks
 
@@ -51,14 +51,28 @@ livepage lint src/App.tsx --ignore TS6133
 livepage build
 ```
 
-Typical output for a status request, a matching heading and a failed assertion follows.
+For example, `livepage preview` prints the current link and the commands available for that session.
 
 ```text
 http://127.0.0.1:5178/?preview=…  r1 saved
-r1 /  Welcome
-Chrome 159.0.8154.113  1280x720
-error: Expected text missing
+Inspect  livepage preview --sandbox
+Capture  livepage preview --screenshot preview.png
+Connect  livepage preview --connect
 ```
+
+If a user has connected Chrome, the last line selects a tab by ID. A blank project lists entry files to create. Guidance keeps the project selected by `-C`. Use `--json` for scripts that parse output.
+
+A sandbox inspection can show a button reference and an example action.
+
+```text
+http://127.0.0.1:5178/?preview=…
+r1 /  Save
+Chrome 159.0.8154.113  1280x720
+1 controls  @f0311a42-1 Save
+Example  livepage preview --steps '[{"click":"@f0311a42-1"}]'
+```
+
+Run a step only when the task calls for it. Use the reference from the current inspection. A stale reference requires a fresh inspection. If a selector or expected text is missing, the suggested inspection stays in the same sandbox or user tab.
 
 A plain preview uses the current session. Add a selector to inspect the first match, `--viewer ID` to select one open tab, or `--expect TEXT` to wait for a substring. Use `--wait MS` up to 5,000 ms. A screenshot captures the sandbox page. It may differ from a user's signed-in tab. Use `--json` for structured results. Failed checks exit with a nonzero status.
 
@@ -133,6 +147,19 @@ livepage preview --dist dist
 livepage build --dist dist --zip site.zip
 livepage build ./shop --project --zip site.zip
 ```
+
+A static build prints the absolute entry file path first. It also gives commands to open the built site and package those files. For example, `livepage build` in a directory named `/work/shop` can print the following.
+
+```text
+/work/shop/dist/index.html
+5321 B  4 changed  memory
+Preview  livepage preview --dist /work/shop/dist
+ZIP      livepage build --dist /work/shop/dist --zip /work/shop/dist.zip
+```
+
+The CLI suggests a ZIP command only if the destination does not exist. An archive build prints the archive path. Outputs without a root `index.html` report the output directory when known. Use the project's own server for SSR.
+
+When `serve --prepare` writes a template with `--layer DIR` or `--snapshot FILE`, it prints the absolute path before the cache statistics.
 
 Use `build --dist DIR --zip FILE` to package an existing deployment directory from any tool. LivePage streams files into a temporary ZIP and replaces the destination only after the archive is complete. Store the archive outside the input tree. All regular files are included, so use a dedicated output directory. Relative links within the output are preserved. External links and special files stop the export. Files use the ZIP store method to reduce CPU cost. Run this after the build finishes. Edits to source require fresh output.
 
