@@ -101,7 +101,9 @@ export async function measure({app,name,sha,mode,args=[],file,label,sourceRoot=a
     delete env.LIVEPAGE_TOKEN;
     delete env.LIVEPAGE_URL;
     const source=readFileSync(join(sourceRoot,file),'utf8');
-    const serve=['serve',launches?'--workspace':'--pool',...args,'--json'];
+    const serve=['serve',...args,'--json'];
+    if(!launches)serve.push('--pool');
+    else if(!args.includes('--cache'))serve.push('--workspace');
     if(launches&&editing)throw Error('startup workspace is a prepared preview');
     const start=now();
     child=spawn(bin,serve,{cwd:app,env,stdio:['ignore','pipe','pipe'],detached:true});

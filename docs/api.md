@@ -2,7 +2,7 @@
 
 Run `livepage serve ROOT` for one workspace or `livepage serve ROOT --pool --entry src/main.tsx` for a shared project. Read the first JSON line on a private channel. The `url` is a loopback address ending in `/`. Send `Authorization: Bearer TOKEN` on control requests and `Content-Type: application/json` with JSON bodies. Keep credentials out of browsers and logs. Call these routes from a trusted process in the sandbox.
 
-Use `serve ROOT --workspace` to open the first anonymous workspace on startup. The first JSON line has the same top-level `url` and `token` as a pool. Its `workspace` field contains the same response as `POST /v2/workspaces` with `{}`. It counts toward the pool limit. Use its ID with the normal close and reopen operations. Use the HTTP request for a specific ID, direct file selection or eager Vite development.
+Use `serve ROOT --workspace` to open the first anonymous workspace from the default cache. With an explicit cache, `serve ROOT --cache FILE` already opens that workspace. Add `--pool` to defer allocation. The first JSON line has the same top-level `url` and `token` as a pool. Its `workspace` field contains the same response as `POST /v2/workspaces` with `{}`. It counts toward the pool limit. Use its ID with the normal close and reopen operations. Use the HTTP request for a specific ID, direct file selection or eager Vite development.
 
 | Credential | Scope |
 | --- | --- |
@@ -130,13 +130,13 @@ Use [previewSlot](../web/preview.js) in an editor that knows which page the user
 
 ```js
 import {previewSlot} from './web/preview.js';
-const preview = previewSlot(document.querySelector('#canvas'));
-preview.warm(previewUrl);
-openButton.onclick = () => preview.open(previewUrl);
+// Start the first navigation when the host receives the workspace URL.
+const preview = previewSlot(document.querySelector('#canvas'), previewUrl);
+openButton.onclick = () => preview.open();
 closeButton.onclick = () => preview.close();
 ```
 
-The slot keeps at most one pending frame beside the active one. A new selection or a `pagehide` event drops any unused frame. Selecting the active preview keeps its state. Calling `open` during loading reveals the same frame. `warm` resolves on the frame load event or returns false if cancelled. Apps can still be waiting for data. Check the rendered content separately when the task requires it.
+The optional second argument starts navigation immediately. Use `warm(nextUrl)` for another selection. Call `open()` to show the pending preview, or `open(url)` to select a specific URL. The slot keeps at most one pending frame beside the active one. A new selection or a `pagehide` event drops any unused frame. Selecting the active preview keeps its state. Calling `open` during loading reveals the same frame. `warm` resolves on the frame load event or returns false if cancelled. Apps can still be waiting for data. Check the rendered content separately when the task requires it.
 
 Preload only for the current user. The page runs scripts, uses storage and makes requests immediately. Cross-origin embedding requires the app to permit framing. Closing the frame releases the document. The host must also delete its workspace. Skip preloading if there is no likely next page or the sandbox has little free memory.
 

@@ -56,7 +56,17 @@ See [CLI examples, preview timings and Vite support](docs/cli.md) and [file edit
 
 ## Cache a project once
 
-Install dependencies from the project lockfile. Use the same source folder for both commands.
+For local files, run `livepage dev ./shop`. To start with a published Vite cache, use one of these commands. Mount NFS first. Configure `aws` for S3 or `bcecmd` for BOS.
+
+```sh
+livepage dev ./shop --cache /mnt/nfs/shop.lp
+livepage dev ./shop --cache s3://templates/shop.lp
+livepage dev ./shop --cache bos://templates/shop.lp
+```
+
+The local checkout stays editable. LivePage uses the cached page only for a matching checkout. For a separate copy-on-write workspace based on the published source, use `livepage serve ./shop --cache s3://templates/shop.lp`. See [cache placement and prefetch](docs/vite-workspaces.md#start-a-local-checkout-with-a-published-cache).
+
+To create a cache and open a private workspace from the default cache, install dependencies from the project lockfile and run both commands in the same checkout.
 
 ```sh
 livepage cache ./shop

@@ -11,12 +11,13 @@ test('one speculative frame activates in place and releases the old document',as
   await page.goto('http://example.test/host');
   await page.addScriptTag({type:'module',content:(await readFile('web/preview.js','utf8')).replace('export function','window.previewSlot = function')});
   await page.evaluate(async()=>{
-    window.slot=window.previewSlot(document.body);
+    window.slot=window.previewSlot(document.body,'/first');
+    if(!slot.pending)throw Error('expected early navigation');
     await slot.warm('/first');
     slot.pending.contentDocument.querySelector('input').value='warm';
   });
   assert.equal(await page.locator('iframe').evaluate(el=>el.inert),true);
-  assert.equal(await page.evaluate(()=>slot.open('/first').contentDocument.querySelector('input').value),'warm');
+  assert.equal(await page.evaluate(()=>slot.open().contentDocument.querySelector('input').value),'warm');
   await page.evaluate(async()=>{
     await slot.warm('/first');
     if(slot.pending)throw Error('duplicate preview');
@@ -34,6 +35,7 @@ test('one speculative frame activates in place and releases the old document',as
   assert.equal(await page.locator('iframe').evaluate(el=>el.inert),false);
   await page.evaluate(()=>slot.close());
   assert.equal(await page.locator('iframe').count(),0);
+  await assert.rejects(page.evaluate(()=>slot.open()),/preview URL/);
   assert.equal(await page.evaluate(async()=>{
     const pending=slot.warm('/cancel');
     slot.close();

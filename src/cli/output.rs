@@ -79,7 +79,7 @@ pub(super) fn cache(
             .map(|name| format!(" --entry {}", quote(name)))
             .unwrap_or_default();
         println!(
-            "Reuse   livepage serve {} --workspace --cache {}{arg}",
+            "Reuse   livepage serve {} --cache {}{arg}",
             quote(&root.to_string_lossy()),
             quote(path)
         );

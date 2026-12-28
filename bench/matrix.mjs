@@ -209,7 +209,16 @@ async function browserTrial(app,args,path,label,edits,pool=false,release,project
         response=await page.reload({waitUntil:'domcontentloaded',timeout:30000});
       }
       r.domMs??=elapsed(start);
-      await visible(page,label,60000);
+      try{
+        await visible(page,label,60000);
+      }catch(error){
+        // A dev server may replace its dependency graph mid-navigation.
+        // Keep the page error and the full wait in the result.
+        if(!project||r.moduleRetry||!errors.some(e=>e.includes('Failed to fetch dynamically imported module')))throw error;
+        r.moduleRetry=true;
+        await page.reload({waitUntil:'domcontentloaded',timeout:60000});
+        await visible(page,label,60000);
+      }
     };
     await load();
     r.startToPageMs=elapsed(start);
@@ -419,7 +428,7 @@ async function evaluate(p){
       const cached=prefetch(bin,pod,pack,join(temp,'cache'));
       r.io={...inventory(from,false),...cached.io};
       r.latency=await measure({app:pod,sourceRoot:from,name:p.repo,sha:p.sha,mode:engine,file,label,args:['--cache',pack.path],
-        storage:cached.env,preload:values.preload,freshContext:values['fresh-context'],launches:values.preload?0:20,logic:values.logic,expression:values.logic||values.expressions},+values.edits);
+        storage:cached.env,preload:values.preload,freshContext:values['fresh-context'],launches:20,logic:values.logic,expression:values.logic||values.expressions},+values.edits);
       if(r.latency.status==='ok'&&(!r.latency.io?.length||r.latency.io.some(x=>x.serialNs!==0)))
         throw Error('expected a local cache hit and local edits');
       return r;
@@ -451,7 +460,7 @@ async function evaluate(p){
       }
       if(r.prepare.status==='ok'){
         if(['latency','evaluation'].includes(values.mode)){
-          r.latency=await measure({app,launches:values.nfs&&!values.preload?20:0,zip:values.zip,preload:values.preload,freshContext:values['fresh-context'],name:p.repo,sha:p.sha,mode:engine,args,file,label,editing:values.editing,logic:values.logic,expression:Boolean(values.editing||values.expressions||values.logic)&&/\.(vue|[jt]sx?)$/.test(file)},+values.edits);
+          r.latency=await measure({app,launches:values.nfs?20:0,zip:values.zip,preload:values.preload,freshContext:values['fresh-context'],name:p.repo,sha:p.sha,mode:engine,args,file,label,editing:values.editing,logic:values.logic,expression:Boolean(values.editing||values.expressions||values.logic)&&/\.(vue|[jt]sx?)$/.test(file)},+values.edits);
           return r;
         }
         if(values.mode!=='pool')r.prepared=await browserTrial(app,args,join(app,file),label,+values.edits);
