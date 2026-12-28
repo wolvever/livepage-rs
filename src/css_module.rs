@@ -7,7 +7,7 @@ use std::{
     hash::{DefaultHasher, Hash, Hasher},
 };
 
-pub(crate) fn compile(path: &str, source: &str) -> Option<Unit> {
+pub fn scoped_classes(path: &str, source: &str) -> Option<(String, String)> {
     if source.contains("composes:")
         || source.contains(":global")
         || source.contains(":local")
@@ -56,6 +56,11 @@ pub(crate) fn compile(path: &str, source: &str) -> Option<Unit> {
     }
     css.push_str(parser.slice_from(start));
     let names = serde_json::to_string(&names).ok()?;
+    Some((css, names))
+}
+
+pub(crate) fn compile(path: &str, source: &str) -> Option<Unit> {
+    let (css, names) = scoped_classes(path, source)?;
     Some(Unit {
         css,
         code: format!("exports.__esModule=true;exports.default={names};"),

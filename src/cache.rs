@@ -43,6 +43,8 @@ pub fn directory(root: &Path) -> Result<PathBuf> {
 #[derive(Default, Serialize, Deserialize)]
 struct Image {
     modules: BTreeMap<String, (String, Arc<Unit>)>,
+    #[serde(default)]
+    processors: Option<String>,
     vendor: Option<Asset>,
     tailwind: Option<Asset>,
     rules: Option<Arc<crate::styles::Index>>,
@@ -71,6 +73,7 @@ pub enum Usage {
 pub struct Cache {
     file: PathBuf,
     stamp: blake3::Hasher,
+    installed: Option<blake3::Hasher>,
     image: Image,
     dirty: bool,
     stats: Stats,
@@ -91,6 +94,8 @@ fn stamp() -> blake3::Hasher {
             hash.update(include_bytes!("compiler.rs"));
             hash.update(include_bytes!("vendor.rs"));
             hash.update(include_bytes!("graph.rs"));
+            hash.update(include_bytes!("config.rs"));
+            hash.update(include_bytes!("stylesheet.rs"));
             hash.update(include_bytes!("meta.rs"));
             hash.update(include_bytes!("resources.rs"));
             hash.update(include_bytes!("css_module.rs"));
@@ -159,15 +164,23 @@ fn dependencies(root: &Path) -> Option<blake3::Hasher> {
     None
 }
 
+fn processed(path: &str, unit: &Unit, graph: &Graph) -> bool {
+    unit.style_source.is_some()
+        || path.ends_with(".less")
+        || path.ends_with(".scss")
+        || graph.postcss && path.ends_with(".css")
+}
+
 impl Cache {
     pub fn open(root: &Path, graph: &mut Graph, usage: Usage) -> Result<Self> {
-        Self::open_in(&directory(root)?, graph, usage)
+        Self::open_in(root, &directory(root)?, graph, usage)
     }
 
-    pub fn open_in(dir: &Path, graph: &mut Graph, usage: Usage) -> Result<Self> {
+    pub fn open_in(root: &Path, dir: &Path, graph: &mut Graph, usage: Usage) -> Result<Self> {
         ensure!(!dir.is_symlink(), "symlinked cache directory");
         let file = dir.join(digest(graph.entry.as_bytes()));
-        let stamp = stamp();
+        let mut stamp = stamp();
+        stamp.update(graph.config_key.as_bytes());
         let mut image = if usage == Usage::Refresh {
             Image::default()
         } else {
@@ -178,9 +191,23 @@ impl Cache {
         {
             index.css = Arc::clone(asset);
         }
+        let mut installed = None;
+        if image.processors.is_some() {
+            installed = dependencies(root);
+            if installed
+                .as_ref()
+                .map(|h| h.finalize().to_hex().to_string())
+                != image.processors
+            {
+                image
+                    .modules
+                    .retain(|path, (_, unit)| !processed(path, unit, graph));
+            }
+        }
         let cache = Self {
             file,
             stamp,
+            installed,
             image,
             dirty: false,
             stats: Stats::default(),
@@ -235,8 +262,19 @@ impl Cache {
                 .update(&[0]);
         }
         let utilities = uses_tailwind(view);
-        let deps = if utilities || !view.packages.is_empty() {
-            dependencies(root)
+        let processed = view
+            .modules
+            .iter()
+            .any(|(path, unit)| processed(path, unit, graph));
+        let deps = if utilities || !view.packages.is_empty() || processed {
+            self.installed.take().or_else(|| dependencies(root))
+        } else {
+            None
+        };
+        self.image.processors = if processed {
+            deps.as_ref()
+                .map(|h| h.clone().finalize().to_hex().to_string())
+                .or_else(|| Some("unlocked".into()))
         } else {
             None
         };

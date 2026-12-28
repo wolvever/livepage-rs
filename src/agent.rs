@@ -31,9 +31,9 @@ impl Client {
                 Err(std::fs::TryLockError::WouldBlock) => {}
             }
         }
-        // A blank project may announce its URL before registration. Probe
+        // A blank or cached project may announce its URL before registration. Probe
         // once on the normal path and retry only while the file is absent.
-        let attempts = if cfg!(unix) { 100 } else { 0 };
+        let attempts = if cfg!(unix) { 400 } else { 0 };
         for i in 0..=attempts {
             if file.is_file() {
                 break;

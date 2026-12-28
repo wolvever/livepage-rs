@@ -100,29 +100,34 @@ fn open(
         #[cfg(unix)]
         _lock: lease,
     });
+    // A cached preview already has its source and a directory lease.
+    // Browser requests do not need CLI credentials. Keep stale session
+    // replacement and recovered revisions synchronous.
+    let cached = cfg!(unix)
+        && app.status().revision == 0
+        && state.join("cache").is_dir()
+        && !session.path.try_exists()?;
     let guard = Arc::clone(&session);
     let register = move || -> Result<()> {
         fs::create_dir_all(&state)?;
         ensure!(!state.is_symlink(), "symlinked session directory");
         let mut tmp = tempfile::NamedTempFile::new_in(&state)?;
-        serde_json::to_writer(
-            &mut tmp,
-            &json!({"url":format!("http://{host}/"),"token":secret}),
-        )?;
+        use std::io::Write;
+        let data = json!({"url":format!("http://{host}/"),"token":secret});
+        tmp.write_all(&serde_json::to_vec(&data)?)?;
         if !state.join(".gitignore").exists() {
-            use std::io::Write;
             fs::File::create_new(state.join(".gitignore"))?.write_all(b"*\n")?;
         }
         tmp.persist(&guard.path)?;
         Ok(())
     };
-    if early {
+    if early || cached {
         let closed = app.closed.clone();
         let mut first = app.latest.subscribe();
         tokio::spawn(async move {
             // Give the editor's first write priority over metadata on slow disks.
             // No source yet? Register in time for CLI discovery anyway.
-            if first.borrow().is_none() {
+            if early && first.borrow().is_none() {
                 tokio::select! {
                     _=first.changed()=>{},
                     ()=tokio::time::sleep(Duration::from_millis(120))=>{}

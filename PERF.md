@@ -1,38 +1,62 @@
 # LivePage preview performance
 
-28 December 2026 · Apple M1, 16 GiB, external T7, Chrome 159.0.8154.113. The new comparison uses 100 generated apps. Earlier results cover seven Miaoda projects and [30 pinned public projects](bench/projects.json).
+29 December 2026 · Apple M1, 16 GiB, external T7, Chrome 159.0.8154.113. The new comparison uses 100 generated apps. Earlier results cover seven Miaoda projects and [30 pinned public projects](bench/projects.json).
 
 ## 100 React and Vue applications
 
-28 December 2026 · Apple M1, 16 GiB, external T7, macOS 26.5.1, Node 24.22.2, Chrome 159.0.8154.113, Vite 8.4.0, React 18.3.1 and Vue 3.5.48. See the [source ZIP and prompt](dataset/README.md), [results for each application](bench/compat/results.csv) and [test instructions](bench/compat/README.md).
+29 December 2026 · Apple M1, 16 GiB, external T7, macOS 26.5.1, Node 24.22.2, Chrome 159.0.8154.113, Vite 8.4.0, React 18.3.1 and Vue 3.5.48. See the [source ZIP and prompt](dataset/README.md), [results for each application](bench/compat/results.csv) and [test instructions](bench/compat/README.md).
 
-**The 91 previews served directly by Rust reached 97.8 ms p95 for cached startup and 59.8 ms for a first edit. Both LivePage paths missed 100 ms p95 across the entire dataset.** Nine Rust entries needed project Vite. Twelve optimized previews switched to Vite development on edit.
+**Rust fallbacks fell from 9 to 0. Prepared Vite edits that started a dev server fell from 12 to 0.** All three paths passed preview, first edit and build checks on all 100 apps. Both LivePage engines reached the 100 ms p95 target for cached startup and first edit.
 
-Each cell with two numbers shows **p50 / p95** using nearest ranks. Times are in milliseconds. CPU is process time in milliseconds. Memory is sampled peak physical footprint in MiB, including Chrome.
+Values show **p50 / p95** in milliseconds or MiB. Total memory includes Chrome. The two memory columns show independently sampled peaks.
 
-| Path | Passed | Cold start | Cached start | First edit | Build | CPU | Memory |
+| Path | Cold start | Cached start | First edit | Build | CPU | Chrome MiB | Total MiB |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Stock Vite | 100/100 | 491.2 / 1519.0 | 357.8 / 520.6 | 73.6 / 181.6 | 262.0 / 1224.9 | 1557.8 / 1855.9 | 473.9 / 567.6 |
-| LivePage Rust entry, including fallback | 100/100 | 148.9 / 1271.3 | 67.4 / 349.2 | 43.3 / 320.3 | 8.4 / 16.1 | 840.7 / 1533.9 | 364.3 / 457.7 |
-| LivePage optimized Vite | 100/100 | 692.9 / 3476.5 | 98.1 / 272.3 | 52.6 / 488.7 | 251.6 / 383.4 | 1192.9 / 1789.6 | 444.2 / 565.5 |
+| Stock Vite | 406.6 / 541.8 | 313.2 / 391.5 | 74.6 / 154.4 | 184.8 / 241.6 | 1437.5 / 1665.1 | 208.3 / 219.7 | 511.5 / 600.4 |
+| LivePage Rust | 100.5 / 148.6 | 60.8 / 74.2 | 54.5 / 58.7 | 8.2 / 10.6 | 800.6 / 894.8 | 203.2 / 208.5 | 386.3 / 466.1 |
+| LivePage optimized Vite | 509.1 / 638.6 | 62.2 / 85.1 | 51.4 / 65.2 | 220.3 / 244.6 | 1070.9 / 1183.8 | 204.8 / 211.0 | 465.7 / 543.5 |
 
-### What changed
+### Where cached startup time went
 
-- The previous comparison used the same 100 cases for compatibility only. Native preview coverage grew from 79 to 91. Rust now handles JSON, raw text, local assets, simple CSS imports, static relative globs, self-contained workers and WASM initialization. Vite still handles the nine cases with Vue CSS modules, Sass, Less, PostCSS, Tailwind, aliases, constants, virtual modules or custom transforms. The fallback group took 355.6 ms at median startup and 320.3 ms at median edit.
-- Optimized Vite started all 100 pages from the prepared cache. **88 edits stayed on that page**, up from 45. Plain Vue setup components can reuse resolved imports and the running Vue instance. These 88 edits took 52.1 / 67.3 ms. The 12 edits that needed the development server took 466.7 / 1160.5 ms. They include dynamic import, glob and worker expressions, style processing and project transforms.
-- Rust entry had 87 starts, 87 edits and 100 builds below 100 ms. Optimized Vite had 50 starts, 87 edits and no builds below 100 ms. Stock Vite had no starts, 60 edits and no builds below 100 ms. A fast median does not guarantee a fast first interaction.
-- Against stock Vite, median CPU fell 46% for Rust entry and 23% for optimized Vite. Median memory fell 23% and 6% respectively. Optimized Vite's p95 memory was close to stock Vite. Stock Vite had the lowest all-app edit p95. Its dev graph was already running.
+Server launch ends when the command provides a URL. Page time runs from that point until Chrome shows the correct revision with an enabled action and data. The two phase percentiles can come from different apps. The cached startup column above measures the full interval directly.
+
+| Path | Server launch (ms) | Page time (ms) | Starts under 100 ms | Edits under 100 ms |
+|---|---:|---:|---:|---:|
+| Stock Vite | 155.4 / 199.4 | 179.5 / 231.9 | 0/100 | 59/100 |
+| LivePage Rust | 20.8 / 27.9 | 39.9 / 50.4 | 100/100 | 99/100 |
+| LivePage optimized Vite | 20.0 / 27.8 | 41.2 / 57.9 | 96/100 | 99/100 |
+
+**94 of 100 apps** finished both operations in under 100 ms on both LivePage engines. Six samples exceeded that mark.
+
+- On optimized Vite, Credit wallet took 172.6 ms and Order desk took 134.1 ms to start. Launching the server took 120.5 and 83.4 ms respectively. Metrics studio took 119.0 ms and Icon catalogue took 102.3 ms. Both spent most of the time after the URL was available.
+- The two slower first edits were Panel designer on Rust (189.2 ms, Tailwind and PostCSS) and Course signup on optimized Vite (102.8 ms). Both kept their original engine and confirmed the saved revision.
+
+In the first complete run after adding support for the remaining cases, cached startup p95 was 99.7 ms on Rust and 174.3 ms on optimized Vite. In a separate profile, one 165.2 ms Vite start spent 105.8 ms registering the CLI session. On Unix, a cached preview can now serve the page while it publishes new CLI credentials. The project lock is already held. Replacing stale credentials and restoring saved edits still happen before startup returns. Edit persistence still uses FULL sync.
+
+### Comparison with [the previous run](https://github.com/wolvever/livepage-rs/blob/a4fdacee3750c9fba11dab00c51d9963fb1e3f85/bench/compat/results.csv)
+
+Values show previous → current p95. App sources, Chrome version and hardware are unchanged. Stock Vite ran again to measure variation between runs. Other work on the host affects these numbers.
+
+| Path | Cached start (ms) | First edit (ms) | CPU (ms) | Total memory (MiB) |
+|---|---:|---:|---:|---:|
+| Stock Vite | 520.6 → 391.5 | 181.6 → 154.4 | 1855.9 → 1665.1 | 567.6 → 600.4 |
+| LivePage Rust | 349.2 → 74.2 | 320.3 → 58.7 | 1533.9 → 894.8 | 457.7 → 466.1 |
+| LivePage optimized Vite | 272.3 → 85.1 | 488.7 → 65.2 | 1789.6 → 1183.8 | 565.5 → 543.5 |
+
+- Compared with stock Vite in this run, p95 CPU time fell 46% for Rust and 29% for optimized Vite. Total peak memory at p95 fell 22% and 9% respectively. Compared with the previous run, Rust used 8.4 MiB more at p95. Optimized Vite used 22.0 MiB less.
+- For the nine previous Rust fallbacks, median edit time changed from 320.3 to 56.1 ms. Rust resolves local aliases, primitive defines, simple literal transforms and self-contained virtual modules. It caches compiled styles. Cold Less, Sass and PostCSS work can still invoke installed processors.
+- For the twelve previous Vite dev starts, median edit time changed from 466.7 to 53.0 ms. Components reuse unchanged dynamic imports, glob expressions, worker factories, asset URLs and Vue style bindings. A changed dependency or unsupported hook can still require Vite.
+- Prepared previews now leave the Vite dev worker off by default. The previous benchmark explicitly disabled speculative startup. Both runs therefore used the same worker policy. Chrome can fetch the prepared entry while its preview iframe starts.
 
 ### Measurement boundaries
 
-1. Five rounds of 20 generated applications use the same pinned dependency set, a small UI and a live Node service. Each path receives a new checkout. A single full Chrome process uses a new browser context and blank page per launch. Cold starts include server launch through a visible heading, the expected revision and a ready control after data load. They exclude dependency installation and Chrome launch. Optimized cold starts include `cache --vite` at 617.6 / 3360.8 ms. A cold checkout can still share OS caches.
+1. Five rounds of 20 generated applications use the same pinned dependency set, a small UI and a live Node service. Each path receives a new checkout. Each round launches full Chrome once and uses a new browser context and blank page per launch. Cold starts include server launch through a visible heading, the expected revision and a ready control after data load. They exclude dependency installation and Chrome launch. Optimized cold starts include `cache --vite` at 444.8 / 571.2 ms. A cold checkout can still share OS caches.
 2. Stop the server and relaunch in the same checkout with its existing disk cache. Cached startup includes the new server process and browser navigation. The direct file edit changes component logic and a version attribute. The edit clock stops on a visible, enabled updated view. The benchmark then checks the new calculation and backend write. Both LivePage paths must confirm a matching saved revision. Time to the separate save confirmation is outside the edit clock.
-3. Build the edited revision to disk. LivePage can reuse in-memory output, including an existing Vite build on the fallback path. Stock Vite launches its CLI build. Optimized Vite uses the project's production compiler. The build clock ends when the command returns. A separate Chrome context verifies the output. The native static export and Vite's production chunk pipeline produce different artifacts.
-4. CPU and memory cover the cached relaunch, interaction, edit, build and Chrome verification. The macOS sampler follows the harness, Node backend, Chrome, build helpers and the detached LivePage process. It uses process CPU plus reaped child CPU and samples simultaneous physical footprint about every 25 ms. The daemon joins the sample when preview reports its PID. Short peaks can be missed. Cache preparation and the extra Electron interaction are excluded.
-5. Run one case at a time and rotate engine order. The table uses nearest-rank percentiles over one successful sample per application and path. This measures variation across projects. It cannot establish an individual project's p95. The workstation also ran other jobs. Disk and process launch stalls affected results. The slowest successful native worker edit took 3.8 s. No successful outliers were trimmed.
-6. Three optimized restarts originally failed because the previous server still held the directory lock. The CLI now waits for release. The results replace those three application rows with full retests. One retest also hit a 60 s process timeout before passing. The desktop round was restarted after an Electron launch timeout. A passing total after retests does not imply every attempt succeeded.
+3. Build the edited revision to disk. LivePage can reuse in-memory output. Stock Vite launches its CLI build. Optimized Vite uses the project's production compiler. The build clock ends when the command returns. A separate Chrome context verifies the output. The native static export and Vite's production chunk pipeline produce different artifacts.
+4. CPU and memory cover the cached relaunch, interaction, edit, build and Chrome verification. The macOS sampler follows the harness, Node backend, Chrome, build helpers and the detached LivePage process. It uses process CPU plus reaped child CPU and samples simultaneous physical footprint about every 25 ms. The Chrome column includes the benchmark browser and its child processes. The daemon joins the sample when preview reports its PID. Short peaks can be missed. Cache preparation and the extra Electron interaction are excluded.
+5. Run one case at a time and rotate engine order. Nearest-rank percentiles use one sample per application and path. They measure variation across projects and cannot establish an individual project's p95. No successful outliers were removed.
 
-All 60 desktop builds passed the additional Electron check. Separate checks used a packaged Electron app, a Tauri host, a Capacitor Android project, Expo Go bundles and two independent SSR repositories. See [platform coverage and limits](bench/compat/README.md#additional-host-checks). Their timings do not enter this table.
+All 60 desktop builds passed the additional Electron check. Earlier checks, outside this rerun, used a packaged Electron app, a Tauri host, a Capacitor Android project, Expo Go bundles and two independent SSR repositories. See [platform coverage and limits](bench/compat/README.md#additional-host-checks). Their timings do not enter this table.
 
 ## FULL sync and direct file writes in Field Notes
 

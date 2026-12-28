@@ -192,6 +192,7 @@ impl Pending {
         tools: &crate::tools::Tools,
         site: &Site,
         draft: &Draft,
+        rules: &livepage_rs::Rules,
         manifest: Option<&str>,
     ) -> Option<Site> {
         let name = &self.name;
@@ -203,10 +204,10 @@ impl Pending {
                 self.old = draft.shared_text(name)?;
                 return Some(page);
             }
-            if let Some(page) = binding::patch(site, name, old, &new) {
-                return Some(page);
-            }
-            if let Some(page) = super::literal(tools, site, name, old, &new) {
+            if !rules.replaces_source(name)
+                && let Some(page) = binding::patch(site, name, old, &new)
+                    .or_else(|| super::literal(tools, site, name, old, &new))
+            {
                 return Some(page);
             }
         }
@@ -217,7 +218,7 @@ impl Pending {
         if name.ends_with(".vue") {
             return self
                 .vue(site, draft, &new)
-                .or_else(|| self.vue_component(tools, site, &new));
+                .or_else(|| self.vue_component(tools, site, &new, rules));
         }
         let hash = sha256(&format!("{name}\0{old}"));
         let key = format!("lp-module-{}", &hash[..32]);
@@ -235,14 +236,13 @@ impl Pending {
         {
             return None;
         }
-        let before = compile(name, old).ok()?;
-        let after = compile(name, &new).ok()?;
-        if before.vite
-            || after.vite
-            || !after.code.contains("default")
-            || new.contains("import(")
-            || new.contains("import.meta")
-            || new.contains("require(")
+        let before = rules
+            .compile(name, &super::factories::bind(site, name, old)?)
+            .ok()?;
+        let after = rules
+            .compile(name, &super::factories::bind(site, name, &new)?)
+            .ok()?;
+        if before.vite || after.vite || !after.code.contains("default") || new.contains("require(")
         {
             return None;
         }
@@ -342,19 +342,22 @@ return exports.default}}}};"#
 
     // Recompile a plain SFC against imports captured by the prepared Vite build.
     // Never apply a partial update if another module already owns the script.
-    fn vue_component(&self, tools: &crate::tools::Tools, site: &Site, new: &str) -> Option<Site> {
+    fn vue_component(
+        &self,
+        tools: &crate::tools::Tools,
+        site: &Site,
+        new: &str,
+        rules: &livepage_rs::Rules,
+    ) -> Option<Site> {
         if !self.added.is_empty()
             || !crate::vue::available()
             || [
-                "<style",
                 "defineProps",
                 "defineExpose",
                 "defineEmits",
                 "defineModel",
                 "defineOptions",
                 "defineSlots",
-                "import.meta",
-                "import(",
                 "require(",
             ]
             .iter()
@@ -375,6 +378,16 @@ return exports.default}}}};"#
         {
             return None;
         }
+        let (old, new) = if self.old.contains("<style") || new.contains("<style") {
+            let (before, css) = crate::stylesheet::split(&self.old)?;
+            let (after, next) = crate::stylesheet::split(new)?;
+            if css != next {
+                return None;
+            }
+            (before, after)
+        } else {
+            (self.old.as_str(), new)
+        };
         let build = |source: &str| {
             let sfc: livepage_rs::Sfc = serde_json::from_str(
                 &tools
@@ -382,12 +395,14 @@ return exports.default}}}};"#
                     .ok()?,
             )
             .ok()?;
-            let mut unit = compile(name, &sfc.code).ok()?;
+            let mut unit = rules
+                .compile(name, &super::factories::bind(site, name, &sfc.code)?)
+                .ok()?;
             unit.imports.remove("vue");
             (!unit.vite && sfc.css.is_empty()).then_some(unit)
         };
         let after = build(new)?;
-        let before = build(&self.old)?;
+        let before = build(old)?;
         if before.imports != after.imports
             || after.imports.values().any(|names| names.contains("*"))
         {

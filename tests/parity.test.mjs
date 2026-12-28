@@ -259,14 +259,19 @@ test('preview and release select native or project Vite for each feature',async 
     ['PostCSS',app('import "./main.css";const label="Processed";'),'Processed',{
       'src/main.css':'h1{color:red}',
       'postcss.config.mjs':"export default {plugins:[{postcssPlugin:'tone',Declaration(d){if(d.value==='red')d.value='rgb(10,20,30)'}}]}"}],
+    ['PostCSS module',app('import classes from "./tone.module.css";const label="Together";').replace('<h1>','<h1 className={classes.title}>'),'Together',{
+      'src/tone.module.css':'.title{color:red}',
+      'postcss.config.mjs':"export default {plugins:[{postcssPlugin:'tone',Declaration(d){if(d.value==='red')d.value='rgb(10,20,30)'}}]}"}],
     ['Vue CSS modules',"import {createApp} from 'vue';import Card from './Card.vue';createApp(Card).mount('#root');",'Styled',{
       'vite.config.mjs':"import vue from '@vitejs/plugin-vue';export default {plugins:[vue()]}",
       'src/Card.vue':'<template><h1 :class="$style.label">Styled</h1></template><style module>.label{color:rgb(10,20,30)}</style>'}],
+    ['computed configuration',app("const label=TEXT;"),'Custom',{
+      'vite.config.mjs':"export default ()=>({define:{TEXT:JSON.stringify('Custom')}})"}],
     ['module CSS',app('import classes from "./title.module.css";const label="Color";').replace('<h1>','<h1 className={classes.title}>'),'Color',{'src/title.module.css':'.title{color:rgb(10,20,30)}'}],
   ]){
     await t.test(feature,async sub=>{
       const {w}=await fixture(sub,{[entry]:source,...extra});
-      const native=['module CSS','dynamic import','glob','CSS import'].includes(feature);
+      const native=feature!=='computed configuration';
       assert.equal((await rpc(w,'preview',{})).engine,native?'rust':'vite');
       await page.goto(w.previewUrl);
       const inspect=async heading=>{

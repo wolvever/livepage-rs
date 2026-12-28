@@ -118,14 +118,15 @@ pub fn browser_budget(default: usize) -> u64 {
 pub fn can_warm(site: &crate::project::Site) -> bool {
     // Large code-split apps can allocate more than a GiB on the first
     // dependency crawl. Only start them when a real edit requires Vite.
-    if site.len() > 64 || site.values().map(|s| s.len()).sum::<usize>() > 4 << 20 {
+    if !env::var("LIVEPAGE_VITE_WARM").is_ok_and(|v| v == "1")
+        || site.len() > 64
+        || site.values().map(|s| s.len()).sum::<usize>() > 4 << 20
+    {
         return false;
     }
     let browser = browser_budget(224);
     let framework = configured("LIVEPAGE_FRAMEWORK_MIB").unwrap_or(512);
-    !pressure()
-        && available_mib() >= browser.saturating_add(framework as u64)
-        && !env::var("LIVEPAGE_VITE_WARM").is_ok_and(|v| v == "0")
+    !pressure() && available_mib() >= browser.saturating_add(framework as u64)
 }
 
 // Concurrent starts may all see the same memory.current sample. Bound

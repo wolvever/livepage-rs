@@ -2,6 +2,8 @@
 
 Run `livepage` or `livepage dev` in a trusted project. Open the printed URL and edit files directly. The [migration guide](migration.md) covers removed commands.
 
+On Unix, a cached project can serve its first page while it registers the CLI session. Use `livepage preview --json` to read session details. The CLI waits for registration if needed. An edit still requires a matching `savedRevision` to confirm persistence.
+
 ## Start from a prepared folder
 
 Install dependencies once in a trusted starter and leave it in place.
@@ -172,9 +174,9 @@ The pool creates one source layer on first use. Each worker gets a private tree.
 
 Each worker slot has an exclusive dependency cache. Sequential workspaces can reuse a running graph after a clean reset. A fresh process at the same absolute path can also reuse validated optimized dependencies. Concurrent slots have separate writable caches. A worker without viewers releases its process after about 15–25 seconds of inactivity or sooner under memory pressure. A later request restores the session from its current revision.
 
-Set `LIVEPAGE_VITE_WARM=1` to reserve one worker ahead of the first editor, or `0` to disable speculative startup for local sessions. Workers stop after 15 idle seconds before assignment. Previews above 64 output files or 4 MiB skip speculative startup. Set `LIVEPAGE_PROFILE=1` to log configuration, server startup, graph warmup and individual hooks taking at least 5 ms. For tests on Vite 8.1 and later, `LIVEPAGE_VITE_BUNDLED=1` requests experimental bundled development. Verify that edits become visible before using that option on a project.
+Prepared previews start without a Vite development process by default. Set `LIVEPAGE_VITE_WARM=1` to reserve one worker ahead of the first editor. Workers stop after 15 idle seconds before assignment. Previews above 64 output files or 4 MiB skip speculative startup. Set `LIVEPAGE_PROFILE=1` to log configuration, server startup, graph warmup and individual hooks taking at least 5 ms. For tests on Vite 8.1 and later, `LIVEPAGE_VITE_BUNDLED=1` requests experimental bundled development. Verify that edits become visible before using that option on a project.
 
-A prepared React 18+ or Vue 3 page can update one marked text child in place. For a first component edit, LivePage can also compile a default React function component against its original imports. The component remounts. Local state inside it resets. Vue supports setup imports used in a self-contained interpolation. A save can add several adjacent JS or TS files that export independent named functions. Use explicit extensions. Later saves can change those functions. A change outside these limits can start Vite. Deployment builds always use source files.
+A prepared React 18+ or Vue 3 page can update one marked text child in place. For a first component edit, LivePage can also compile a default React function component against its original imports. The component remounts. Local state inside it resets. Vue supports plain setup components and can reuse unchanged scoped styles and CSS modules. Both frameworks can reuse the prepared result of a static dynamic import, glob, asset URL or worker expression when the same module keeps that expression unchanged. A different dependency can start the development server. A save can add several adjacent JS or TS files that export independent named functions. Use explicit extensions. Later saves can change those functions. A change outside these limits can start Vite. Deployment builds always use source files.
 
 A browser can retain many old documents when a tab visits different ports on the same site. The local pool alternates batches between `127.0.0.1` and `localhost` so Chrome can release the previous renderer. Use the returned URLs unchanged. Each workspace keeps the same host for its lifetime.
 

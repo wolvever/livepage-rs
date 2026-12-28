@@ -91,6 +91,8 @@ const runtime={
           if(load&&last!==load){
             const deps=imports();
             current=load(id=>id==='vue'?Vue:deps[id]);
+            // Reuse the project's scoped selectors and compiled CSS module map.
+            for(const k of ['__scopeId','__cssModules'])if(original[k])current[k]=original[k];
             last=load;
           }
           return h(current,ctx.attrs,ctx.slots);
@@ -148,8 +150,39 @@ function vueLeaves(node,add){
   for(const child of node.children)vueLeaves(child,add);
 }
 
-// Keep references to the actual imports selected by the project's Vite
-// resolver. The browser can replace a component without loading a second React.
+// Vite must resolve these expressions in the original module. Keep lazy
+// factories for static specifiers, never close over component locals.
+function factories(tree,src,name){
+  if(!/import\s*[.(]/.test(src))return [];
+  const refs=new Map();
+  const literal=v=>['StringLiteral','BooleanLiteral','NumericLiteral'].includes(v?.type);
+  const options=v=>v?.type==='ObjectExpression'&&v.properties.every(p=>
+    p.type==='ObjectProperty'&&!p.computed&&literal(p.value));
+  const url=n=>n?.type==='NewExpression'&&n.callee.name==='URL'&&n.arguments.length===2&&
+    n.arguments[0].type==='StringLiteral'&&n.arguments[0].value.startsWith('.')&&
+    src.slice(n.arguments[1].start,n.arguments[1].end)==='import.meta.url';
+  function visit(n){
+    if(!n?.type)return;
+    const [arg,opts,...rest]=n.arguments??[];
+    const call=n.type==='CallExpression'&&(n.callee.type==='Import'||
+        src.slice(n.callee.start,n.callee.end)==='import.meta.glob')&&arg?.type==='StringLiteral';
+    const worker=n.type==='NewExpression'&&n.callee.name==='Worker'&&url(arg);
+    if(url(n)||(call||worker)&&!rest.length&&(!opts||options(opts))){
+      const expr=src.slice(n.start,n.end);
+      const id='lp-ref-'+createHash('sha256').update(name+'\0'+expr).digest('hex').slice(0,32);
+      refs.set(id,JSON.stringify(id)+':()=>('+expr+')');
+      return;
+    }
+    for(const v of Object.values(n)){
+      if(Array.isArray(v))v.forEach(visit);
+      else if(v?.type)visit(v);
+    }
+  }
+  visit(tree);
+  return [...refs.values()];
+}
+
+// Retain project imports so the replacement shares the original React.
 function boundary(body,src,name,changes,used){
   const exported=body.find(n=>n.type==='ExportDefaultDeclaration');
   if(!exported||body.some(n=>n.type==='ExportAllDeclaration'||n.type==='ExportNamedDeclaration'&&n.exportKind!=='type'))return;
@@ -176,6 +209,7 @@ function boundary(body,src,name,changes,used){
   }
   const key='lp-module-'+createHash('sha256').update(name+'\0'+src).digest('hex').slice(0,32);
   const refs=Array.from(deps,([id,f])=>'['+JSON.stringify(id)+']:{__esModule:true,'+f.join(',')+'}');
+  refs.push(...factories({type:'Program',body},src,name));
   changes.push({start:exported.start,end:fn?decl.start:exported.end,code:''});
   changes.push({start:src.length,end:src.length,code:"\nimport {component as __LpComponent} from 'livepage:react';\n"+
     'export default __LpComponent("'+key+'",'+local+',()=>({'+refs.join(',')+'}));'});
@@ -262,23 +296,25 @@ export function bindings(root,files,project,automatic=true){
 // Run after the project's SFC compiler. Retain only the names the compiled
 // component already imports. The preview and the replacement share Vue.
 export function vueComponents(root,files){
-  return {name:'livepage-vue-components',enforce:'post',transform(code,id){
+  return {name:'livepage-vue-components',transform(code,id){
     if(!id.endsWith('.vue'))return;
     const name=relative(root,id).replaceAll('\\','/');
     const src=files[name];
     if(!src||src.length>131072||!src.includes('<script setup')||
-        /<style|<script(?! setup)|define(?:Props|Expose|Options|Emits|Slots|Model)|__LpVue|import\s*[.(]/.test(src))return;
+        /<script(?! setup)|define(?:Props|Expose|Options|Emits|Slots|Model)|__LpVue/.test(src))return;
     let body;
     try{body=jsx(code,{sourceType:'module',plugins:['typescript']}).program.body}catch{return}
     const out=body.find(n=>n.type==='ExportDefaultDeclaration');
     if(!out||out.declaration.type.endsWith('Declaration'))return;
     // A TS SFC may put its entire script in a sibling virtual module.
     // Read the source bindings, then let Vite resolve those exact imports.
-    let imports;
+    let imports,bound;
     try{
       const {descriptor}=sfc(src,{filename:name});
       if(!descriptor.scriptSetup||descriptor.scriptSetup.src||descriptor.template?.lang)return;
       imports=compileScript(descriptor,{id:'livepage'}).imports;
+      const body=descriptor.scriptSetup.content;
+      bound=/import\s*[.(]/.test(body)?factories(jsx(body,{sourceType:'module',plugins:['typescript']}).program,body,name):[];
     }catch{return}
     const deps=new Map(),declarations=[];
     for(const binding of Object.values(imports)){
@@ -292,6 +328,7 @@ export function vueComponents(root,files){
       deps.set(source,fields);
     }
     const refs=Array.from(deps,([id,fields])=>'['+JSON.stringify(id)+']:{__esModule:true,'+fields.join(',')+'}');
+    refs.push(...bound);
     const key='lp-vue-'+createHash('sha256').update(name+'\0'+src).digest('hex').slice(0,32);
     const decl=out.declaration;
     return {code:code.slice(0,decl.start)+'__LpVue("'+key+'",'+code.slice(decl.start,decl.end)+

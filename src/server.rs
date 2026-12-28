@@ -909,6 +909,33 @@ async fn document(app: &App) -> Html<Bytes> {
 // Reuse one inline first response across the entire pool. A private edit
 // changes the revision and immediately stops using these shared bytes.
 const TAGS: &str = r#"<script src="./vendor.js"></script><script src="./app.js"></script>"#;
+// Let Chrome fetch the emitted entry while it starts the preview iframe.
+// Only an existing same-origin Vite asset is eligible. The module executes
+// in the inner document and keeps its URL, import base and script order.
+fn entry_preload(site: &crate::project::Site) -> Option<String> {
+    let html = site.get("index.html")?;
+    if html.len() > 64 * 1024
+        || html.contains("integrity=")
+        || html
+            .to_ascii_lowercase()
+            .contains("content-security-policy")
+    {
+        return None;
+    }
+    let (_, tail) = html.split_once(r#"<script type="module" crossorigin src="/site/"#)?;
+    let (path, _) = tail.split_once(r#""></script>"#)?;
+    if !path.starts_with("assets/")
+        || !path.ends_with(".js")
+        || !livepage_rs::valid_path(path)
+        || !site.contains_key(path)
+    {
+        return None;
+    }
+    Some(format!(
+        r#"<link rel="preload" as="script" crossorigin href="/site/{path}" fetchpriority="high">"#
+    ))
+}
+
 fn inline_document(frame: &Frame) -> Option<Bytes> {
     // Skip serialization when the code alone exceeds the inline budget.
     let code: usize = frame.view.modules.values().map(|m| m.code.len()).sum();
@@ -943,8 +970,14 @@ fn inline_document(frame: &Frame) -> Option<Bytes> {
         } else {
             "/site/"
         };
+        let preload = frame
+            .site
+            .as_deref()
+            .filter(|_| frame.vite && frame.dev_port.is_none())
+            .and_then(entry_preload)
+            .unwrap_or_default();
         format!(
-            r#"<iframe data-livepage title="Page preview" fetchpriority="high" src="{src}" style="position:fixed;inset:0;border:0;height:100%;width:100%"></iframe>"#
+            r#"{preload}<iframe data-livepage title="Page preview" fetchpriority="high" src="{src}" style="position:fixed;inset:0;border:0;height:100%;width:100%"></iframe>"#
         )
     } else {
         String::new()

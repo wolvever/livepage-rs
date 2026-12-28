@@ -310,3 +310,26 @@ test('HTML caches use the selected directory and recheck the source',async t=>{
   assert.equal(cache().hit,false);
   assert(!(await readdir(root)).includes('.livepage'));
 });
+
+test('native transform cache invalidates changes to Vite defines and style processors',async t=>{
+  const {root}=await project(t);
+  const entry='src/main.ts';
+  const put=(path,text)=>writeFile(join(root,path),text);
+  await put(entry,"import './theme.css'; export default (root:HTMLElement)=>root.textContent=LABEL;");
+  await put('src/theme.css','h1{color:red}');
+  const config=label=>put('vite.config.mjs',`export default {define:{LABEL:JSON.stringify('${label}')}}`);
+  const style=color=>put('postcss.config.mjs',`export default {plugins:[{postcssPlugin:'ink',
+    Declaration(d){if(d.value==='red')d.value='${color}'}}]}`);
+  await config('start');
+  await style('blue');
+  assert.equal(warm(root,entry).compiled,2);
+  assert.equal(warm(root,entry,noNode).reused,2);
+  await config('done');
+  assert.equal(warm(root,entry).compiled,2);
+  await style('green');
+  assert.equal(warm(root,entry).compiled,2);
+  const lock=join(root,'package-lock.json');
+  await writeFile(lock,(await readFile(lock,'utf8'))+'\n');
+  assert.equal(warm(root,entry).compiled,1);
+  assert.equal(warm(root,entry,noNode).reused,2);
+});
