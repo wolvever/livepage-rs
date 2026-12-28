@@ -10,6 +10,9 @@ mod inspector;
 mod interface;
 mod limits;
 mod manifest;
+#[cfg(feature = "bench-nfs")]
+#[path = "../bench/nfs.rs"]
+mod nfs;
 mod prepared;
 mod profile;
 mod project;
@@ -20,6 +23,7 @@ mod styles;
 mod tools;
 mod vendor;
 mod vite_pool;
+mod volume;
 mod vue;
 use std::env;
 
@@ -29,7 +33,15 @@ fn main() -> std::process::ExitCode {
         .iter()
         .take_while(|s| *s != "--")
         .any(|s| s == "--json");
-    match cli::run(args) {
+    #[cfg(feature = "bench-nfs")]
+    if let Err(e) = nfs::init() {
+        eprintln!("benchmark: {e}");
+        return std::process::ExitCode::FAILURE;
+    }
+    let result = cli::run(args);
+    #[cfg(feature = "bench-nfs")]
+    nfs::report("exit");
+    match result {
         Ok(true) => std::process::ExitCode::SUCCESS,
         Ok(false) => std::process::ExitCode::FAILURE,
         Err(e) => {

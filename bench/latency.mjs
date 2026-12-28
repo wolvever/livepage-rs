@@ -16,7 +16,7 @@ import {request} from '../tests/http.mjs';
 const now=()=>performance.now();
 const ms=t=>+(now()-t).toFixed(1);
 const percentile=(list,p)=>[...list].sort((a,b)=>a-b)[Math.ceil(p*list.length)-1];
-const bin=resolve(process.env.CARGO_TARGET_DIR??'target','release/livepage');
+const bin=process.env.LIVEPAGE_BIN??resolve(process.env.CARGO_TARGET_DIR??'target','release/livepage');
 
 export async function visible(page,label,timeout=12000){
   const result=await page.evaluate(async ([text,timeout])=>{
@@ -72,7 +72,7 @@ export async function fixtures(page,name){
   });
 }
 
-export async function measure({app,name,sha,mode,args=[],file,label,editing=false,expression=false,logic=false,preload=false,freshContext=false,managed=preload||freshContext,zip=false},count=20,setup){
+export async function measure({app,name,sha,mode,args=[],file,label,sourceRoot=app,storage={},launches=0,editing=false,expression=false,logic=false,preload=false,freshContext=false,managed=preload||freshContext,zip=false},count=20,setup){
   const r={name,sha,mode,editing,expression,logic,preload,freshContext,managed,serverStarts:0,resets:0,samples:[],stages:{}};
   let chrome,client,child,page,log='';
   const errors=[];
@@ -96,12 +96,20 @@ export async function measure({app,name,sha,mode,args=[],file,label,editing=fals
     }
     await openPage();
     r.stage='start';
-    const env={...process.env,LIVEPAGE_PROFILE:'1',LIVEPAGE_BROWSER_WARM:'0'};
+    const env={...process.env,...storage,LIVEPAGE_PROFILE:'1',LIVEPAGE_BROWSER_WARM:'0'};
     delete env.LIVEPAGE_TOKEN;
     delete env.LIVEPAGE_URL;
+    const source=readFileSync(join(sourceRoot,file),'utf8');
+    const serve=['serve',launches?'--workspace':'--template',...args,'--json'];
+    if(launches&&editing)throw Error('startup workspace is a prepared preview');
     const start=now();
-    child=spawn(bin,['serve','--template',...args,'--json'],{cwd:app,env,stdio:['ignore','pipe','pipe'],detached:true});
+    child=spawn(bin,serve,{cwd:app,env,stdio:['ignore','pipe','pipe'],detached:true});
     createInterface({input:child.stderr}).on('line',line=>{
+      if(line.startsWith('livepage-io ')){
+        const data=JSON.parse(line.slice(12));
+        (r.io??=[]).push(data);
+        return;
+      }
       const match=/^livepage ([a-z0-9-]+) ([0-9.]+) ms$/.exec(line);
       if(match?.[1]==='vite-create-server')r.serverStarts++;
       if(match?.[1]==='vite-reset')r.resets++;
@@ -117,23 +125,28 @@ export async function measure({app,name,sha,mode,args=[],file,label,editing=fals
     const sample=()=>account(child.pid,chrome.process().pid);
     r.retained=[];
     r.bundled=env.LIVEPAGE_VITE_BUNDLED==='1';
-    const source=readFileSync(join(app,file),'utf8');
     for(let i=0;i<=count;i++){
       const record={};
       if(i===0)r.first=record;
       else r.samples.push(record);
       r.stage='open';
       const begin=now();
-      let res;
-      do{
-        res=await request(admin,'workspaces',editing?{editing:true}:{});
-        if(!editing||res.status!==503||ms(begin)>3000)break;
-        await res.text();
-        await new Promise(done=>setTimeout(done,30));
-      }while(true);
-      if(!res.ok)throw Error('workspace '+res.status);
-      const workspace=await res.json();
-      record.create=ms(begin);
+      let workspace;
+      if(i===0&&launches){
+        workspace=admin.workspace;
+        if(!workspace?.previewUrl)throw Error('no startup workspace');
+      }else{
+        let res;
+        do{
+          res=await request(admin,'workspaces',editing?{editing:true}:{});
+          if(!editing||res.status!==503||ms(begin)>3000)break;
+          await res.text();
+          await new Promise(done=>setTimeout(done,30));
+        }while(true);
+        if(!res.ok)throw Error('workspace '+res.status);
+        workspace=await res.json();
+        record.create=ms(begin);
+      }
       if(freshContext&&i>0)await openPage();
       const view=host?await host.warm(workspace.previewUrl):page;
       if(!host)await page.goto(workspace.previewUrl,{waitUntil:'domcontentloaded',timeout:20000});
@@ -147,6 +160,7 @@ export async function measure({app,name,sha,mode,args=[],file,label,editing=fals
         },label,{polling:16,timeout:12000});
       }else await visible(view,label,editing?45000:12000);
       record.start=ms(begin);
+      if(i===0)r.launchToVisible=ms(start);
       if(host){
         const reveal=now();
         await host.open(workspace.previewUrl);
@@ -193,6 +207,22 @@ export async function measure({app,name,sha,mode,args=[],file,label,editing=fals
       const deleted=await request(admin,'DELETE workspaces/'+workspace.id);
       record.close=ms(close);
       if(!deleted.ok)throw Error('cleanup '+deleted.status);
+    }
+    if(launches){
+      r.stage='restart';
+      r.launchMs=[];
+      for(let i=0;i<launches;i++){
+        const t=now();
+        const proc=spawn(bin,serve,{cwd:app,env,stdio:['ignore','pipe','ignore']});
+        const done=once(proc,'exit');
+        try{
+          const [line]=await Promise.race([once(createInterface({input:proc.stdout}),'line',{signal:AbortSignal.timeout(30000)}),
+            done.then(()=>{throw Error('restart exited')})]);
+          if(!JSON.parse(line).workspace?.previewUrl)throw Error('restart failed');
+          r.launchMs.push(ms(t));
+        }finally{proc.kill();await done}
+      }
+      if(launches>=20)r.launchP95Ms=percentile(r.launchMs,.95);
     }
     r.status='ok';
     delete r.stage;

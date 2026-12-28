@@ -92,6 +92,10 @@ Use `--vite` for a trusted local project with an installed Vite and `index.html`
 
 ### Prepared previews
 
+For the first preview, run `livepage serve ./shop --workspace`. Read `workspace.previewUrl` from the private startup record. This starts the same pool as `--template` and assigns the first workspace immediately. You can add `--snapshot FILE` to start from a prepared Vite snapshot.
+
+Use `livepage cache ./shop` for a reusable Vite snapshot. Add `--outDir /scratch/templates` to keep the cache outside the checkout. The command prints an absolute file path and a command to start a pool from that file. Use `--json` for `path`, `digest`, `bytes` and `hit`. For a snapshot already on a mount, [prefetch it before starting the pool](vite-workspaces.md#prefetch-before-the-first-workspace) with `livepage cache /app --snapshot /templates/shop.lp`.
+
 For an app with installed Vite, a root lockfile and index.html, preparation and pools select Vite when the project has a Vite config or a standard Vite dev script. Use `--vite` to select it explicitly. An explicit `--entry` disables automatic selection. Prepare once after installing dependencies. See [Vite workspaces](vite-workspaces.md) for remote filesystems and object storage.
 
 ```sh

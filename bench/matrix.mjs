@@ -2,27 +2,30 @@
 import {execFileSync,spawn} from 'node:child_process';
 import {once} from 'node:events';
 import {createInterface} from 'node:readline';
-import {constants,cpSync,existsSync,mkdtempSync,readdirSync,readFileSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
+import {constants,cpSync,existsSync,mkdirSync,mkdtempSync,readdirSync,readFileSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join,resolve,relative} from 'node:path';
+import {stage,prefetch} from './stage.mjs';
 import {archive} from './archive.mjs';
 import {change} from './change.mjs';
 import {parseArgs} from 'node:util';
 import {chromium} from 'playwright-core';
 import {memory} from '../scripts/memory.mjs';
-import {checkout,projects,verify} from './corpus.mjs';
+import {checkout,projects,verify,inventory} from './corpus.mjs';
 import {checks,frontend} from './checks.mjs';
 import {stock} from './vite.mjs';
 import {fixtures,measure} from './latency.mjs';
 
 const {positionals:[dir,...names],values}=parseArgs({allowPositionals:true,options:{
-  navigations:{type:'string',default:'1'},'fresh-context':{type:'boolean'},zip:{type:'boolean'},preload:{type:'boolean'},logic:{type:'boolean'},expressions:{type:'boolean'},editing:{type:'boolean'},local:{type:'boolean'},deps:{type:'string'},edits:{type:'string',default:'20'},engine:{type:'string'},mode:{type:'string',default:'all'}
+  nfs:{type:'boolean'},navigations:{type:'string',default:'1'},'fresh-context':{type:'boolean'},zip:{type:'boolean'},preload:{type:'boolean'},logic:{type:'boolean'},expressions:{type:'boolean'},editing:{type:'boolean'},local:{type:'boolean'},deps:{type:'string'},edits:{type:'string',default:'20'},engine:{type:'string'},mode:{type:'string',default:'all'}
 }});
 if(!dir||!values.deps||!Number.isInteger(+values.edits)||+values.edits<0
   ||!Number.isSafeInteger(+values.navigations)||+values.navigations<1
   ||!['all','build','browser','cold','cached','pool','latency','evaluation','stock','release'].includes(values.mode)
   ||(values.engine&&!['native','vite','project','single'].includes(values.engine)))throw Error('matrix.mjs CORPUS [owner/repo ...] --deps DIR');
-const bin=resolve(process.env.CARGO_TARGET_DIR??'target','release/livepage');
+if(values.nfs&&(!['cold','latency'].includes(values.mode)||values.editing||values.preload||values['fresh-context']||values.zip))
+  throw Error('use --nfs with --mode cold or --mode latency for direct previews');
+const bin=process.env.LIVEPAGE_BIN??resolve(process.env.CARGO_TARGET_DIR??'target','release/livepage');
 const now=()=>performance.now();
 const elapsed=t=>+(now()-t).toFixed(1);
 const env={...process.env,LIVEPAGE_PROFILE:'1',LIVEPAGE_BROWSER_WARM:'0',CI:'true',NEXT_TELEMETRY_DISABLED:'1',NUXT_TELEMETRY_DISABLED:'1',ASTRO_TELEMETRY_DISABLED:'1'};
@@ -145,6 +148,8 @@ async function browserTrial(app,args,path,label,edits,pool=false,release,project
       if(!['127.0.0.1','localhost','[::1]'].includes(hostname))return route.abort();
       if(pathname==='/api/auth/me'&&env.VITE_APP_API_URL==='/api')
         return route.fulfill({json:{data:null}});
+      if(project==='preactjs/preact-www'&&pathname==='/.netlify/functions/release')
+        return route.fulfill({json:{version:'10.0.0',url:'/release-fixture'}});
       if(pathname.includes('/.netlify/functions/repos'))return route.fulfill({json:[]});
       return route.continue();
     });
@@ -327,14 +332,36 @@ async function evaluate(p){
   }
   if(monorepo)Object.assign(env,{VITE_APP_ENABLE_ESLINT:'false',VITE_APP_ENABLE_PWA:'false',VITE_APP_DISABLE_SENTRY:'true',COREPACK_ENABLE_PROJECT_SPEC:'0',npm_config_manage_package_manager_versions:'false',pnpm_config_verify_deps_before_run:'false'});
   if(p.repo==='elk-zone/elk')env.NUXT_STORAGE_DRIVER='memory';
-  if(p.repo==='taniarascia/takenote')Object.assign(env,{DEMO:'true',NODE_OPTIONS:'--openssl-legacy-provider'});
+  if(p.repo==='taniarascia/takenote')Object.assign(env,{DEMO:'true',NODE_OPTIONS:env.NODE_OPTIONS??'--openssl-legacy-provider'});
   if(p.repo==='alan2207/bulletproof-react')env.VITE_APP_API_URL='/api';
   try{
-    const from=join(root,p.root);
+    let from=join(root,p.root);
+    let tree=root;
+    if(values.mode==='latency'&&engine==='project')return {...r,skipped:'no template pool for project scripts'};
+    // The selected example can live below a workspace lock. Preserve that
+    // lock (or the frozen install's lock) outside the unpacked source tree.
+    if(values.nfs&&engine==='native'){
+      for(const name of ['package-lock.json','pnpm-lock.yaml','bun.lock','yarn.lock']){
+        const lock=[join(root,name),resolve(values.deps,p.repo,name)].find(path=>existsSync(path));
+        if(lock)cpSync(lock,join(temp,name));
+      }
+    }
+    const snapshot=values.nfs&&engine==='vite'&&values.mode==='latency';
+    if(values.nfs&&!snapshot){
+      if(engine==='single'){
+        const selected=join(temp,'selected');
+        cpSync(join(from,file),join(selected,file),{recursive:true});
+        from=selected;
+      }
+      const staged=join(temp,'staged');
+      r.io=await stage(monorepo?root:from,staged,temp);
+      if(monorepo)tree=staged;
+      else from=staged;
+    }
     function populate(app){
       if(monorepo){
         // Preserve parent scripts, workspace packages and pnpm's relative links.
-        cpSync(root,resolve(app,'..'),{recursive:true,verbatimSymlinks:true,mode:constants.COPYFILE_FICLONE});
+        cpSync(tree,resolve(app,'..'),{recursive:true,verbatimSymlinks:true,mode:constants.COPYFILE_FICLONE});
         const installed=resolve(values.deps,p.repo+'-workspace');
         const parent=resolve(app,'..');
         const packages=readdirSync(join(parent,'packages')).map(n=>join('packages',n));
@@ -379,8 +406,23 @@ async function evaluate(p){
       r.build=await run(build,['build',...args,...(engine==='project'?[]:['--outDir',join(temp,'out')])]);
       if(values.mode==='build')return r;
     }
-    if(values.mode==='latency'&&engine==='project')return {...r,skipped:'no template pool for project scripts'};
     populate(app);
+    if(snapshot){
+      const pack=JSON.parse(execFileSync(bin,['cache',app,'--outDir',join(temp,'mount'),'--json'],{env,encoding:'utf8'}));
+      const pod=join(temp,'pod');
+      mkdirSync(pod);
+      symlinkSync(resolve(values.deps,p.repo,'node_modules'),join(pod,'node_modules'),'junction');
+      for(const lock of ['package-lock.json','pnpm-lock.yaml','bun.lock','yarn.lock']){
+        if(existsSync(join(app,lock)))cpSync(join(app,lock),join(pod,lock));
+      }
+      const cached=prefetch(bin,pod,pack,join(temp,'cache'));
+      r.io={...inventory(from,false),...cached.io};
+      r.latency=await measure({app:pod,sourceRoot:from,name:p.repo,sha:p.sha,mode:engine,file,label,args:['--snapshot',pack.path],
+        storage:cached.env,launches:20,logic:values.logic,expression:values.logic||values.expressions},+values.edits);
+      if(r.latency.status==='ok'&&(!r.latency.io?.length||r.latency.io.some(x=>x.serialNs!==0)))
+        throw Error('expected a local snapshot hit and local edits');
+      return r;
+    }
     if(values.mode==='release'){
       r.build=await run(app,['build','--project']);
       if(r.build.status!=='ok')return r;
@@ -408,7 +450,7 @@ async function evaluate(p){
       }
       if(r.prepare.status==='ok'){
         if(['latency','evaluation'].includes(values.mode)){
-          r.latency=await measure({app,zip:values.zip,preload:values.preload,freshContext:values['fresh-context'],name:p.repo,sha:p.sha,mode:engine,args,file,label,editing:values.editing,logic:values.logic,expression:Boolean(values.editing||values.expressions||values.logic)&&/\.(vue|[jt]sx?)$/.test(file)},+values.edits);
+          r.latency=await measure({app,launches:values.nfs?20:0,zip:values.zip,preload:values.preload,freshContext:values['fresh-context'],name:p.repo,sha:p.sha,mode:engine,args,file,label,editing:values.editing,logic:values.logic,expression:Boolean(values.editing||values.expressions||values.logic)&&/\.(vue|[jt]sx?)$/.test(file)},+values.edits);
           return r;
         }
         if(values.mode!=='pool')r.prepared=await browserTrial(app,args,join(app,file),label,+values.edits);

@@ -23,6 +23,49 @@ Recycling is conservative. New or removed files, edits outside loaded source mod
 * Production builds always read the source without preview bindings. Both local Vite sessions and template workspaces can keep one [Vite builder](https://vite.dev/guide/api-javascript.html) and its private directory for a burst of exports from one workspace with the same base URL. Changes to existing JS, TS, JSX, TSX or Vue files under `src/` update that directory. File additions, deletions and other input changes discard it. When a build needs a new private directory, LivePage also replaces the worker so framework modules cannot keep the old directory. Vite still runs a production build. Use `LIVEPAGE_BUILD_REUSE=0` for configurations that keep mutable build state.
 * To test bundled development on Vite 8.1 or later, set `LIVEPAGE_VITE_BUNDLED=1` and request editing mode. This is experimental. LivePage discards the server after each lease in this mode.
 
+## Create a reusable cache
+
+Run this on a trusted checkout with installed Vite dependencies and an app lockfile.
+
+```sh
+livepage cache ./shop --outDir /scratch/templates
+```
+
+The first line is the absolute path of a snapshot. The last line is a command to serve that exact revision. The command exits after caching. With `--json`, read `path`, `digest`, `bytes` and `hit`. A hit means a valid snapshot already existed at the destination. The directory comes from `--outDir`, then `LIVEPAGE_SNAPSHOT_CACHE`, then `.livepage-cache` in the app. Use a private local directory for a read-only or network checkout.
+
+Each snapshot contains the source, assets and prepared first page. All workspaces in the pool share the template. An unchanged checkout reuses the snapshot without starting Node. The command still reads the checkout to detect changes. A small hidden `.ref` file maps the input fingerprint to the snapshot digest. The fingerprint covers the entry, source and build inputs, lockfile, installed dependency path, Vite version, LivePage adapter, `NODE_ENV` and `VITE_*`. Keep dependencies frozen. If external inputs change outside these checks, prepare in a fresh directory. Prior snapshots remain usable until you remove them. A missing or damaged entry is rebuilt on the next preparation.
+
+### Where the files go
+
+| Data | Location and lifetime |
+| --- | --- |
+| Builder input | A normal source folder. `cache` reads it and writes only the selected cache directory. Use `--outDir` for a separate directory. |
+| Reusable snapshot | One immutable `DIGEST.lp` per output. New snapshots use LZ4 and a binary record. Existing JSON snapshots still load. Use a new cache directory to build the smaller format for an unchanged checkout. Keep snapshots private because they include source. |
+| Pool | The Rust process loads one revision. Unchanged sources and preview output are shared in memory. The pool does not create a Git worktree. |
+| Draft and save | Drafts stay in memory. A completed edit records the changed bytes or deletion in the workspace journal under `LIVEPAGE_STORE`. The default directory is `.livepage-workspaces` beside the app, which can be on NFS if the parent is mounted there. |
+| Direct file editing | Request paths with `PUT /v2/editor/files`. Edit the returned private directory under the store. Only selected files need disk copies. The watcher records saved changes. The directory is temporary. Reopen the saved ID to restore the changes. |
+| Vite development | A worker can need a full private working tree. It can share file blocks on a filesystem with reflinks. Otherwise it copies files. Keep worker scratch local. |
+
+This copy-on-write behavior applies to pools. Ordinary checkout sessions write completed edits to the project. A sandbox-local journal survives process restarts. To recover after pod deletion, put the journal on durable storage with SQLite locking and sync support. See [recovery](workspaces.md#shared-templates).
+
+### Prefetch before the first workspace
+
+For an NFS mount, put the trusted digest in the pod configuration. The app directory needs the matching installed dependencies and lockfile. It can omit the checkout source. Run the first command during pod initialization and the second when the service starts.
+
+```sh
+export LIVEPAGE_STORE=/data/livepage
+export TMPDIR=/scratch/tmp
+mkdir -p "$LIVEPAGE_STORE" "$TMPDIR"
+export LIVEPAGE_SNAPSHOT_CACHE=/scratch/templates
+export LIVEPAGE_SNAPSHOT_DIGEST="$DIGEST"
+livepage cache /app --snapshot /templates/shop.lp
+livepage serve /app --workspace --snapshot /templates/shop.lp
+```
+
+Read `workspace.previewUrl` from the first JSON line and keep all credentials private. Use `--template` in place of `--workspace` for a pool without an assigned workspace.
+
+Both commands check the local file first. With the digest set and a valid local copy, the mounted file can be offline. Without a digest the cache command must read the source to identify it. For a stream, use `livepage cache /app --snapshot -` and then serve `"$LIVEPAGE_SNAPSHOT_CACHE/$DIGEST.lp"`. Stdin is always consumed. Prefetch checks the snapshot, local Vite environment and available lockfiles before publishing. An explicit cache write failure returns an error. If you use detached public objects, keep their directory available for later reads.
+
 ## Store the template once
 
 Run preparation in a trusted build job. Use a new file on local storage outside the checkout.

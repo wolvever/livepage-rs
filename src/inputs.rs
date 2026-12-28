@@ -1,8 +1,9 @@
 // Non-editable inputs belong to the template. Keep them out of the public site.
+use crate::volume as fs;
 use crate::{assets, project::Site};
 use anyhow::{Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use std::{fs, path::Path, sync::Arc};
+use std::{path::Path, sync::Arc};
 
 pub fn project_file(name: &str) -> bool {
     matches!(
@@ -101,7 +102,7 @@ pub fn capture(
             if !include {
                 continue;
             }
-            let meta = path.symlink_metadata()?;
+            let meta = fs::symlink_metadata(&path)?;
             if !meta.is_file() {
                 continue;
             }
@@ -127,7 +128,7 @@ pub fn capture(
     if matches!(scope, Scope::Graph) {
         for name in ["tsconfig.json", "tsconfig.app.json", "jsconfig.json"] {
             let path = root.join(name);
-            if let Ok(meta) = path.symlink_metadata()
+            if let Ok(meta) = fs::symlink_metadata(&path)
                 && meta.is_file()
                 && meta.len() <= 4 << 20
             {

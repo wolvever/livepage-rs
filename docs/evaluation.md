@@ -62,6 +62,65 @@ node bench/storage.mjs /app /templates/shop.lp --pipe --change edit.json
 
 Each trial starts a process and opens a new workspace. The first trial is separate. The default 20 additional trials report p95 time to service readiness and workspace creation from process start, plus time to acknowledge a durable save. Add `--inspect 'Page title'` to include a cold sandbox browser check. Run one benchmark per pod. The before and after cgroup v2 counters cover the whole cgroup, including the runner and Chrome. A pre-existing peak can exceed this run's usage. Missing counters are unavailable. Record the volume type, cache state, CPU limit and memory limit with the result.
 
+### Measure first workspace startup and remote reads
+
+```sh
+cargo build --release --locked --features bench-nfs
+node bench/matrix.mjs "$CORPUS" antfu/vitesse-lite --deps "$DEPS" --mode latency --nfs --logic --edits 20
+node bench/matrix.mjs "$CORPUS" vuejs/docs --deps "$DEPS" --mode cold --nfs --edits 1
+node bench/storage.mjs /app /templates/shop.lp --workspace --change edit.json
+```
+
+Use `--mode latency` for pools. With `--nfs`, the first server opens a workspace in its startup record. Chrome is running before the process starts. `readyMs` ends at credentials and `launchToVisible` waits for the expected text on two frames. `launchP95Ms` covers 20 further process launches to first workspace credentials, each with the same local cache. The additional processes do not render pages. `samples` covers new origins in the original pool and includes actual page loads and edits. Use `--mode cold` for project scripts. This measures one server launch per run. The source archive, dependency installation, preparation and browser launch are outside the page clock.
+
+For Vite pools the builder creates a snapshot. A separate app directory has only the local installation and lockfile. The benchmark fetches one pinned snapshot through the Rust delay model and checks that the main process reports zero remote work on startup and edits. Other engines stage one gzip archive of the selected source tree. The runner charges one 20 ms open and one read at 5,000,000 bytes/s and records unpack time separately. App scripts, dependencies and writes run locally. These counts describe the remote boundary, excluding local calls inside framework tools or Chrome. To count reads from an unpacked checkout, use the Rust model below.
+
+### Model a slow NFS mount
+
+The [Rust mock](../bench/nfs.rs) runs the actual template loader against a directory on local disk. It needs no mount privileges. Compile it explicitly with `bench-nfs`. A standard release has no timer or counter. The host can compare the same operations in two modes.
+
+- `count` records the calls and computes how long they would take in sequence.
+- `delay` also waits 20 ms for each metadata call and limits reads and writes to **5,000,000 bytes per second combined**. Transfers in one process share the bandwidth. Independent metadata waits can overlap. Each process has its own limit.
+
+Use absolute paths. `APP` is an installed Vite checkout with a lockfile. `EDIT` is the JSON change map for a supported component edit. Keep `LIVEPAGE_STORE`, `TMPDIR` and the snapshot cache on local disk. Use a fresh directory for `REMOTE` outside the app and an empty local directory for `CACHE`.
+
+```sh
+cargo build --release --locked --features bench-nfs
+export LIVEPAGE_BIN="${CARGO_TARGET_DIR:-target}/release/livepage"
+"$LIVEPAGE_BIN" serve "$APP" --prepare --vite --json
+
+# Count first. A large checkout can take minutes with delays enabled.
+LIVEPAGE_NFS_ROOT="$APP" LIVEPAGE_NFS_MODE=count \
+  node bench/storage.mjs "$APP" --change "$EDIT" --runs 2
+LIVEPAGE_NFS_ROOT="$APP" LIVEPAGE_NFS_MODE=delay \
+  node bench/storage.mjs "$APP" --change "$EDIT" --runs 2
+
+# Charge the destination mount for publication. Use new paths on every run.
+LIVEPAGE_NFS_ROOT="$REMOTE" LIVEPAGE_NFS_MODE=delay \
+  "$LIVEPAGE_BIN" serve "$APP" --prepare --layer "$REMOTE/layer" --json
+LIVEPAGE_NFS_ROOT="$REMOTE" LIVEPAGE_NFS_MODE=delay \
+  "$LIVEPAGE_BIN" serve "$APP" --prepare --snapshot "$REMOTE/app.lp" --json
+
+# Set DIGEST to the digest from the previous command.
+LIVEPAGE_NFS_ROOT="$REMOTE" LIVEPAGE_NFS_MODE=delay \
+  LIVEPAGE_SNAPSHOT_DIGEST="$DIGEST" LIVEPAGE_SNAPSHOT_CACHE="$CACHE" \
+  node bench/storage.mjs "$APP" "$REMOTE/app.lp" --change "$EDIT" --runs 2
+```
+
+For a snapshot, `first` measures one miss if the cache is empty. The two following `samples` use the local copy. Repeat with `count` and a different empty cache to get a matched local control. Use 20 or more samples for p95. Keep the same install, binary and edits for both modes.
+
+The runner records `io.template` through template loading and `io.edit` from that point through the first save. A one-shot prepare writes a `livepage-io` JSON line to stderr. No path or source content appears in the counters. `byOp` breaks down metadata calls. A lookup, stat, link check, directory listing, directory creation, path resolution, open, create, sync, removal or publish counts once, including failed probes. A listing includes the entry types it returns. `reads` and `writes` count nonempty application transfers. A whole-file read counts once. A streamed snapshot can take multiple reads after one open.
+
+```text
+serialNs = 20,000,000 × metadata + 200 × (readBytes + writeBytes)
+```
+
+For example, the Miaoda dashboard checkout used 283 metadata calls and read 2,850,757 bytes. The serial estimate is 5,660 ms for metadata plus 570.2 ms for data. Compare this with `ready` from both modes. The [results](../PERF.md#nfs-cost-model) also show the effect of a local snapshot cache.
+
+The model covers Rust discovery of Vite template checkouts, prepared caches, layer publication, snapshot files and detached public objects under `LIVEPAGE_NFS_ROOT`. Use the same root spelling for the tested paths. An operation on an alias outside that tree can escape the model. It excludes child tools, browser traffic, SQLite, kernel-internal operations and reads from stdin. It adds delay to the local operation. Use the elapsed fields to measure the full request, including local work and timer overhead.
+
+[slowfs](https://github.com/nirs/slowfs) delays individual FUSE operations. [nfsserve](https://github.com/huggingface/nfsserve) supports building a user-space NFSv3 server. Both approaches require a mounted filesystem for an application test. The mock works inside an ordinary sandbox. [NFS clients cache file attributes and lookup results](https://man7.org/linux/man-pages/man5/nfs.5.html), so these application counts can differ from network RPC counts. Use the pod benchmark above on a real mount to measure that difference.
+
 ## Reproduce
 
 Use Node 24, Python 3.12 or later, curl and a release build of Livepage. Install this repository's npm dependencies first. Set `CORPUS` to a dedicated directory outside the checkout. Fetching runs no code from the projects.

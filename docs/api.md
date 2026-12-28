@@ -2,6 +2,8 @@
 
 Run `livepage serve ROOT` for one workspace or `livepage serve ROOT --template --entry src/main.tsx` for a shared template. Read the first JSON line on a private channel. The `url` is a loopback address ending in `/`. Send `Authorization: Bearer TOKEN` on control requests and `Content-Type: application/json` with JSON bodies. Keep credentials out of browsers and logs. Call these routes from a trusted process in the sandbox.
 
+Use `serve ROOT --workspace` to open the first anonymous workspace on startup. The first JSON line has the same top-level `url` and `token` as a pool. Its `workspace` field contains the same response as `POST /v2/workspaces` with `{}`. It counts toward the pool limit. Use its ID with the normal close and reopen operations. Use the HTTP request for a specific ID, direct file selection or eager Vite development.
+
 | Credential | Scope |
 | --- | --- |
 | Workspace `agentToken` | Preview, lint and build |

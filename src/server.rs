@@ -1054,7 +1054,9 @@ fn preview(router: Router) -> Router {
         .layer(axum::middleware::from_fn(access::guard))
 }
 
-fn listen(start: impl FnOnce(String, String) -> Result<(Router, Option<Shared>)>) -> Result<()> {
+fn listen(
+    start: impl FnOnce(String, String, &mut Value) -> Result<(Router, Option<Shared>)>,
+) -> Result<()> {
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     listener.set_nonblocking(true)?;
     let host = listener.local_addr()?.to_string();
@@ -1063,9 +1065,10 @@ fn listen(start: impl FnOnce(String, String) -> Result<(Router, Option<Shared>)>
         .max_blocking_threads(crate::limits::workers())
         .enable_all()
         .build()?;
+    let mut credentials = json!({"url":format!("http://{host}/"),"token":token});
     let (router, app) = {
         let _guard = runtime.enter();
-        start(host.to_owned(), token.to_owned())?
+        start(host, token, &mut credentials)?
     };
     let _watcher = app
         .as_ref()
@@ -1077,7 +1080,6 @@ fn listen(start: impl FnOnce(String, String) -> Result<(Router, Option<Shared>)>
             files::local(a, &source_root(&w.project.root, &a.entry))
         })
         .transpose()?;
-    let mut credentials = json!({"url":format!("http://{host}/"),"token":token});
     if let Some(app) = app {
         app.prime();
         credentials["agentToken"] = json!(app.agent_token);
@@ -1117,7 +1119,7 @@ fn local(
 
 pub fn serve(project: Project, storage: Storage) -> Result<()> {
     let (workspace, error) = local(project, storage, None)?;
-    listen(|host, token| {
+    listen(|host, token, _| {
         let app = App::new(workspace, host, &token, None, error)?;
         Ok((
             preview(Router::new()).layer(Extension(Arc::clone(&app))),
@@ -1166,14 +1168,7 @@ async fn create(
         return Err(StatusCode::UNAUTHORIZED);
     }
     let unavailable = StatusCode::SERVICE_UNAVAILABLE;
-    if crate::limits::pressure() {
-        return Err(unavailable);
-    }
-    let permit = pool
-        .slots
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| unavailable)?;
+    let permit = pool.acquire()?;
     #[derive(Deserialize, Default)]
     struct Create {
         id: Option<String>,
@@ -1265,6 +1260,15 @@ async fn create(
 }
 
 impl Pool {
+    fn acquire(&self) -> Result<tokio::sync::OwnedSemaphorePermit, StatusCode> {
+        if crate::limits::pressure() {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        Arc::clone(&self.slots)
+            .try_acquire_owned()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+    }
+
     fn assign(
         &self,
         reservation: Reservation,
@@ -1296,6 +1300,11 @@ impl Pool {
         if next.is_some() {
             return Ok(());
         }
+        *next = Some(self.anonymous()?);
+        Ok(())
+    }
+
+    fn anonymous(&self) -> Result<Reservation> {
         let socket = std::net::TcpListener::bind("127.0.0.1:0")?;
         socket.set_nonblocking(true)?;
         let host = pool_host(socket.local_addr()?.port());
@@ -1311,10 +1320,12 @@ impl Pool {
             Some(Arc::clone(&self.payload)),
             None,
         )?;
-        crate::inspector::rearm();
+        #[cfg(unix)]
+        if crate::inspector::enabled() {
+            crate::inspector::rearm();
+        }
         self.serve(Arc::clone(&app), listener);
-        *next = Some(Reservation { id, secret, app });
-        Ok(())
+        Ok(Reservation { id, secret, app })
     }
 
     fn serve(&self, app: Shared, listener: tokio::net::TcpListener) {
@@ -1378,7 +1389,14 @@ async fn remove(
     StatusCode::NO_CONTENT
 }
 
-pub fn pool(template: Project) -> Result<()> {
+pub enum Start {
+    Pool,
+    Workspace,
+}
+
+pub fn pool(template: Project, start: Start) -> Result<()> {
+    #[cfg(feature = "bench-nfs")]
+    crate::nfs::report("template");
     let frame = template
         .frame
         .as_ref()
@@ -1389,7 +1407,7 @@ pub fn pool(template: Project) -> Result<()> {
         script: std::sync::OnceLock::new(),
         files: Default::default(),
     });
-    listen(|_, token| {
+    listen(|_, token, credentials| {
         let pool = Arc::new(Pool {
             next: Mutex::default(),
             db: store::open(&template, Storage::Pool)?,
@@ -1400,9 +1418,24 @@ pub fn pool(template: Project) -> Result<()> {
             sessions: Mutex::default(),
             slots: Arc::new(tokio::sync::Semaphore::new(crate::limits::workspaces())),
         });
-        #[cfg(unix)]
-        if let Err(error) = pool.reserve() {
-            eprintln!("inspector reservation: {error}");
+        match start {
+            Start::Workspace => {
+                let permit = pool
+                    .acquire()
+                    .map_err(|_| anyhow!("workspace unavailable"))?;
+                let first = pool.anonymous()?;
+                credentials["workspace"] = pool
+                    .assign(first, permit, Value::Null)
+                    .map_err(|_| anyhow!("cannot register workspace"))?
+                    .0;
+            }
+            Start::Pool =>
+            {
+                #[cfg(unix)]
+                if let Err(error) = pool.reserve() {
+                    eprintln!("inspector reservation: {error}");
+                }
+            }
         }
         let router = Router::new()
             .route("/v2/workspaces", post(create))

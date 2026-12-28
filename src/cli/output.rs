@@ -53,6 +53,27 @@ pub(super) fn started(row: &Value) {
     println!("Stop     livepage stop {dir}");
 }
 
+pub(super) fn cache(root: &Path, value: &Value, machine: Format) -> Result<bool> {
+    if machine == Format::Json {
+        println!("{value}");
+    } else {
+        let path = text(&value["path"]);
+        let status = if value["hit"] == true {
+            "Reused"
+        } else {
+            "Cached"
+        };
+        println!("{path}");
+        println!("{status}  {} B", value["bytes"]);
+        println!(
+            "Reuse   livepage serve {} --template --snapshot {}",
+            quote(&root.to_string_lossy()),
+            quote(path)
+        );
+    }
+    Ok(true)
+}
+
 pub(super) fn prepared(v: &Value, machine: Format, artifact: Option<&str>) -> Result<bool> {
     if machine == Format::Text
         && let Some(file) = artifact

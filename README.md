@@ -54,6 +54,14 @@ printf '%s\n' '<h1>Welcome</h1>' > demo/index.html
 
 See [CLI examples, preview timings and Vite support](docs/cli.md) and [file editing and page inspection](docs/inspection.md).
 
+## Cache a Vite app for reuse
+
+```sh
+"$bin" cache ./shop --outDir /scratch/templates
+```
+
+Run once on a checkout with installed dependencies and a lockfile. Use the printed serve command to share the cached revision across agent workspaces. Repeat after source changes to create a new revision. To [prefetch a snapshot from NFS or stdin](docs/vite-workspaces.md#create-a-reusable-cache), use `livepage cache /app --snapshot /templates/shop.lp`.
+
 ## Start from an existing React or Vue template
 
 Install the template dependencies from its lockfile. Warm the same entry you will serve or build. For example, run these commands on a React app.
@@ -77,6 +85,8 @@ Use `serve --template` below to share one template across workspaces. For a sepa
 - The cache stores the initial disk revision. The server saves completed edits separately. A restart checks saved files. A failed compile leaves the previous snapshot intact. On a missing or damaged snapshot the next successful build replaces it atomically. Normal previews and builds can run without a writable cache. Explicit `serve --prepare` reports write errors. Snapshots are limited to 32 MiB per entry.
 
 ## Share a template across agent workspaces
+
+Use `livepage serve ./shop --workspace` when the first agent is waiting. The first JSON line contains the pool credentials and a separate `workspace` object with its own `previewUrl`, ID and credentials. This saves the first HTTP request. It also works with `--snapshot FILE`. Use `--template` alone to start an unassigned pool.
 
 Start `livepage serve /path/to/starter --template --entry src/main.tsx`. Read the first JSON line privately. Use its `url` and `token` as `ADMIN_URL` and `ADMIN_TOKEN`. Create an independent workspace for each agent.
 

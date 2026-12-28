@@ -23,6 +23,9 @@ use std::{
 const HELP: &str = "livepage dev [DIR...] [-d]    Watch and warm projects. -d runs in background
     --vite                    Use local Vite development and hot updates
     --project [-- BIN ARGS]   Run the dev script or a local frontend tool
+  cache [DIR] [--outDir DIR]  Save a reusable Vite template and exit
+    --snapshot FILE           Prefetch a snapshot from FILE or stdin (-)
+  serve [DIR] --workspace     Start a pool with its first workspace ready
   serve --prepare [--vite]    Cache a native template or Vite first page
     --snapshot FILE           Pack Vite for --template --snapshot FILE or -
   preview [CSS]               URL and revision, or inspect matching elements
@@ -65,8 +68,8 @@ fn option(args: &mut Vec<String>, name: &str) -> Result<Option<String>> {
 }
 fn folder(arg: &str) -> Result<PathBuf> {
     let path = Path::new(arg);
-    ensure!(path.is_dir(), "folder not found: {arg}");
-    Ok(path.canonicalize()?)
+    ensure!(crate::volume::is_dir(path), "folder not found: {arg}");
+    Ok(crate::volume::canonicalize(path)?)
 }
 fn root(args: &[String]) -> Result<PathBuf> {
     ensure!(args.len() <= 1, "expected one project folder");
@@ -381,8 +384,32 @@ pub fn run(mut args: Vec<String>) -> Result<bool> {
             client()?.stdio(access)?;
             return Ok(true);
         }
+        "cache" => {
+            let snapshot = option(&mut args, "--snapshot")?;
+            let out = option(&mut args, "--outDir")?;
+            let app = root(&args)?;
+            let dir = match out
+                .map(Into::into)
+                .or_else(|| env::var_os("LIVEPAGE_SNAPSHOT_CACHE"))
+            {
+                Some(dir) if !dir.is_empty() => std::path::absolute(dir)?,
+                _ => app.join(".livepage-cache"),
+            };
+            ensure!(!crate::volume::is_symlink(&dir), "symlinked snapshot cache");
+            let value = match snapshot {
+                Some(file) => Project::cache_snapshot(app.clone(), &dir, &file)?,
+                None => Project::cache_checkout(app.clone(), &dir)?,
+            };
+            return output::cache(&app, &value, machine);
+        }
         "serve" => {
-            let template = flag(&mut args, "--template");
+            let workspace = flag(&mut args, "--workspace");
+            let template = flag(&mut args, "--template") || workspace;
+            let start = if workspace {
+                server::Start::Workspace
+            } else {
+                server::Start::Pool
+            };
             let entry = option(&mut args, "--entry")?;
             let prepare = flag(&mut args, "--prepare");
             let layer = option(&mut args, "--layer")?;
@@ -411,7 +438,7 @@ pub fn run(mut args: Vec<String>) -> Result<bool> {
                 }
                 ensure!(entry.is_none(), "snapshot already includes the entry");
                 crate::limits::monitor();
-                server::pool(Project::unpack(path, &file)?)?;
+                server::pool(Project::unpack(path, &file)?, start)?;
                 return Ok(true);
             }
             let vite = vite
@@ -451,11 +478,14 @@ pub fn run(mut args: Vec<String>) -> Result<bool> {
             crate::inspector::warm();
             let project = Project::discover(path, entry)?;
             if template {
-                server::pool(if vite {
-                    project.vite_template()?
-                } else {
-                    project.template()?
-                })?;
+                server::pool(
+                    if vite {
+                        project.vite_template()?
+                    } else {
+                        project.template()?
+                    },
+                    start,
+                )?;
             } else {
                 server::serve(project, storage)?;
             }

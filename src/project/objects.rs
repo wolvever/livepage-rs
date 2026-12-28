@@ -5,7 +5,7 @@ use anyhow::Context;
 use axum::body::Bytes;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use once_cell::sync::OnceCell;
-use std::io::{Read, Write};
+use std::io::Read;
 
 pub type Index = BTreeMap<String, (String, u64)>;
 
@@ -27,15 +27,11 @@ pub fn split(inputs: &mut Site, assets: &mut Site) -> Result<Index> {
         let raw = STANDARD.decode(data.as_bytes())?;
         let id = blake3::hash(&raw).to_string();
         let path = dir.join(&id);
-        if !path.try_exists()? {
-            let mut file = tempfile::NamedTempFile::new_in(&dir)?;
-            file.write_all(&raw)?;
-            file.as_file().sync_all()?;
-            if let Err(e) = file.persist_noclobber(&path)
-                && e.error.kind() != std::io::ErrorKind::AlreadyExists
-            {
-                return Err(e.into());
-            }
+        if !fs::try_exists(&path)?
+            && let Err(e) = fs::publish(&path, &[&raw], fs::Publish::New)
+            && e.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(e.into());
         }
         ensure!(
             read(&path, &id, u64::try_from(raw.len())?)? == raw,
@@ -49,9 +45,9 @@ pub fn split(inputs: &mut Site, assets: &mut Site) -> Result<Index> {
 }
 
 fn read(path: &Path, id: &str, len: u64) -> Result<Bytes> {
-    ensure!(path.symlink_metadata()?.is_file(), "invalid object");
+    ensure!(fs::symlink_metadata(path)?.is_file(), "invalid object");
     let mut raw = Vec::new();
-    fs::File::open(path)?.take(len + 1).read_to_end(&mut raw)?;
+    fs::open(path)?.take(len + 1).read_to_end(&mut raw)?;
     ensure!(
         u64::try_from(raw.len())? == len && blake3::hash(&raw).to_hex().as_str() == id,
         "damaged public object"
