@@ -80,6 +80,15 @@ livepage preview --sandbox main --expect Welcome --wait 2000
 
 This checks the sandbox page even when the user has a different state open in Chrome. Use `--viewer ID` separately to inspect that tab. One browser starts with `dev` or `serve`. Look for `inspectorReady:true` in `preview --json` before timing a check. Repeated checks can see timers and storage from the same page. Switching workspaces discards this state. See [browser lifetime and resource limits](sandbox.md).
 
+For repeated actions, reuse one server. Send a fill, click and expected result together. LivePage talks directly to Chrome over the DevTools pipe. The built-in inspector needs no Playwright installation.
+
+```sh
+livepage preview --sandbox main
+livepage preview output --steps '[{"fill":"#name","value":"Ada"},{"click":"#save"}]' --expect Ada
+```
+
+An external [agent-browser](https://github.com/vercel-labs/agent-browser) session can open the printed preview URL with `agent-browser open "$URL"`. Run `agent-browser snapshot -i` and use its own references for clicks. Each browser has separate state. Pass only the page URL. Keep session files and pairing links private.
+
 ## Connect a Chrome tab
 
 ```sh
@@ -154,6 +163,8 @@ A local Vite production builder stays available for up to 20 idle seconds. Edits
 ### Cached previews
 
 For local Vite files, use `livepage dev DIR --cache FILE`. Supply one mounted file, `s3://bucket/key` or `bos://bucket/key`. LivePage checks the checkout before it reuses the page. See [local and remote cache inputs](vite-workspaces.md#start-a-local-checkout-with-a-published-cache).
+
+To export an exact Vite revision from the same disk, NFS or object address, use `livepage build DIR --cache FILE --zip site.zip`. The directory needs matching dependencies. See [preview and export](vite-workspaces.md#preview-and-export-the-same-revision). Omit `--cache` to build your current edits.
 
 For private edits against the default cache, run `livepage cache DIR` once and open a workspace.
 

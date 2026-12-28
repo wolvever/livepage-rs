@@ -4,7 +4,7 @@ The [source archive and prompt](../../dataset/README.md) and [per-app results](r
 
 ## Results
 
-Measured on an Apple M1 with Node 24.22.2, Chrome 159.0.8154.113, Electron 40.0.0, Vite 8.4.0, React 18.3.1 and Vue 3.5.48. Each pass requires a working preview, a verified live edit, and a working production build. The last two columns break down how LivePage served the preview after the edit.
+Measured on an Apple M1 with Node 24.22.2, Chrome 159.0.8154.113, Electron 40.0.0, Vite 8.4.0, React 18.3.1 and Vue 3.5.48. Each pass requires a working preview, a verified live edit, and a working production build. The table includes retries. See [first attempts and failing cases](../../PERF.md#100-react-and-vue-applications). The last two columns break down how LivePage served the preview after the edit.
 
 | Round | Stock Vite | LivePage Rust entry | LivePage optimized Vite | Rust preview | Prepared after edit |
 |---|---:|---:|---:|---:|---:|
@@ -22,7 +22,7 @@ All 100 explicit entries stayed on Rust. All 100 optimized Vite sessions stayed 
 - Rust resolves JSON exports, raw text, inline CSS, SVG and binary URL imports, WebAssembly initialization, simple CSS imports, self-contained workers and static relative glob patterns. New glob matches are resolved on each graph change. Dynamic patterns and worker dependencies go to Vite.
 - Rust supports local URL aliases, primitive defines, literal virtual modules, filename-based string replacement and Vue CSS modules. Cold style processing can use installed Sass, Less and PostCSS packages. The cache checks project configuration and processor dependencies. Use `--vite` for computed settings and complex transforms.
 - React and Vue components reuse Vite references for unchanged dynamic imports, globs, workers and asset URLs. The Vue adapter runs after the SFC compiler and before Vite processes URLs and globs. It keeps compiled CSS module names and scoped styles on a logic edit. A new import or changed style can require the development server.
-- A local stop now waits for the workspace lock before returning success on Unix. An immediate restart previously raced with graceful shutdown.
+- A local stop now waits for the workspace lock before returning success on Unix. The journal retains that lock until SQLite closes, even during background startup. An immediate restart previously raced with graceful shutdown.
 - A prepared React edit could lose a Vite constant or a custom transform. LivePage applies supported static rules when it recompiles the component. Unrecognized hooks stay with the project compiler.
 - React could replace server-rendered controls during hydration. The live component and text wrappers now supply the original value to React during hydration. A regression test checks the identity of the original button.
 
@@ -115,3 +115,9 @@ npm start
 ```
 
 Scan the QR code with Expo Go on the same network. Tap **Drink** twice and then **Log glasses**. Check for `Saved 2!` and a matching device and save message in the Metro console. Stop the test server when done.
+
+## Direct Chrome checks
+
+Run `node bench/compat/inspect.mjs` from the repository root after a release build. Set `BIN` to compare a second binary. The script uses the LivePage HTTP API, the Rust DevTools client and installed Chrome. It checks a page with 1,500 extra buttons. It measures 40 reads, 40 control queries, 40 fill and click operations with verified output, and ten PNG captures. Each line reports p50 and p95 in milliseconds. The first page load is outside this measurement. The separate 100-app runner uses Playwright as an external driver for all three paths.
+
+For a Rust foreground startup profile, run `node bench/compat/foreground.mjs` from the repository root. Set `CHROME` to the Chrome executable outside macOS. The runner uses a direct DevTools pipe and the same generated apps. It creates an isolated temporary directory, warms each entry with an HTTP request, stops the process and opens a blank browser context. It times the next foreground process from spawn to URL and to a visible heading, initial version and enabled control. The [stage data](foreground.csv) includes the journal within the workspace and render time. Browser launch, warmup and context creation are outside the clock. This profile omits edits and builds. Use the full comparison for those.

@@ -121,17 +121,21 @@ pub fn read(root: &Path, files: &Site) -> Option<Site> {
 // Opt in by preparing the checkout. Never persist per-workspace edits or
 // publish preview bytes as production files. One relative-base release per root.
 pub fn production(project: &Project, build: impl FnOnce() -> Result<Site>) -> Result<Site> {
-    let Ok(dir) = crate::cache::directory(&project.root) else {
+    let Ok(dir) = crate::cache::configured(&project.root) else {
         return build();
     };
     let Some(id) = key(&project.root, &project.checkout()) else {
         return build();
     };
-    if !dir.join(format!(".{id}.ref")).is_file() {
-        return build();
-    }
     let mut hash = blake3::Hasher::new();
     hash.update(b"production:./");
+    // A mounted pack can have no local checkout or reference file. Include
+    // the immutable object identity as well as the local dependency key.
+    if let Some(digest) = project.cache_digest {
+        hash.update(&digest);
+    } else if !fs::is_file(dir.join(format!(".{id}.ref"))) {
+        return build();
+    }
     hash.update(id.as_bytes());
     let id = hash.finalize();
     if let Some(site) = read_bytes(&dir, "vite-release", id) {

@@ -52,6 +52,7 @@ const HELP: &str = "livepage dev [DIR...] [-d]    Watch and warm projects. -d ru
     --project [DIR]           Serve a built project with its own server
   lint [FILE] [--changed]     Project rules. --ignore RULE --tool NAME
   build [DIR]                 Write dist. --outDir DIR or --zip FILE
+    --cache FILE              Build an immutable workspace from disk, S3 or BOS
     --base URL                Asset prefix. --web or --vite for Vite builds
     --project                 Run the project's release script in place
     --dist DIR --zip FILE     Package existing output without rebuilding
@@ -181,6 +182,12 @@ fn build(mut args: Vec<String>, url: Option<&str>, machine: Format) -> Result<bo
     let entry = option(&mut args, "--entry")?;
     let target = option(&mut args, "--target")?;
     let mode = option(&mut args, "--mode")?;
+    let cache = option(&mut args, "--cache")?;
+    ensure!(
+        cache.is_none()
+            || (url.is_none() && entry.is_none() && mode.is_none() && target.is_none() && !web),
+        "use build DIR --cache FILE with local dependencies and --outDir or --zip"
+    );
     let path = root(&args)?;
     if target.as_deref() == Some("browser") || mode.is_some() {
         ensure!(
@@ -219,14 +226,18 @@ fn build(mut args: Vec<String>, url: Option<&str>, machine: Format) -> Result<bo
         return output::build(&path, platform::build(&path, &target, &output)?, machine);
     }
     let options = json!({"baseUrl":base,"vite":vite,"web":web});
-    let session = if entry.is_some() {
+    let session = if entry.is_some() || cache.is_some() {
         None
     } else if let Some(url) = url.filter(|_| args.is_empty()) {
         Some(Client::environment(url)?)
     } else {
         running(&path)
     };
-    let (bytes, source) = if let Some(client) = session {
+    let (bytes, source) = if let Some(file) = cache {
+        // An explicit immutable input must never export a running editor's changes.
+        let mut project = Project::unpack(path.clone(), &file)?;
+        (bundle::archive(&mut project, &options)?, "cache")
+    } else if let Some(client) = session {
         (client.bundle(&options)?, "memory")
     } else {
         let mut project = if vite || web {

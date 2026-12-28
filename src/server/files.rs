@@ -99,7 +99,7 @@ pub(super) fn local(app: &Shared, dir: &Path) -> Result<RecommendedWatcher> {
         .filter(|_| app.entry.starts_with("src/") && dir.ends_with("src"));
     let tasks = root.map(|base| base.join("tasks"));
     let mut task_watch = None;
-    let mut watcher = watch(dir, Some(app), move |mut batch| {
+    watch(dir, Some(app), move |mut batch| {
         let paths = &mut batch.paths;
         // Watch only src and tasks recursively. A shallow parent watch picks
         // up a new tasks folder without traversing the install.
@@ -120,15 +120,7 @@ pub(super) fn local(app: &Shared, dir: &Path) -> Result<RecommendedWatcher> {
             collect_pages(folder, paths);
         }
         dispatch(&weak, batch)
-    })?;
-    if let Some(root) = root {
-        watcher.watch(root, RecursiveMode::NonRecursive)?;
-        let tasks = root.join("tasks");
-        if tasks.is_dir() && !tasks.is_symlink() {
-            watcher.watch(&tasks, RecursiveMode::Recursive)?;
-        }
-    }
-    Ok(watcher)
+    })
 }
 
 fn collect_pages(root: &Path, paths: &mut Paths) {
@@ -305,7 +297,21 @@ fn watch(
             Err(e) => eprintln!("watch: {e}"),
             _ => {}
         })?;
-    watcher.watch(dir, RecursiveMode::Recursive)?;
+    // Adding paths separately stops and restarts the FSEvents stream each
+    // time. Commit the complete watch set before advertising the URL.
+    let mut paths = watcher.paths_mut();
+    paths.add(dir, RecursiveMode::Recursive)?;
+    if local.is_some_and(|app| app.entry.starts_with("src/"))
+        && dir.ends_with("src")
+        && let Some(root) = dir.parent()
+    {
+        paths.add(root, RecursiveMode::NonRecursive)?;
+        let tasks = root.join("tasks");
+        if tasks.is_dir() && !tasks.is_symlink() {
+            paths.add(&tasks, RecursiveMode::Recursive)?;
+        }
+    }
+    paths.commit()?;
     consume(rx, weak, handle);
     Ok(watcher)
 }

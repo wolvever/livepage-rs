@@ -45,6 +45,7 @@ Choose the command based on where edits should go. The same cache reference work
 | --- | --- | --- |
 | `livepage dev ./shop --cache FILE` | Local Vite checkout. Reuse the compiled page on a source match. | Local files |
 | `livepage serve ./shop --cache FILE` | Source in the Vite cache. Skip the checkout scan. | Private workspace journal |
+| `livepage build ./shop --cache FILE --zip site.zip` | Source in the Vite cache. Export the pinned revision with local dependencies. | No edits |
 | `livepage serve ./shop --workspace` | Current checkout with its default cache | Private workspace journal |
 
 With `--cache`, omit `--workspace`. Add `--pool` to `serve` only if the host wants to allocate workspaces later. Use `dev` for direct file edits.
@@ -59,6 +60,31 @@ livepage dev ./shop --cache bos://templates/shop.lp
 Both object schemes select one file. LivePage runs [AWS CLI](https://docs.aws.amazon.com/cli/latest/reference/s3/cp.html) or [Baidu BCE CLI](https://bce-cdn.bj.bcebos.com/doc/pdf/BOS.zh.pdf#page=929) with the configured account and endpoint. It passes `bos://bucket/key` to `bcecmd` as `bos:/bucket/key`. Keep credentials in the client configuration. A download uses temporary disk space. Set `TMPDIR` to local storage.
 
 For `dev`, use one directory with installed dependencies. A source change invalidates the cached page and the project runs through its installed Vite. An incompatible lockfile, environment or Vite version fails the import. The cache never replaces the checkout. To work without the published cache, run `livepage dev ./shop`.
+
+### Preview and export the same revision
+
+A local or mounted source tree works with `livepage dev DIR` and `livepage build DIR`. For a slow mount, prepare the cache on the builder. Store one immutable file on disk, NFS, S3 or BOS. An object address names a single cache file. LivePage does not list a bucket or synchronize a prefix.
+
+```sh
+# Builder with the original checkout
+livepage cache ./shop --vite --outDir ./published --json
+
+# Sandbox with matching node_modules in /app. Set DIGEST from the builder.
+export LIVEPAGE_CACHE_DIR=/scratch/shop/cache
+export LIVEPAGE_CACHE_DIGEST="$DIGEST"
+export LIVEPAGE_STORE=/data/shop
+CACHE="s3://templates/shop/$DIGEST.lp"
+# Or use /mnt/nfs/shop.lp, /local/shop.lp or bos://templates/shop.lp
+livepage serve /app --cache "$CACHE"
+
+# Another terminal with the same environment
+livepage build /app --cache "$CACHE" --outDir dist
+livepage build /app --cache "$CACHE" --zip site.zip
+```
+
+Keep the cache and temporary files on fast local storage. Use a durable path for the journal. The first command that needs the object verifies it and stores a local copy. A valid pinned copy skips the remote read. The first production build uses the installed project compiler. A matching default-base export can then reuse the release files. Keep a separate cache directory per project to avoid eviction. Detached public assets still need their object directory.
+
+An explicit `build --cache` always exports the immutable revision. To export edits, call `POST /v2/build` on that workspace. For a local `dev` session, run `livepage build DIR` without a cache argument to use the active page.
 
 ### Where the files go
 

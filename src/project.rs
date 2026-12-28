@@ -352,7 +352,7 @@ pub(crate) fn history(path: &str, source: &str) -> bool {
 
 impl Project {
     pub fn discover(root: PathBuf, entry: Option<String>) -> Result<Self> {
-        let dir = crate::cache::directory(&root).ok();
+        let dir = crate::cache::configured(&root).ok();
         Self::discover_in(root, entry, dir.as_deref())
     }
 
@@ -424,7 +424,7 @@ impl Project {
     }
 
     pub fn open(root: PathBuf, entry: String) -> Result<Self> {
-        let dir = crate::cache::directory(&root).ok();
+        let dir = crate::cache::configured(&root).ok();
         Ok(Self::indexed(root, entry, dir.as_deref(), None)?.0)
     }
 

@@ -418,10 +418,6 @@ impl Tab {
             json!({"maxTotalBufferSize":0,"maxResourceBufferSize":0}),
         )?;
         self.call("Page.enable", json!({}))?;
-        self.call(
-            "Runtime.evaluate",
-            json!({"expression":"document.readyState"}),
-        )?;
         self.errors.clear();
         Ok(())
     }
@@ -587,9 +583,19 @@ impl Tab {
             "screenshot exceeds 8 megapixels or has empty bounds"
         );
         clip["scale"] = json!(1);
+        // Beyond-viewport capture forces additional layout work in Chrome.
+        // Keep the normal viewport for small in-frame crops.
+        let within = |key: &str, size: f64, edge: u32| {
+            clip[key]
+                .as_f64()
+                .is_some_and(|p| p >= 0. && p + size <= f64::from(edge))
+        };
+        let beyond =
+            !within("x", width, self.viewport[0]) || !within("y", height, self.viewport[1]);
         let mut image = self.call(
             "Page.captureScreenshot",
-            json!({"format":"png","clip":clip,"captureBeyondViewport":true}),
+            json!({"format":"png","clip":clip,"captureBeyondViewport":beyond,
+                   "optimizeForSpeed":width * height <= 1_000_000.}),
         )?;
         ensure!(image["data"].is_string(), "missing screenshot");
         result["png"] = image["data"].take();

@@ -6,100 +6,105 @@
 
 29 December 2026 · Apple M1, 16 GiB, external T7, macOS 26.5.1, Node 24.22.2, Chrome 159.0.8154.113, Vite 8.4.0, React 18.3.1 and Vue 3.5.48. See the [source ZIP and prompt](dataset/README.md), [results for each application](bench/compat/results.csv) and [test instructions](bench/compat/README.md).
 
-**All 300 preview, edit and build workflows passed.** All 100 Rust previews stayed on Rust. All 100 prepared Vite previews handled the first edit without starting a Vite dev server. All 60 additional Electron checks passed.
+On the first pass, 291/300 browser workflows and 59/60 additional Electron checks passed. All 300 builds completed. All ten affected app and engine pairs passed on retry. The timing tables use the first complete result for each pair. The eight SQLite failures exposed a restart race. The fix keeps the workspace directory locked until the journal closes, even when the HTTP server has already stopped.
+
+| First pass | Preview | Edit | Build | Electron |
+|---|---:|---:|---:|---:|
+| Stock Vite | 100 | 99 | 100 | 20 |
+| LivePage Rust | 98 | 98 | 100 | 19 |
+| LivePage optimized Vite | 94 | 94 | 100 | 20 |
+
+**Retries.** The full pass used one release binary. Only affected app and engine pairs were rerun after the lock fix. Stock Vite timed out on the Delivery zones edit. Rust hit the journal lock on Project tree and Menu positioner. Its Backup console page passed Chrome and timed out during the additional Electron check. Optimized Vite hit the lock on Stock alerts, Drink tracker, Language selector, Night reader, Travel cash and Window manager. The comparison keeps all slow successful cases. The [per-app CSV](bench/compat/results.csv) uses one complete record per pair, including the repeated cases. The fixed binary was used for the retries and the separate Rust foreground profile.
 
 Times show **p50 / p95 in ms** across apps. Each startup ends at a visible, usable page. A durable edit requires a visible update in Chrome and confirmation that LivePage saved the matching revision. Stock Vite has no corresponding receipt.
 
-| Path | Cold start | Cached start | Visible edit | Save receipt | Durable edit | Build |
-|---|---:|---:|---:|---:|---:|---:|
-| Stock Vite | 415.7 / 629.0 | 321.0 / 425.0 | 71.6 / 141.1 | — | — | 190.0 / 291.3 |
-| LivePage Rust | 107.6 / 285.6 | 65.7 / 165.8 | 39.9 / 55.9 | 36.5 / 60.2 | 39.9 / 60.2 | 9.1 / 15.7 |
-| LivePage optimized Vite | 516.4 / 1145.7 | 66.7 / 90.2 | 37.9 / 69.6 | 33.2 / 76.8 | 37.9 / 79.8 | 225.1 / 307.8 |
+| Path | Cold start | Cached URL | Cached page | Visible edit | Save receipt | Durable edit | Build |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Stock Vite | 588.3 / 4070.3 | 225.9 / 1508.4 | 411.7 / 1705.0 | 100.7 / 506.1 | — | — | 311.4 / 3035.0 |
+| LivePage Rust | 194.3 / 3766.2 | 45.9 / 3161.0 | 118.8 / 3204.8 | 54.0 / 207.6 | 39.4 / 760.5 | 54.6 / 760.5 | 12.0 / 55.6 |
+| LivePage optimized Vite | 778.3 / 9290.1 | 30.8 / 2775.8 | 93.2 / 2819.7 | 60.8 / 227.1 | 48.0 / 500.1 | 63.4 / 500.1 | 294.8 / 2413.9 |
 
 | Path | CPU ms | Chrome MiB | Server MiB | Total MiB |
 |---|---:|---:|---:|---:|
-| Stock Vite | 1325.8 / 1572.9 | 158.5 / 171.2 | — | 457.2 / 544.0 |
-| LivePage Rust | 702.1 / 793.2 | 152.8 / 157.5 | 6.3 / 9.2 | 339.1 / 400.8 |
-| LivePage optimized Vite | 981.5 / 1199.7 | 156.4 / 160.7 | 89.5 / 105.0 | 414.9 / 483.0 |
+| Stock Vite | 1524.5 / 2039.8 | 154.5 / 170.4 | — | 410.4 / 479.1 |
+| LivePage Rust | 797.9 / 936.3 | 149.2 / 152.5 | 6.5 / 9.1 | 304.3 / 323.1 |
+| LivePage optimized Vite | 1117.4 / 1418.3 | 152.5 / 156.9 | 89.7 / 103.7 | 376.0 / 410.3 |
 
-Total memory includes Chrome. Each memory column shows the p50 / p95 of independently sampled peaks. The server column covers the LivePage process and its children, including build workers.
+CPU covers the measured workflow. Total memory includes Chrome. The sampler records simultaneous physical memory. Each column shows its own peak. The server includes LivePage and its workers.
 
 ### The 100 ms target
 
-**89/100 apps** completed cached startup and a durable first edit under 100 ms on both LivePage engines. The previous report timed only the visible part of the edit. Both engines met the durable edit target at p95. **Rust missed the cached startup target** and regressed from 74.2 to 165.8 ms at p95.
+**27/100 apps** finished cached startup and the durable first edit under 100 ms on both LivePage paths. The deadline covers the visible result. A durable edit also needs the save receipt.
 
-| Path | Launch to URL, p50 / p95 ms | URL to usable, p50 / p95 ms | Cached starts <100 ms | Visible edits <100 ms | Durable edits <100 ms |
+| Cases under 100 ms | Cached page | Visible edit | Receipt | Durable edit |
+|---|---:|---:|---:|---:|
+| Stock Vite | 0 | 49 | — | — |
+| LivePage Rust | 39 | 92 | 87 | 87 |
+| LivePage optimized Vite | 55 | 83 | 77 | 77 |
+
+### Change from the [previous run](https://github.com/wolvever/livepage-rs/blob/a3f64f6660ee09a0b3a6ba61f0a4e2c03b51422a/bench/compat/results.csv)
+
+p95 before → now. URL time includes process startup. The next column measures each individual page from the URL to a visible result. Percentiles do not add.
+
+| Path | URL ms | URL to page ms | Cached page ms | Durable edit ms | CPU ms | Chrome MiB | Total MiB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Stock Vite | 244.5 → 1508.4 | 257.3 → 350.2 | 425.0 → 1705.0 | — | 1572.9 → 2039.8 | 171.2 → 170.4 | 544.0 → 479.1 |
+| LivePage Rust | 110.7 → 3161.0 | 59.2 → 76.0 | 165.8 → 3204.8 | 60.2 → 760.5 | 793.2 → 936.3 | 157.5 → 152.5 | 400.8 → 323.1 |
+| LivePage optimized Vite | 35.8 → 2775.8 | 61.3 → 71.8 | 90.2 → 2819.7 | 79.8 → 500.1 | 1199.7 → 1418.3 | 160.7 → 156.9 | 483.0 → 410.3 |
+
+### Rust foreground startup on the fixed binary
+
+The [direct Chrome profile](bench/compat/foreground.csv) ran the 100 apps in order three times. The client launched one Chrome per pass and used the DevTools pipe without Playwright. Each app had a live backend and a separate directory with prior cache and journal files. Before timing, the driver rewrote the input files, started the server, fetched the page, waited 55 ms and stopped the server. It then created an empty browser context and timed `livepage dev --entry FILE` through a visible heading, initial version and enabled control. The timer includes spawning the Rust process. It excludes Chrome launch and preparation.
+
+| Pass | Visible p50 ms | Visible p95 ms | URL p95 ms | URL to page p95 ms | Under 100 ms |
 |---|---:|---:|---:|---:|---:|
-| Stock Vite | 171.8 / 244.5 | 177.4 / 257.3 | 0/100 | 64/100 | — |
-| LivePage Rust | 20.6 / 110.7 | 44.3 / 59.2 | 92/100 | 100/100 | 100/100 |
-| LivePage optimized Vite | 19.8 / 35.8 | 46.4 / 61.3 | 95/100 | 99/100 | 99/100 |
+| 1 | 65.35 | 115.34 | 40.71 | 68.86 | 93/100 |
+| 2 | 63.52 | 110.95 | 73.10 | 59.85 | 94/100 |
+| 3 | 63.70 | 79.95 | 34.52 | 59.55 | 97/100 |
+| All | 64.50 | **102.32** | 55.28 | 61.22 | 284/300 |
 
-On 6 Rust and 3 optimized Vite launches, the server URL alone took at least 100 ms. The URL to usable column measures the remainder of each startup, including navigation, scripts, backend data and Chrome checks. Percentiles for separate phases do not add up to the overall percentile.
+The pooled p95 missed 100 ms. Source discovery took 34.93 ms p95, the workspace and first render took 5.07 ms including the journal, and app and watcher setup took 6.61 ms. The foreground profile uses existing checkout directories. The comparison above uses a fresh directory per app and engine, a detached launcher, and a full build and edit workflow. These tests answer different questions.
 
-Of the [six previously slow cases](https://github.com/wolvever/livepage-rs/blob/dc6a874f665abf684f2d8b91414014bee3fe6583/PERF.md), **5/6** met the target for both operations on the affected engine. Metrics studio took 101.8 ms to start, including 21.6 ms for launch. All times are in ms.
+A separate verification of the [standalone runner](bench/compat/foreground.mjs) used a new temporary directory for each app, warmed it once, then timed the next process with the same Chrome checks. The rows labeled `fresh` had 61.97 ms median and **82.67 ms p95** to a visible page. 99/100 were below 100 ms. The URL took 31.09 ms p95. Chrome stayed open for this pass.
 
-| App | Engine | Previous slow step | Previous ms | Cached start | Visible edit | Receipt | Durable edit |
-|---|---|---|---:|---:|---:|---:|---:|
-| Credit wallet | Optimized Vite | Start | 172.6 | 83.5 | 37.2 | 34.3 | 37.2 |
-| Order desk | Optimized Vite | Start | 134.1 | 74.0 | 15.9 | 11.4 | 15.9 |
-| Course signup | Optimized Vite | Visible edit | 102.8 | 59.8 | 35.8 | 34.4 | 35.8 |
-| Metrics studio | Optimized Vite | Start | 119.0 | 101.8 | 47.9 | 14.1 | 47.9 |
-| Icon catalogue | Optimized Vite | Start | 102.3 | 79.8 | 79.8 | 76.8 | 79.8 |
-| Panel designer | Rust | Visible edit | 189.2 | 54.4 | 38.8 | 35.7 | 38.8 |
+### Five rounds of profiling and changes
 
-#### Individual results at or above 100 ms
+1. **Rust startup.** In the earlier run, six Rust launches had already exceeded 100 ms before Chrome received the URL. Eight missed the visible deadline. The launch p95 was 110.7 ms and the subsequent page step was 59.2 ms. The old CSV cannot identify the OS cause of each stall. On macOS, adding watched paths one by one restarted the FSEvents stream. LivePage now registers all paths together before returning the URL. In two separate foreground profiles of the same 100 generated entries with `LIVEPAGE_PROFILE=1`, the app and watcher step dropped from 15.73 to 1.55 ms p95. Spawn to URL fell from 44.27 to 11.93 ms. Journal and discovery times also varied. These foreground diagnostics exclude Chrome and the detached launcher.
+2. **Reuse across commands.** The CLI reads the session file directly. The native source index, transforms and Vite release now honor `LIVEPAGE_CACHE_DIR`. An explicit `build DIR --cache FILE` uses the immutable object even if a different revision is open. A release hit requires a matching source and dependency key. Private edits stay out of the shared release cache.
+3. **Vite CPU.** The project builder enables [Node's compile cache](https://nodejs.org/api/module.html#moduleenablecompilecacheoptions) before importing Vite on supported runtimes. It respects Node's own settings. In 16 paired worker builds with alternating order and identical inputs, median CPU fell from 297.6 to 270.0 ms and median import time fell from 66.06 to 45.07 ms. In the full comparison, optimized Vite CPU increased from 1,199.7 to 1,418.3 ms p95. The cache reduced import cost but did not resolve the end-to-end regression.
+4. **Direct Chrome inspection.** The Rust DevTools client skips one startup request. DOM waits wake on changes with a timer for CSS. Control discovery stops after 40 visible matches. Small screenshots can skip full-page layout. See the separate measurements below.
+5. **Mounted and object storage.** A 64 KiB buffer combines header and data reads. A 4 KiB payload required nine nonempty reads before and one after. A pinned local hit avoids the mount or client. See [workspace commands](docs/vite-workspaces.md#preview-and-export-the-same-revision).
 
-- LivePage Rust start (8) — Course signup 971.6, Room booking 509.5, Menu positioner 244.7, Parcel sorter 218.0, Build quota 168.2, Log indexing 165.8, Media budget 129.4, Exchange rates 103.3.
-- LivePage optimized Vite start (5) — Meal planner 366.4, Build quota 206.7, Room booking 164.5, Survey score 135.9, Metrics studio 101.8.
-- LivePage optimized Vite durable edit (1) — Media budget 162.9.
+**Storage check.** The `bench-nfs` build charged 20 ms per metadata request and 5,000,000 B/s on one simulated link. The mount held one 484-byte Vite cache containing an HTML page and TypeScript, with dependencies, journal and pinned cache on local disk. On first use the mock counted one open, one read and no writes. The edit had zero mount operations. Chrome showed the changed heading and the workspace export contained that edit. After removal of the mounted file, a pinned restart showed the original page. The immutable build and repeat ZIP each recorded zero mount operations. The ZIP also worked with Node absent from PATH.
 
-### Repeat checks for the six apps
+These counts cover the instrumented Rust calls on that mount. They exclude all local I/O. The 100-app table uses local disk. Separate integration tests used stand-ins for AWS CLI and BCE CLI, checked the object arguments and repeated exports without a client. They do not measure real service latency or authentication.
 
-We ran five additional checks per affected app and engine, using a new checkout and Chrome context on each pass. **27/30** checks completed both cached startup and a durable edit under 100 ms. Values show **median / maximum** in ms. All 30 durable edits were below 100 ms. Median startup was below 100 ms for each app. These runs used Chrome without Electron and are separate from the full comparison.
+### Direct Chrome operations
 
-| Application | Engine | Cached start | Visible edit | Durable edit | Both under 100 ms |
-|---|---|---:|---:|---:|---:|
-| Credit wallet | Optimized Vite | 80.0 / 81.3 | 51.0 / 71.8 | 51.0 / 71.8 | 5/5 |
-| Order desk | Optimized Vite | 69.7 / 324.9 | 22.8 / 30.2 | 22.8 / 30.2 | 4/5 |
-| Course signup | Optimized Vite | 59.2 / 67.8 | 52.7 / 67.1 | 52.7 / 67.1 | 5/5 |
-| Metrics studio | Optimized Vite | 95.5 / 178.2 | 48.2 / 60.6 | 48.2 / 60.6 | 3/5 |
-| Icon catalogue | Optimized Vite | 74.4 / 85.6 | 44.1 / 48.8 | 44.1 / 48.8 | 5/5 |
-| Panel designer | LivePage Rust | 65.4 / 72.1 | 52.4 / 53.3 | 52.4 / 53.3 | 5/5 |
+[Run the HTTP benchmark](bench/compat/README.md#direct-chrome-checks). One warm React page has 1,500 extra buttons. The client sends each query to LivePage through its HTTP API. The Rust inspector uses Chrome directly. Times are p95 in ms. These are small samples, especially for PNGs.
 
-### Comparison with the [previous 100-app run](https://github.com/wolvever/livepage-rs/blob/dc6a874f665abf684f2d8b91414014bee3fe6583/bench/compat/results.csv)
+| Operation | Samples per version | Before | Now |
+|---|---:|---:|---:|
+| Read heading | 40 | 2.06 | 2.82 |
+| List controls | 40 | 3.46 | 2.14 |
+| Fill, click and verify | 40 | 10.60 | 7.46 |
+| Capture heading PNG | 10 | 66.74 | 53.87 |
 
-Previous → current p95. The same apps, dependencies and Chrome version ran on the same machine. Browser settings and receipt timing changed. Host activity also varied.
+A separate [agent-browser](https://github.com/vercel-labs/agent-browser) 0.45.1 smoke test opened a React preview in Chrome, found the counter with `snapshot -i`, clicked its reference and verified the increment. This checks URL interoperability. Browser state and reference IDs belong to the client that created them.
 
-| Path | Cached start ms | Visible edit ms | CPU ms | Chrome MiB | Total MiB |
-|---|---:|---:|---:|---:|---:|
-| Stock Vite | 391.5 → 425.0 | 154.4 → 141.1 | 1665.1 → 1572.9 | 219.7 → 171.2 | 600.4 → 544.0 |
-| LivePage Rust | 74.2 → 165.8 | 58.7 → 55.9 | 894.8 → 793.2 | 208.5 → 157.5 | 466.1 → 400.8 |
-| LivePage optimized Vite | 85.1 → 90.2 | 65.2 → 69.6 | 1183.8 → 1199.7 | 211.0 → 160.7 | 543.5 → 483.0 |
+### Storage contention
 
-Rust total memory at p95 fell by 65.3 MiB from the last run. Before the regression, it was [457.7 MiB](https://github.com/wolvever/livepage-rs/blob/a4fdacee3750c9fba11dab00c51d9963fb1e3f85/bench/compat/results.csv). The previous CSV did not isolate the daemon. Chrome memory at p95 fell by 51.0 MiB on Rust and 50.3 MiB on optimized Vite. Independent peaks cannot be subtracted to infer daemon memory. CPU time fell 11.4% for Rust and rose 1.3% for optimized Vite at p95.
+The full run overlapped unrelated T7 cleanup, indexing and compilation. Development of the lock fix also overlapped part of that run. Two CLI tests hit the 30 s launch timeout before passing unchanged in isolation. Comparisons with earlier days mix changes in load with code changes. They cannot isolate the effect of any single patch. For an interactive session, keep `livepage dev DIR -d` running through inspect, edit and export. The URL-to-page column shows what remains after server launch in this test.
 
-### What changed
-
-- The benchmark applies the same [browser settings](scripts/chrome.args) to all three engines. The managed inspector now always requests smaller V8 code. User browsers keep their settings. With the previous LivePage binary, changing only the benchmark browser settings took the highest Chrome sample among the six optimized Vite cases from 213.9 to 175.5 MiB. This small check measured the settings together.
-- Panel designer changed a numeric attribute. Standard Tailwind no longer runs a compiler for a new bare number. Custom rules and extractors retain the previous behavior. In a separate Rust check with the same browser settings, visible edit time fell from 189.0 to 38.1 ms and the server peak fell from 54.2 to 4.8 MiB.
-- Rust starts compiler threads on demand and serves vendor scripts over 48 KiB from shared bytes. Cached Vite reads its package manifest once for two checks. For named Lucide and date-fns imports the preview leaves unused exports out of the initial bundle. See [preparing new imports](docs/cli.md#prepare-imports-for-future-react-edits).
-- Rust opens a local journal on the first browser visit. An active checkout can reuse its write-ahead log on restart. Completed edits still use FULL sync. If a file event is late, `preview --after` can read the requested local file once. It must match the requested hash. This path skips pools and unsaved drafts.
-- An earlier full pass during development timed out on Bilingual flashcards when the Rust preview missed a direct edit. It recorded 136.9 / 176.7 ms cached startup p95 and 196.7 / 185.7 ms durable edit p95 on the available Rust / optimized Vite samples. We added a deterministic missing-event test and repeated all five rounds in a `.noindex` scratch directory on the same drive.
-- That second run passed the 300 app workflows, but Rust cached startup p95 was 100.2 ms. A separate test caught a file check splitting a four-file save across two revisions. Hash checks now join the same queue as pending helpers and CSS. We fixed the cache writes described below and repeated the entire benchmark. The tables above use this third build. After the measurements, we adjusted the grouping window for new helper files and tested staggered four-file saves separately. The 100 apps each edit one existing component.
-
-### Rust cache writes
-
-Report library reevaluates a glob, and Codec monitor generates a module for a WebAssembly import. Both created new objects on restart. The cache now compares the encoded output with the checksum it verified on read. It skips the temporary file and replacement for identical output. Tests require an added glob match and changed WebAssembly bytes to update the cache.
-
-For diagnosis, we launched each of the six Rust startup misses in the second run eight more times before and after the change. The foreground CLI clock stopped at the URL. Across 48 launches per version, median / p95 changed from 28.4 / 200.1 to 26.7 / 30.5 ms. The first profile overlapped test compilation. The second ran with less host activity. These checks confirmed file reuse and do not isolate its timing benefit.
+An exploratory run of the first 40 apps overlapped a large file deletion and concurrent compilation on T7. The run also overlapped a local Rust build near the end. Cached startup p95 reached 1,822.3 ms for Rust, 2,485.3 ms for optimized Vite and 848.2 ms for stock Vite. Rust and optimized Vite had already spent 1,777.0 and 2,444.4 ms respectively before returning a URL at p95. This was an uncontrolled load sample on an earlier binary. It is separate from the complete comparison. A local cache on the same saturated disk cannot guarantee a sub-100 ms deadline.
 
 ### Measurement boundaries
 
-1. Each round has 20 generated React and Vue apps with a live Node service. Each path gets a new checkout. Full Chrome starts once per round. Each launch gets a new context and blank page. Cold time includes server startup until the expected heading, version and enabled control appear after data load. It excludes Chrome launch and dependency installation. Optimized cold startup includes `cache --vite` at 454.6 / 1069.8 ms. OS caches can be warm.
+1. Each round has 20 generated React and Vue apps with a live Node service. Each path gets a new checkout. The comparison uses Playwright as an external driver for all three paths. Full Chrome starts once per round. Each launch gets a new context and blank page. Cold time includes server startup until the expected heading, version and enabled control appear after data load. It excludes Chrome launch and dependency installation. Optimized cold startup includes `cache --vite` at 666.1 / 9211.7 ms. OS caches can be warm.
 2. Stop the server and restart it in the same checkout. Cached startup includes process launch and page navigation. The edit changes component logic and a version attribute on disk. Both edit clocks start before the file write. Chrome checks the visible version and enabled action. The CLI runs `preview --after FILE --wait 5000` concurrently and must return a nonzero revision equal to `savedRevision` with no error. Receipt time includes CLI startup, rendering and storage. It does not measure disk sync alone. The next interaction checks the new calculation and backend write.
 3. Build the edited app to disk. LivePage can reuse memory. Stock Vite launches its build CLI. Optimized Vite uses the project compiler. The Rust static export differs from Vite's production chunks. The build clock ends when the command returns. A new Chrome context checks the exported app.
 4. CPU and memory cover cached relaunch, interaction, edit, build and Chrome verification. The macOS sampler follows the harness, Node backend, Chrome, build helpers and detached LivePage server. It uses process CPU plus reaped child CPU and samples simultaneous physical footprint about every 25 ms. The server joins the sample when preview reports its PID. Short peaks can be missed. Cache preparation and extra Electron checks are excluded.
-5. One case runs at a time with rotating engine order. Nearest-rank percentiles use one sample per app and path. They measure variation across apps. Individual apps need repeated tests to estimate their own p95. All samples from the final run are included. See [platform coverage and limits](bench/compat/README.md#additional-host-checks).
+5. One case runs at a time with rotating engine order. Nearest-rank percentiles use one sample per app and path. They measure variation across apps. Individual apps need repeated tests to estimate their own p95. The retries above replace failed records. See [platform coverage and limits](bench/compat/README.md#additional-host-checks).
 
 ## FULL sync and direct file writes in Field Notes
 

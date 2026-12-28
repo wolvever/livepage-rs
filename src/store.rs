@@ -14,10 +14,15 @@ use std::{
 
 pub(crate) type Files = BTreeMap<String, Option<Arc<String>>>;
 pub type Database = Arc<Journal>;
+#[derive(Default)]
 pub struct Journal {
     path: PathBuf,
     pool: bool,
     connection: once_cell::sync::OnceCell<Mutex<Connection>>,
+    // Drop the directory lease after SQLite closes, including when a background
+    // warmup still owns the journal after the HTTP session has shut down.
+    #[cfg(unix)]
+    pub(crate) lease: std::sync::OnceLock<Arc<fs::File>>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -83,7 +88,7 @@ pub fn open(project: &Project, storage: Storage) -> Result<Database> {
     let db = Arc::new(Journal {
         path,
         pool,
-        connection: Default::default(),
+        ..Default::default()
     });
     // Existing local files must recover before serving. A pool only needs
     // history for a named workspace. A new workspace can defer the first
@@ -732,7 +737,7 @@ mod tests {
         let db = Arc::new(Journal {
             path: dir.path().join("pool.sqlite"),
             pool: true,
-            connection: Default::default(),
+            ..Default::default()
         });
         let conn = lock(&db)?;
         assert_eq!(
@@ -748,7 +753,7 @@ mod tests {
         let db = Arc::new(Journal {
             path: dir.path().join("pool.sqlite"),
             pool: true,
-            connection: Default::default(),
+            ..Default::default()
         });
         let conn = lock(&db)?;
         let mut append = conn.prepare_cached(APPEND)?;
@@ -767,7 +772,7 @@ mod tests {
             Arc::new(Journal {
                 path: temp.path().join("project.sqlite"),
                 pool: false,
-                connection: Default::default(),
+                ..Default::default()
             })
         };
         let db = journal();
@@ -798,7 +803,7 @@ mod tests {
             Arc::new(Journal {
                 path: path.clone(),
                 pool: false,
-                connection: Default::default(),
+                ..Default::default()
             })
         };
         let db = journal();

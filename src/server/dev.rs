@@ -12,7 +12,7 @@ pub enum Engine {
 struct SessionFile {
     path: PathBuf,
     #[cfg(unix)]
-    _lock: fs::File,
+    _lock: Arc<fs::File>,
 }
 
 impl Drop for SessionFile {
@@ -68,7 +68,7 @@ fn open(
         directory
             .try_lock()
             .context("already running, use livepage preview or livepage stop")?;
-        directory
+        Arc::new(directory)
     };
     let early = cfg!(unix)
         && project.waiting
@@ -85,6 +85,8 @@ fn open(
     }
     profile.mark("session-lock");
     let (workspace, error) = super::local(project, storage, use_vite.then(|| host.clone()))?;
+    #[cfg(unix)]
+    workspace.db.lease.get_or_init(|| Arc::clone(&lease));
     profile.mark("workspace-and-render");
     let prepared = workspace.project.dev.is_some()
         && workspace
@@ -234,4 +236,25 @@ pub fn run(
             }
             Ok(())
         })
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test(flavor = "current_thread")]
+async fn a_background_journal_holds_the_directory_until_sqlite_closes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    fs::write(root.join("index.html"), "<h1>Restart</h1>")?;
+    let next = fs::File::open(&root)?;
+    let (socket, app, watcher, session, _) = open(root, None, 0, Engine::Auto)?;
+    // A pending warmup owns the journal even after the HTTP server exits.
+    let journal = Arc::clone(&app.project.lock().unwrap().db);
+    drop(store::lock(&journal)?);
+    drop((socket, watcher, app, session));
+    assert!(matches!(
+        next.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    drop(journal);
+    next.try_lock()?;
+    Ok(())
 }

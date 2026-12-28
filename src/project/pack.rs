@@ -41,7 +41,8 @@ fn context_with_vite(vite: &[u8]) -> Result<String> {
 }
 
 fn read(input: impl Read, pin: Option<blake3::Hash>) -> Result<([u8; 32], Vec<u8>)> {
-    read_sized(input, pin, 0)
+    // Read a mounted header and the first block together, without a stat.
+    read_sized(std::io::BufReader::with_capacity(64 << 10, input), pin, 0)
 }
 
 fn read_sized(
@@ -470,6 +471,26 @@ impl Project {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_mounted_pack_uses_one_data_read() -> Result<()> {
+        struct Count<'a>(&'a [u8], usize);
+        impl Read for Count<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.0.read(buf)?;
+                self.1 += usize::from(n > 0);
+                Ok(n)
+            }
+        }
+
+        let body = vec![7; 4096];
+        let digest = blake3::hash(&body);
+        let bytes = [digest.as_bytes().as_slice(), &body].concat();
+        let mut file = Count(&bytes, 0);
+        assert_eq!(read(&mut file, Some(digest))?.1, body);
+        assert_eq!(file.1, 1);
+        Ok(())
+    }
 
     #[test]
     fn cache_codec() -> Result<()> {
