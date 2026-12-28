@@ -264,3 +264,48 @@ test('staggered helpers, CSS and their importer form one durable revision',async
   for(const name of ['title.ts','count.ts','page.css'])
     await assert.rejects(readFile(join(root,'src',name)),{code:'ENOENT'});
 });
+
+for(const [kind,config,expr] of [
+  ['define','define:{MULTIPLIER:7}','MULTIPLIER'],
+  ['transform',`plugins:[{name:'number',transform(code,id){if(id.endsWith('Page.tsx'))return code.replace('RATE','7')}}]`,'RATE']
+])test('prepared React edits retain Vite '+kind,async t=>{
+  const {dir,run}=await fixture(t);
+  const app=join(dir,'app');
+  await mkdir(join(app,'src'),{recursive:true});
+  await symlink(resolve('node_modules'),join(app,'node_modules'));
+  await writeFile(join(app,'package.json'),'{"type":"module"}');
+  await writeFile(join(app,'package-lock.json'),'{}');
+  await writeFile(join(app,'index.html'),'<div id="root"></div><script type="module" src="/src/main.tsx"></script>');
+  await writeFile(join(app,'vite.config.mjs'),'export default {'+config+'}');
+  await writeFile(join(app,'src/main.tsx'),"import {createRoot} from 'react-dom/client';import Page from './Page';createRoot(document.getElementById('root')).render(<Page/>);");
+  const file=join(app,'src/Page.tsx');
+  const source=n=>'export default function Page(){return <h1>Cost {'+expr+'*'+n+'}</h1>}';
+  await writeFile(file,source(2));
+  run('cache','app','--vite');
+  assert.equal(run('dev','app','--vite','-d')[0].prepared,true);
+  const cost=n=>run('-C','app','preview','--sandbox','h1','--after','src/Page.tsx','--expect','Cost '+n,'--wait','5000');
+  assert.equal(cost(14).text,'Cost 14');
+  await writeFile(file,source(3));
+  assert.equal(cost(21).text,'Cost 21');
+});
+
+test('prepared React hydrates the original server node before attaching live text',async t=>{
+  const {dir,run}=await fixture(t);
+  const app=join(dir,'app');
+  await mkdir(join(app,'src'),{recursive:true});
+  await symlink(resolve('node_modules'),join(app,'node_modules'));
+  await writeFile(join(app,'package.json'),'{"type":"module"}');
+  await writeFile(join(app,'package-lock.json'),'{}');
+  await writeFile(join(app,'index.html'),'<div id="root"><button>Begin</button></div><script type="module" src="/src/main.tsx"></script>');
+  await writeFile(join(app,'src/main.tsx'),`import {hydrateRoot} from 'react-dom/client';import Page from './Page';
+    const root=document.getElementById('root');
+    window.original=root.firstChild;
+    hydrateRoot(root,<Page/>);`);
+  await writeFile(join(app,'src/Page.tsx'),`export default function Page(){
+    return <button onClick={e=>e.currentTarget.textContent=e.currentTarget===window.original?'Hydrated':'Replaced'}>Begin</button>
+  }`);
+  run('cache','app','--vite');
+  assert.equal(run('dev','app','--vite','-d')[0].prepared,true);
+  const result=run('-C','app','preview','--sandbox','button','--steps','[{"click":"button"}]','--wait','3000');
+  assert.equal(result.text,'Hydrated');
+});

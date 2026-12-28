@@ -1,0 +1,34 @@
+// Convert the JSON lines from the five full runs into a deterministic CSV.
+import {readFile} from 'node:fs/promises';
+import assert from 'node:assert/strict';
+
+const rows=[];
+for(const path of process.argv.slice(2)){
+  const data=await readFile(path,'utf8');
+  rows.push(...data.trim().split('\n').map(line=>JSON.parse(line)));
+}
+rows.sort((a,b)=>a.round-b.round||a.id-b.id);
+assert.equal(rows.length,100,'Expected five rounds of 20 cases');
+assert.equal(new Set(rows.map(r=>r.title)).size,100,'Duplicate application');
+const engines=['stock','rust','optimized'];
+const status=b=>b?'pass':'fail';
+const quote=v=>'"'+String(v).replaceAll('"','""')+'"';
+const csv=row=>console.log(row.map(quote).join(','));
+csv(['round','case','application','ui','feature','backend','chrome',
+  ...engines.flatMap(e=>['preview','edit','build','electron'].map(k=>e+'_'+k)),
+  'rust_start','rust_end','optimized_prepared','optimized_end']);
+for(const [i,row] of rows.entries()){
+  assert.equal(row.round,1+Math.floor(i/20));
+  assert.equal(row.id,1+i%20);
+  const runs=engines.map(engine=>{
+    const run=row.runs.find(r=>r.engine===engine);
+    assert.ok(run,'Missing '+engine+' in '+row.title);
+    return run;
+  });
+  const [,rust,optimized]=runs;
+  const checks=runs.flatMap(r=>[status(r.dev),status(r.edit),status(r.build),
+    r.desktop===undefined?'':status(r.desktop)]);
+  if(checks.includes('fail')||!optimized.cache||!optimized.prepared)process.exitCode=1;
+  csv([row.round,row.id,row.title,row.framework,row.tech,row.protocol,row.chrome,...checks,
+    rust.start??'',rust.end??'',Boolean(optimized.prepared),optimized.end??'']);
+}

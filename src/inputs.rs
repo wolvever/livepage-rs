@@ -135,16 +135,17 @@ pub fn capture(
                 files.insert(name.into(), Arc::new(fs::read_to_string(path)?));
             }
         }
-        for ext in ["js", "mjs", "cjs", "ts", "mts", "cts"] {
-            let name = format!("vite.config.{ext}");
-            let path = root.join(&name);
-            if !path.is_symlink() && path.is_file() {
-                ensure!(
-                    path.metadata()?.len() <= 4 << 20,
-                    "Vite config exceeds 4 MiB"
-                );
-                files.insert(name, Arc::new(fs::read_to_string(path)?));
-                break;
+        for tool in ["vite", "postcss"] {
+            for ext in ["js", "mjs", "cjs", "ts", "mts", "cts"] {
+                let name = format!("{tool}.config.{ext}");
+                let path = root.join(&name);
+                if let Ok(meta) = fs::symlink_metadata(&path)
+                    && meta.is_file()
+                {
+                    ensure!(meta.len() <= 4 << 20, "{tool} config exceeds 4 MiB");
+                    files.insert(name, Arc::new(fs::read_to_string(path)?));
+                    break;
+                }
             }
         }
     } else {
@@ -191,17 +192,72 @@ pub fn aliases(files: &Site) -> std::collections::BTreeMap<String, String> {
     result
 }
 
-pub fn configured(files: &Site) -> bool {
-    files.iter().any(|(name, text)| {
-        name.starts_with("vite.config.")
-            && !name.contains(".dev.")
-            && (text
-                .match_indices("define")
-                .any(|(i, _)| text[i + 6..].trim_start().starts_with(':'))
-                || text.contains("@tailwindcss/vite")
-                || text.contains("rolldownOptions")
-                || text.contains("rollupOptions")
-                || text.contains("transformIndexHtml")
-                || text.contains("resolveId("))
+// Inspect configuration once per project. A prepared page can still use
+// the fast component compiler when Vite only sets up assets or routing.
+#[derive(Clone, Copy, Default)]
+pub struct Transforms {
+    pub project: bool,
+    pub scripts: bool,
+    pub postcss: bool,
+}
+
+fn option(text: &str, key: &str) -> bool {
+    text.match_indices(key).any(|(i, _)| {
+        let before = &text[..i];
+        let after = &text[i + key.len()..];
+        let tail = match before.chars().next_back() {
+            Some(quote @ ('"' | '\'')) => after.strip_prefix(quote).unwrap_or(""),
+            Some(c) if c.is_alphanumeric() || c == '_' || c == '$' => return false,
+            _ => after,
+        };
+        let tail = tail.trim_start();
+        tail.starts_with(':') || key == "transform" && tail.starts_with('(')
     })
+}
+
+pub fn transforms(files: &Site) -> Transforms {
+    let mut result = Transforms::default();
+    for (name, text) in files {
+        if name.starts_with("postcss.config.") {
+            result.postcss = true;
+        }
+        if !name.starts_with("vite.config.") || name.contains(".dev.") {
+            continue;
+        }
+        result.scripts |= option(text, "define") || option(text, "transform");
+        result.project |= result.scripts
+            || option(text, "alias")
+            || text.contains("@tailwindcss/vite")
+            || text.contains("rolldownOptions")
+            || text.contains("rollupOptions")
+            || text.contains("transformIndexHtml")
+            || text.contains("resolveId(");
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn script_transforms_require_project_compilation() {
+        for config in [
+            "{define: {N: 3}}",
+            r#"{"define":{}}"#,
+            "{transform (code) {}}",
+            "{transform: rewrite}",
+        ] {
+            let files = Site::from([("vite.config.ts".into(), Arc::new(config.into()))]);
+            let flags = transforms(&files);
+            assert!(flags.scripts && flags.project);
+        }
+        let flags = transforms(&Site::from([
+            (
+                "vite.config.js".into(),
+                Arc::new("defineConfig({resolve:{alias:{}},redefine: true})".into()),
+            ),
+            ("postcss.config.mjs".into(), Arc::default()),
+        ]));
+        assert!(flags.project && flags.postcss && !flags.scripts);
+    }
 }

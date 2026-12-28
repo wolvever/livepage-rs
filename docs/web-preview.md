@@ -48,6 +48,12 @@ shared template + workspace additions and edits - deleted files
 
 The design takes short references from [agent-browser](https://github.com/vercel-labs/agent-browser), structured page observations from [Playwright MCP](https://github.com/microsoft/playwright-mcp), source location context from [React Grab](https://github.com/aidenybai/react-grab) and request diagnostics from [Chrome DevTools MCP](https://github.com/ChromeDevTools/chrome-devtools-mcp). The development worker calls [Vite's server API](https://vite.dev/guide/api-javascript). Livepage exposes these workflows through the existing preview, lint and build tools. It implements a bounded subset of browser actions.
 
+## React and Vue compatibility
+
+The [100-app comparison](../bench/compat/README.md) checks 50 React and 50 Vue applications against stock Vite. Each application reads and writes data through a Node service. See [results by app](../bench/compat/results.csv) for the actual engines before and after each edit.
+
+A successful Rust entry can include a fallback to project Vite. LivePage checks the project configuration when it opens the workspace. It uses Vite for aliases declared in Vite configuration, inline transform hooks, Vite constants, and CSS imports or PostCSS configuration that require project processing. A prepared page can open immediately in these projects. If the edit needs a script transform, LivePage starts project Vite to preserve its behavior. Use `dev --vite` for custom tooling that automatic detection cannot identify.
+
 ## Browser comparison
 
 The comparison used six React fixtures and four build paths in Chrome. A separate running-preview check compared the first five fixtures with stock Vite development. It read the rendered document inside the Livepage frame when applicable.

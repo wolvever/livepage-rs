@@ -65,8 +65,11 @@ const runtime={
         }
         return current;
       };
+      // Hydrate against the original server markup. React reads the edited
+      // snapshot after it attaches the existing DOM nodes.
+      const serverSnapshot=()=>original;
       return function LiveComponent(props){
-        return React.createElement(useSyncExternalStore(subscribe,snapshot),props);
+        return React.createElement(useSyncExternalStore(subscribe,snapshot,serverSnapshot),props);
       }
     }
     // One browser listener per runtime, independent of the number of leaves.
@@ -74,7 +77,7 @@ const runtime={
     addEventListener('lp:value',()=>{for(const notify of [...listeners])notify()});
     const subscribe=notify=>{listeners.add(notify);return ()=>listeners.delete(notify)};
     export function LiveText({id,value}) {
-      return useSyncExternalStore(subscribe,()=>globalThis.__lpValues?.[id]??value);
+      return useSyncExternalStore(subscribe,()=>globalThis.__lpValues?.[id]??value,()=>value);
     }`,
   vue:`import {shallowRef} from 'vue';
     const values=shallowRef(globalThis.__lpValues);
