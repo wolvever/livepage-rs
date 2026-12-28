@@ -190,7 +190,19 @@ pub fn show(name: &str, v: &Value, machine: Format) -> Result<bool> {
     let rev = &v["revision"];
     if let Some(error) = v["error"].as_str() {
         eprintln!("error: {}", short(error));
+        if let Some(actual) = v["text"].as_str().filter(|s| !s.is_empty()) {
+            eprintln!("Page  {}", short(actual));
+        }
+        if v.get("started").is_some() {
+            eprintln!(
+                "Actions  started={} completed={}",
+                v["started"], v["completed"]
+            );
+        }
         return Ok(false);
+    }
+    if let Some(count) = v["completed"].as_u64() {
+        println!("{count} actions completed");
     }
     match name {
         "stop" => println!("stopped"),

@@ -1,10 +1,48 @@
 // Reuse the adapter. Use the project's rule files and binaries. Never run package scripts.
 import {jobs} from './jobs.mjs';
 import {spawnSync} from 'node:child_process';
-import {existsSync,readFileSync,realpathSync,statSync} from 'node:fs';
+import {existsSync,readFileSync,realpathSync,statSync,readdirSync,mkdtempSync,rmSync} from 'node:fs';
 import {resolve,relative,join,sep} from 'node:path';
 
+import {tmpdir} from 'node:os';
+import {createHash} from 'node:crypto';
+
 const home=process.cwd();
+let cache, previous;
+const digest=data=>createHash('sha256').update(data).digest('hex');
+process.on('exit',()=>{if(cache)rmSync(cache,{recursive:true,force:true})});
+
+// Bound the scan and the stored state. Never use a partial or failed check as a baseline.
+function snapshot(root,configs){
+  try{
+    const rules=Object.values(configs).filter(Boolean).concat(['package.json','pnpm-lock.yaml','package-lock.json'].filter(f=>existsSync(f)));
+    const key=JSON.stringify([root,configs,rules.map(f=>digest(readFileSync(f)))]);
+    const files=new Map();
+    let bytes=0;
+    function visit(dir){
+      for(const item of readdirSync(dir,{withFileTypes:true})){
+        const path=join(dir,item.name);
+        if(item.isDirectory()){visit(path);continue}
+        if(!item.isFile()||files.size>=4096||(bytes+=statSync(path).size)>16<<20)throw Error('full check');
+        files.set(path,digest(readFileSync(path)));
+      }
+    }
+    visit('src');
+    return {key,files};
+  }catch{return undefined}
+}
+
+function changed(next){
+  if(!next||previous?.key!==next.key)return;
+  for(const name of previous.files.keys())if(!next.files.has(name))return;
+  const paths=[];
+  for(const [name,id] of next.files){
+    if(previous.files.get(name)===id)continue;
+    if(!/\.(?:[cm]?[jt]sx?|vue|svelte)$/.test(name)||paths.length>=128)return;
+    paths.push(name);
+  }
+  if(paths.length)return paths;
+}
 await jobs(({query,project,cwd,configs})=>{
   process.chdir(cwd);
   try{return check(query,project,configs)}
@@ -32,8 +70,12 @@ function check(query,project,configs){
     issues.push({tool,rule,severity,path,line,column,message:message.slice(0,1400),hint:hint?.slice(0,600),excerpt});
   }
   function executable(name){
-    const path=join(project,'node_modules','.bin',name);
-    return existsSync(path)?path:name;
+    const deps=join(project,'node_modules');
+    for(const dir of [deps,join(deps,'miaoda-react-devkit/node_modules')]){
+      const path=join(dir,'.bin',name);
+      if(existsSync(path))return path;
+    }
+    return name;
   }
   function parse(tool,stdout){
     if(tool==='typescript'){
@@ -61,6 +103,9 @@ function check(query,project,configs){
   const tools=query.tools??[...Object.keys(options),...Object.keys(configs).filter(tool=>configs[tool])];
   if(!Array.isArray(tools)||!tools.length)failures.push({message:'No tools selected or project rule files found'});
 
+  const local=root===project;
+  const baseline=local&&!query.path&&!query.tools&&!Object.keys(options).length&&existsSync('src')?snapshot(root,configs):undefined;
+  const delta=query.changed&&changed(baseline);
   for(const tool of new Set(Array.isArray(tools)?tools:[])){
     try{
       if(!Object.hasOwn(configs,tool))throw Error('Unknown tool');
@@ -70,13 +115,19 @@ function check(query,project,configs){
       const original=realpathSync(config);
       if(!original.startsWith(realpathSync(project)+sep)&&!original.startsWith(root+sep))throw Error('Invalid config');
       const target=query.path?file(query.path):existsSync('src')?'src':'.';
+      const targets=delta||[target];
+      const ts=executable('tsgo')==='tsgo'?'tsc':'tsgo';
       const commands={
-        typescript:[existsSync(join(project,'node_modules/.bin/tsgo'))?'tsgo':'tsc','--noEmit','--pretty','false','-p',config],
-        biome:['biome','lint','--config-path='+config,'--reporter=json','--max-diagnostics=none',target],
-        eslint:['eslint','--config',config,'--format','json',target],
+        typescript:[ts,'--noEmit','--pretty','false','-p',config],
+        biome:['biome','lint','--config-path='+config,'--reporter=json','--max-diagnostics=none',...targets],
+        eslint:['eslint','--config',config,'--format','json',...targets],
         'ast-grep':['ast-grep','scan',config.startsWith('sgconfig.')?'--config':'--rule',config,'--json=compact',target]
       };
       const [command,...args]=commands[tool];
+      if(local&&command==='tsgo'){
+        cache??=mkdtempSync(join(tmpdir(),'livepage-check-'));
+        args.push('--incremental','--tsBuildInfoFile',join(cache,digest(JSON.stringify([root,config]))+'.tsbuildinfo'));
+      }
       const env={...process.env};
       if(tool==='eslint'&&config.includes('.eslintrc.'))env.ESLINT_USE_FLAT_CONFIG='false';
       const result=spawnSync(executable(command),args,{encoding:'utf8',env,timeout:30000,maxBuffer:16<<20});
@@ -91,5 +142,6 @@ function check(query,project,configs){
       failures.push({tool,message:error.message.slice(0,900)});
     }
   }
+  previous=!issues.length&&!failures.length?baseline:undefined;
   return {run,failures,issues};
 }

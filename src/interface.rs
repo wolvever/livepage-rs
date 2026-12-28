@@ -60,6 +60,8 @@ request!(Preview,"preview","Status and tab errors. Inspect CSS with viewer for a
     selector:String=>"selector":text(), viewer:String=>"viewer":text(),
     expect:String=>"expect":text(), route:String=>"route":text(),
     sandbox:bool=>"sandbox":json!({"type":"boolean"}),
+    reload:bool=>"reload":json!({"type":"boolean"}),
+    viewport:[u32;2]=>"viewport":json!({"type":"array","minItems":2,"maxItems":2,"items":{"type":"integer","minimum":1,"maximum":4096}}),
     screenshot:bool=>"screenshot":json!({"type":"boolean"}),
     wait_ms:u64=>"waitMs":json!({"type":"integer","minimum":0,"maximum":5000}),
     after:After=>"after":json!({"type":"object","properties":{"path":text(),"sha256":text()},"required":["path","sha256"],"additionalProperties":false}),
@@ -67,6 +69,7 @@ request!(Preview,"preview","Status and tab errors. Inspect CSS with viewer for a
 );
 request!(Lint,"lint","Check saved files. Ignore exact rule IDs.",
     path:String=>"path":text(),base:u64=>"base":number(),
+    changed:bool=>"changed":json!({"type":"boolean"}),
     ignore:Vec<String> =>"ignore":json!({"type":"array","items":text()}),
     severity:String=>"severity":json!({"enum":["error","warning","all"]}),
     limit:u64=>"limit":number(),

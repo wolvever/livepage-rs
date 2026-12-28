@@ -2,7 +2,94 @@
 
 28 December 2026 · Apple M1, 16 GiB, external T7, Chrome 159.0.8154.113. Seven Miaoda projects and [30 pinned public projects](bench/projects.json).
 
-## First workspace under load
+## Miaoda Field Notes in Codex Desktop
+
+28 December 2026 · Same Mac and T7. Two measurements answer different questions. The Desktop sessions include writing and testing an app. The fixed replay uses the same source bytes in both versions. Each value below comes from one run per configuration. These are not p95 estimates.
+
+### Independent Desktop sessions
+
+| From the Desktop turn | Original | New |
+|---|---:|---:|
+| Elapsed | 488.73 s | 749.17 s |
+| Project creation and preview command | 21.90 s | 0.163 s |
+| Commands / browser tools / image views | 21 / 24 / 3 | 51 / 0 / 16 |
+| Tool calls, including failed calls | 48 | 67 |
+| Failed tool calls | 5 | 5 |
+| Input tokens, including cache reads | 3,783,171 | 4,017,730 |
+| Cached input tokens | 3,718,142 | 3,944,350 |
+| Uncached input tokens | 65,029 | 73,380 |
+| Output tokens | 19,873 | 22,272 |
+| Total reported tokens | 3,803,044 | 4,040,002 |
+| Sampled LivePage CPU including managed Chrome | Unavailable | 80.66 s |
+| Peak sampled LivePage tree footprint | Unavailable | 2,944.9 MiB |
+
+**The session took 53% longer and used 19 more calls.** The new project reached a preview URL faster. The second prompt also required a second production export, a ZIP, a persistence check after reload, and teardown. Codex generated a fresh implementation, reviewed more images, and used shell commands to run browser checks. Five failures in the new turn were shell commands. A command can contain several checks and can succeed despite a failed browser assertion. In particular two selector misses reported zero completed steps. The agent retried verification. The counts come from Desktop turn items. Token totals come from the last cumulative usage event in each new chat. Cached input counts repeated context. These totals do not measure billing.
+
+The second run produced 406 files and a ZIP that passed an integrity test. Rust compilation and integration tests overlapped part of the session. Do not attribute the end-to-end difference to LivePage alone. The run used the first version of the new skill. It revealed that the sandbox lost interaction state between calls. The subsequent fix keeps an active interaction for 30 idle seconds and adds `preview --reload`. A separate regression checks the pause and reload. The final helper also defers Vite warmup until the first edit. The Desktop session was not repeated after those changes.
+
+### Fixed source replay
+
+The replay used the original four Field Notes source files, including the original storage code, and the release/1217 Miaoda React starter with Tailwind and installed packages. It started one local daemon, asserted the starter heading in managed Chrome, wrote the app, checked the heading, took a PNG, linted and built. It changed one label, verified it, created and previewed a Markdown note, linted again, rebuilt, exported, repeated the build, ran full lint and stopped the daemon.
+
+| Operation | [Previous version](https://github.com/wolvever/livepage-rs/tree/5e40637db50f4b69fe70b944848edbbe839bd9a5) | Current, default heap |
+|---|---:|---:|
+| Create project through preview URL | 33.49 s | 218 ms |
+| Create project through verified starter heading | 36.46 s | 1.06 s |
+| Verify the app heading after writing four files | Failed after 5.04 s with a stale revision | 9.56 s, passed |
+| Screenshot | 1,706 ms | 100 ms |
+| First full lint | 11.74 s | 1.83 s |
+| First production directory | 6.60 s | 6.60 s |
+| Label edit to verified content | 690 ms | 992 ms |
+| Four actions and text assertion | 108 ms | 72 ms |
+| Lint after the edit | 5.33 s full | 1.31 s changed |
+| Second production directory | 5.40 s | 3.70 s |
+| Pack the entire directory | 385 ms | 523 ms |
+| Repeat build, same revision | 58 ms | 51 ms |
+| Final full lint | 5.05 s | 928 ms |
+| Sum of command wall times, including stop | 78.58 s | 26.70 s |
+| Sampled LivePage CPU including Chrome | 50.26 s | 24.65 s |
+| Peak sampled tree footprint | 2,618 MiB | 3,060 MiB |
+
+The older workflow cloned node_modules in 26.24 s and then started Vite. The new command links the installed packages and reads a previously prepared page. Both exclude one-time installation. The new run excludes `livepage cache STARTER --vite`. The original failed assertion makes the command sums different in coverage. The new run uses `--after` on both direct writes. Browser startup and Vite compilation can exceed the text assertion timeout.
+
+**The first full edit and the next label change remain slow.** The first edit adds imports including a Markdown renderer. An exploratory run that started Vite during the initial preview took 13.92 s on this edit. Deferring Vite took 9.05 s. Bundled development took 5.64 s, but the later label change took 1.67 s compared with 751 ms in standard development. The helper defers Vite and keeps standard development.
+
+Miaoda's installed tsgo now retains type information across checks. Changed-file lint still checks the TypeScript project. The second production build reused a Vite builder and wrote 75 of 406 files. Vite still runs its compilation pipeline. A repeat build can return the same revision from memory. Keeping two Vite processes ready increased peak memory. A separate test with `--max-old-space-size=768 --max-semi-space-size=4` used 2,665 MiB and 25.43 CPU seconds. The command sum rose to 30.08 s.
+
+### Current-revision ZIP and the Desktop helper
+
+The earlier directory export intentionally keeps unrelated files. Packing that reused directory included 74 old hashed assets. For an exact release, the skill now uses `livepage build --vite --zip site.zip` after the second directory build. Both direct archives passed integrity checks. All 406 file hashes matched the current output, with no old files.
+
+| Fresh replay with direct ZIP | Default V8 | Miaoda helper |
+|---|---:|---:|
+| Project and URL | 295 ms | 170 ms |
+| Through verified starter heading | 4.58 s | 1.16 s |
+| Four source files to verified app | 8.02 s | 9.51 s |
+| Label edit to verified content | 789 ms | 817 ms |
+| First / second Vite directory | 6.29 / 3.51 s | 5.82 / 3.21 s |
+| Current-revision ZIP | 201 ms | 324 ms |
+| Sum of command wall times | 27.61 s | 25.47 s |
+| Sampled CPU | 25.74 s | 28.89 s |
+| Peak sampled footprint | 3,122 MiB | 2,640 MiB |
+
+The local Miaoda helper defaults to `--max-old-space-size=512 --max-semi-space-size=4` unless the caller supplies `NODE_OPTIONS`. This reduced peak footprint by 15% in the direct ZIP comparison at a 12% CPU cost. Peak footprint was still 22 MiB higher than the original replay. LivePage leaves the heap settings alone for other apps. The observed Chrome startup range was wide. These single trials cannot establish a heap effect on browser latency.
+
+CPU is the sum of the highest observed user and system CPU times for each sampled process. Memory is the largest concurrent sum of macOS physical footprints. The sampler followed LivePage and descendants every 200 ms from session discovery to shutdown, including its managed Chrome, Vite and checkers. It misses short-lived processes and excludes the foreground CLI, Codex, external browser tests and work before discovery. These are estimates for the managed processes. The machine was shared. The older Desktop session had no sampler, so its resource columns stay empty. The app source and chat transcripts are excluded from this repository.
+
+### Install work avoided
+
+| Local checkout and package manager | Clean install with warm cache | Installed tree unchanged | Promote an existing transitive dependency |
+|---|---:|---:|---:|
+| Miaoda React, 733 packages, pnpm 11.28.9 | 24.20 s | 1.05 s | 2.00 s |
+| LivePage, 108 packages, npm 11.19.1 | 5.47 s | 2.25 s | 1.56 s |
+
+These projects use different lockfiles and package counts. Compare across each row. The last column made picocolors 1.1.1 a direct dependency using the existing install and `--prefer-offline`. This does not measure downloading a new package.
+
+For Miaoda, `pnpm install --offline --frozen-lockfile` reused 733 packages and downloaded zero. It still used 3.90 s user CPU and 11.31 s system CPU for a fresh node_modules. The initial offline attempts failed because registry metadata for the release-age check was missing. A successful `--prefer-offline` run populated it first. Keep policy checks enabled and cache the metadata with the store.
+
+For LivePage, `npm ci --prefer-offline` took 15.08 s with an empty cache and 5.47 s with a populated cache. The unchanged-tree timing used `npm install --offline` and kept the lockfile hash. Both ran the project's prepare script. The npm timings exclude audit and funding requests. Run audit separately. Use clean installs when verifying a release. For an unchanged, trusted template, skip installation at project creation. For dependency changes, move the generated package links aside and install privately.
+
+## Earlier 37-project run under load
 
 **Process launch to verified content 306.2 ms p95. FULL save 31.0 ms p95. Visible edit including save 85.1 ms p95.** The target is below 100 ms. All 15 cacheable apps missed it for launch. All met it for durable save. Only A Dark Room missed it for visible edit. After the editor had loaded the page, reveal took 52.1 ms p95. Preparation still counts in the separate full startup measurement.
 

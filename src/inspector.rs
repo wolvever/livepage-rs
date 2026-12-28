@@ -160,7 +160,10 @@ fn worker() -> Option<&'static mpsc::SyncSender<Option<Job>>> {
                     if let Ok(mut ready) = READY.lock() {
                         *ready = current.map(|p| p.id.clone());
                     }
-                    let timeout = if browser.as_ref().is_some_and(|b| b.inspected) {
+                    let timeout = if browser.as_ref().is_some_and(|b| b.interactive) {
+                        // Agents need a short interval to read a receipt and plan the next step.
+                        Duration::from_secs(30)
+                    } else if browser.as_ref().is_some_and(|b| b.inspected) {
                         Duration::from_millis(if warm { 3500 } else { 1500 })
                     } else {
                         Duration::from_secs(15)
@@ -258,6 +261,8 @@ struct Tab {
     errors: Vec<String>,
     page: Option<Page>,
     inspected: bool,
+    interactive: bool,
+    viewport: [u32; 2],
 }
 
 impl Drop for Tab {
@@ -353,6 +358,8 @@ impl Tab {
             errors: Vec::new(),
             page: None,
             inspected: false,
+            interactive: false,
+            viewport: [0; 2],
         };
         let version = tab.call("Browser.getVersion", json!({}))?;
         tab.browser = json!(
@@ -369,6 +376,7 @@ impl Tab {
         self.errors.clear();
         self.page = None;
         self.inspected = false;
+        self.interactive = false;
         self.session = Value::Null;
         if !self.context.is_null() {
             self.call(
@@ -380,7 +388,18 @@ impl Tab {
         Ok(())
     }
 
-    fn reset(&mut self) -> Result<()> {
+    fn resize(&mut self, size: [u32; 2]) -> Result<()> {
+        if self.viewport != size {
+            self.call(
+                "Emulation.setDeviceMetricsOverride",
+                json!({"width":size[0],"height":size[1],"deviceScaleFactor":1,"mobile":false}),
+            )?;
+            self.viewport = size;
+        }
+        Ok(())
+    }
+
+    fn reset(&mut self, size: [u32; 2]) -> Result<()> {
         self.context = self.call(
             "Target.createBrowserContext",
             json!({"disposeOnDetach":true}),
@@ -395,10 +414,8 @@ impl Tab {
             json!({"targetId":target["targetId"],"flatten":true}),
         )?["sessionId"]
             .take();
-        self.call(
-            "Emulation.setDeviceMetricsOverride",
-            json!({"width":1280,"height":720,"deviceScaleFactor":1,"mobile":false}),
-        )?;
+        self.viewport = [0; 2];
+        self.resize(size)?;
         self.call(
             "Network.enable",
             json!({"maxTotalBufferSize":0,"maxResourceBufferSize":0}),
@@ -472,7 +489,7 @@ impl Tab {
     fn inspect(&mut self, page: Page, query: &Value) -> Result<Value> {
         let same = self.page.as_ref().is_some_and(|old| old.id == page.id);
         let mut patch = String::new();
-        let load = if !same {
+        let load = if !same || query["reload"] == true {
             true
         } else if let Some(old) = &self.page
             && !Arc::ptr_eq(&old.frame, &page.frame)
@@ -503,11 +520,21 @@ impl Tab {
         } else {
             false
         };
-        if load {
+        let size = query
+            .get("viewport")
+            .map(|v| serde_json::from_value::<[u32; 2]>(v.clone()))
+            .transpose()?
+            .unwrap_or([1280, 720]);
+        if !same {
             if !self.context.is_null() {
                 self.park()?
             }
-            self.reset()?;
+            self.reset(size)?;
+        } else {
+            self.resize(size)?;
+        }
+        if load {
+            self.errors.clear();
             let url = format!("http://{}/?sandbox=1", page.host);
             let nav = self.call("Page.navigate", json!({"url":url}))?;
             ensure!(nav["errorText"].is_null(), "navigation failed");
@@ -533,6 +560,7 @@ impl Tab {
             return Ok(Value::Null);
         }
         self.inspected = true;
+        self.interactive |= result["started"] == true;
         if query["screenshot"] == true && result.get("error").is_none() {
             self.capture(&mut result)?;
         }

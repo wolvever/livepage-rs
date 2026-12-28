@@ -24,27 +24,33 @@ function sandboxControls(){
       node=refs.get(key)?.deref();
       if(revision!==mounted||!node?.isConnected||node.ownerDocument!==doc())throw Error('Stale reference. Inspect again');
     }else{
-      const nodes=doc().querySelectorAll(key);
+      const nodes=appMatches(doc(),key);
       if(nodes.length!==1)throw Error(nodes.length+' matches. Use a unique selector or control ref');
       node=nodes[0];
     }
-    if(!node.getClientRects().length||node.matches(':disabled,[aria-disabled=true]')||
-       node.ownerDocument.defaultView.getComputedStyle(node).visibility==='hidden')throw Error('Control hidden or disabled');
+    if(!rendered(node)||node.matches(':disabled,[aria-disabled=true]'))throw Error('Control hidden or disabled');
+    node.scrollIntoView({block:'nearest',inline:'nearest',behavior:'instant'});
+    const rect=node.getBoundingClientRect();
+    const hit=node.ownerDocument.elementFromPoint(rect.x+rect.width/2,rect.y+rect.height/2);
+    if(!hit||!node.contains(hit))throw Error('Control covered or outside viewport. Inspect the current layout');
     return node;
   }
   async function run(steps){
-    let completed=0;
+    const base=mounted;
+    let completed=0,started=false;
     try{
       for(const step of steps){
-        if(attempted!==mounted)throw Error('Render failed');
+        if(attempted!==base||mounted!==base)throw Error('Page changed during actions');
         const el=target(step.click??step.fill);
         if(step.click){
           if(el.matches('input[type=file]'))throw Error('File input is unavailable');
+          started=true;
           el.click();
         }else{
           if(!el.matches('textarea,input,select')||el.readOnly||el.matches('input:is([type=password],[type=file],[type=checkbox],[type=radio])'))throw Error('Expected an editable field');
           const win=el.ownerDocument.defaultView;
           const setter=Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el),'value').set;
+          started=true;
           setter.call(el,step.value);
           for(const name of ['input','change'])el.dispatchEvent(new win.Event(name,{bubbles:true}));
         }
@@ -52,8 +58,8 @@ function sandboxControls(){
         // Let framework event handlers update controlled inputs and the DOM.
         await new Promise(resolve=>setTimeout(resolve,0));
       }
-      return {completed};
-    }catch(e){return {completed,ok:false,error:'Step '+(completed+1)+': '+e.message}}
+      return {started,completed};
+    }catch(e){return {started,completed,ok:false,error:'Step '+(completed+1)+': '+e.message}}
   }
   return {ref,run};
 }

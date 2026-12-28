@@ -2,6 +2,7 @@ mod framework;
 mod output;
 mod platform;
 mod sdk_cache;
+mod template;
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum Format {
@@ -21,6 +22,7 @@ use std::{
 };
 
 const HELP: &str = "livepage dev [DIR...] [-d]    Watch and warm projects. -d runs in background
+    --template DIR NEW_DIR    Start a private copy with shared dependencies
     --cache FILE              Seed local Vite from a file, s3:// or bos://
     --vite                    Use local Vite development and hot updates
     --project [-- BIN ARGS]   Run the dev script or a local frontend tool
@@ -31,8 +33,12 @@ const HELP: &str = "livepage dev [DIR...] [-d]    Watch and warm projects. -d ru
     --pool                    Start without assigning a workspace
     --cache PATH              Open a workspace from a cache directory, file, s3:// or bos://
   preview [CSS]               URL and revision, or inspect matching elements
-    --expect TEXT             Wait for rendered text
+    --expect TEXT [--wait MS] Wait up to 5000 ms for rendered text
+    --after FILE              Wait for the current local file contents
+    --mobile | --viewport WxH Set sandbox viewport
+    --role ROLE[=LABEL]       Find visible app content by role or label
     --sandbox                 Check the page inside the service
+    --reload                  Reload the active sandbox before checking
     --steps JSON              Run sandbox click and fill steps
     --viewer ID               Inspect a connected user tab
     --route PATH              Check the displayed route
@@ -41,7 +47,7 @@ const HELP: &str = "livepage dev [DIR...] [-d]    Watch and warm projects. -d ru
     --disconnect ID           Revoke a paired tab
     --dist DIR                Serve a static build
     --project [DIR]           Serve a built project with its own server
-  lint [FILE]                 Project rules. --ignore RULE --tool NAME
+  lint [FILE] [--changed]     Project rules. --ignore RULE --tool NAME
   build [DIR]                 Write dist. --outDir DIR or --zip FILE
     --base URL                Asset prefix. --web or --vite for Vite builds
     --project                 Run the project's release script in place
@@ -247,8 +253,41 @@ fn inspect(client: &Client, mut args: Vec<String>) -> Result<Value> {
     }
     let file = option(&mut args, "--screenshot")?;
     let mut query = json!({});
+    if let Some(path) = option(&mut args, "--after")? {
+        ensure!(
+            livepage_rs::valid_name(&path),
+            "expected a project source path"
+        );
+        let file = fs::canonicalize(&path)?;
+        ensure!(
+            file.starts_with(env::current_dir()?),
+            "expected a project file"
+        );
+        let sha = crate::project::sha256(&fs::read_to_string(file)?);
+        query["after"] = json!({"path":path,"sha256":sha});
+    }
+    let mobile = flag(&mut args, "--mobile");
+    if let Some(size) = option(&mut args, "--viewport")? {
+        ensure!(!mobile, "choose --mobile or --viewport");
+        let (w, h) = size
+            .split_once('x')
+            .context("use --viewport WIDTHxHEIGHT")?;
+        query["viewport"] = json!([w.parse::<u32>()?, h.parse::<u32>()?]);
+    } else if mobile {
+        query["viewport"] = json!([390, 844]);
+    }
+    if query.get("viewport").is_some() {
+        query["sandbox"] = json!(true)
+    }
+    if let Some(role) = option(&mut args, "--role")? {
+        query["selector"] = json!(format!("role:{role}"));
+    }
     if let Some(steps) = option(&mut args, "--steps")? {
         query["steps"] = serde_json::from_str(&steps).context("expected a JSON array of steps")?;
+        query["sandbox"] = json!(true);
+    }
+    if flag(&mut args, "--reload") {
+        query["reload"] = json!(true);
         query["sandbox"] = json!(true);
     }
     if flag(&mut args, "--sandbox") {
@@ -271,7 +310,9 @@ fn inspect(client: &Client, mut args: Vec<String>) -> Result<Value> {
         query["screenshot"] = json!(true);
     }
     ensure!(
-        args.len() <= 1 && args.first().is_none_or(|s| !s.starts_with('-')),
+        (args.is_empty() || query.get("selector").is_none())
+            && args.len() <= 1
+            && args.first().is_none_or(|s| !s.starts_with('-')),
         "usage: livepage preview [CSS] [--expect TEXT] [--screenshot FILE.png]"
     );
     if let Some(selector) = args.first() {
@@ -287,7 +328,11 @@ fn inspect(client: &Client, mut args: Vec<String>) -> Result<Value> {
             "refusing to write a symlink"
         );
         fs::write(&file, &bytes)?;
-        result = json!({"output":file,"bytes":bytes.len(),"revision":result["revision"],"issues":result["issues"],"ok":result["ok"]});
+        result["output"] = json!(file);
+        result["bytes"] = json!(bytes.len());
+        if let Some(fields) = result.as_object_mut() {
+            fields.remove("png");
+        }
     }
     Ok(result)
 }
@@ -304,6 +349,31 @@ pub fn run(mut args: Vec<String>) -> Result<bool> {
         Format::Text
     };
     let cwd = option(&mut args, "-C")?;
+    if args
+        .get(1)
+        .is_some_and(|a| matches!(a.as_str(), "-h" | "--help"))
+        && matches!(
+            args[0].as_str(),
+            "dev" | "preview" | "build" | "serve" | "cache" | "stop" | "lint" | "mcp"
+        )
+    {
+        let name = &args[0];
+        if name == "mcp" {
+            println!("livepage mcp [--source]   Start an MCP server on standard input and output");
+        } else {
+            let mut lines = HELP
+                .lines()
+                .map(|line| line.strip_prefix("livepage ").unwrap_or(line));
+            if let Some(first) = lines.find(|line| line.split_whitespace().next() == Some(name)) {
+                println!("livepage {}", first.trim_start());
+                for line in lines.take_while(|line| line.starts_with("    ")) {
+                    println!("{line}");
+                }
+            }
+        }
+        println!("-C DIR selects a project. --json prints structured results.");
+        return Ok(true);
+    }
     let url = if let Some(dir) = &cwd {
         env::set_current_dir(folder(dir)?)?;
         None
@@ -352,6 +422,14 @@ pub fn run(mut args: Vec<String>) -> Result<bool> {
             return Ok(true);
         }
         "dev" => {
+            if let Some(from) = option(&mut args, "--template")? {
+                let dest = args.first().context("--template DIR NEW_DIR")?;
+                ensure!(
+                    !dest.starts_with('-'),
+                    "use dev --template DIR NEW_DIR [-d]"
+                );
+                template::create(&from, dest)?;
+            }
             if flag(&mut args, "-d") {
                 daemon(&args, machine)?;
                 return Ok(true);
@@ -510,7 +588,11 @@ pub fn run(mut args: Vec<String>) -> Result<bool> {
                 }
                 env::current_dir()?
             };
-            let q = diagnostics::query(&args)?;
+            let changed = flag(&mut args, "--changed");
+            let mut q = diagnostics::query(&args)?;
+            if changed {
+                q["changed"] = json!(true);
+            }
             if cwd == env::current_dir()? && url.is_some() {
                 client()?.call("lint", &q)?
             } else if let Some(local) = running(&cwd) {

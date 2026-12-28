@@ -934,6 +934,8 @@ test('a local Vite session reuses its production builder across source edits',as
     return asset(build,build.changed.find(name=>name.endsWith('.js')));
   };
   const first=await release(0);
+  // The agent may lint or inspect between exports.
+  await new Promise(done=>setTimeout(done,1800));
   const saved=await rpc(session,'PATCH source',{path:'src/main.ts',old:'first-version',new:'second-version'});
   const second=await release(saved.revision);
   assert.match(first,/first-version/);
@@ -1088,4 +1090,19 @@ test('a prepared preview can open and receive edits while an image is still load
     await appFrame.getByText('After').waitFor({timeout:8000});
     await pending.abort();
   } finally {await chrome.close();await s.stop()}
+});
+
+test('dev --template uses the starter page only while source matches',async t=>{
+  const {app,layer,mount}=await fixture(t);
+  run(['cache',app,'--vite']);
+  const start=target=>{
+    const [info]=run(['dev','--template',app,target,'--vite','-d'],{env:{...env,LIVEPAGE_VITE_WARM:'0'}});
+    run(['stop',target]);
+    return info;
+  };
+  const first=start(layer);
+  assert.equal(first.prepared,true);
+  assert.equal((await stat(join(layer,'node_modules/vite'))).ino,(await stat(join(app,'node_modules/vite'))).ino);
+  await writeFile(join(app,'src/main.ts'),'document.querySelector("h1").textContent="Updated"');
+  assert.equal(start(mount).prepared,false);
 });
