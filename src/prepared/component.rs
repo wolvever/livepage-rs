@@ -1,10 +1,10 @@
 // The prepared build owns framework instances and resolved imports. Compile
-// only a replacement module and (optionally) a new, adjacent JS/TS helper.
+// only a replacement module and (optionally) adjacent JS/TS helpers.
 // If the edit needs resolution or a transform we cannot reproduce, use Vite.
 use super::binding;
 use crate::project::{Site, sha256};
 use livepage_rs::{Draft, Edit, compile};
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 use swc_core::{
     common::{FileName, SourceMap},
     ecma::{
@@ -149,46 +149,43 @@ fn functions(source: &str) -> Option<Vec<String>> {
 pub struct Pending {
     name: String,
     old: Arc<String>,
-    added: Option<String>,
+    added: BTreeSet<String>,
 }
 
 impl Pending {
     pub fn new(draft: &Draft, edit: &Edit, previous: Option<&Self>) -> Option<Self> {
-        // Recompile the pair against the original Vite boundary. The edited
-        // component's hash and imports no longer describe the built module.
-        if let Some(pair) = previous
-            && let Some(helper) = &pair.added
-            && edit
-                .changes
-                .iter()
-                .all(|(path, change)| change.is_some() && (path == &pair.name || path == helper))
-        {
-            return Some(pair.clone());
-        }
-        if edit.changes.len() > 2 {
-            return None;
-        }
-        let mut original = None;
-        let mut added = None;
+        // Recompile against the original Vite boundary. A later write may
+        // change any subset of the helpers, or introduce another helper.
+        let mut pending = previous.filter(|p| !p.added.is_empty()).cloned();
+        let mut added = BTreeSet::new();
         for (key, value) in &edit.changes {
             value.as_ref()?;
             if let Some(old) = draft.shared_text(key) {
-                if original.replace((key.clone(), old)).is_some() {
-                    return None;
+                if let Some(p) = &pending {
+                    if key != &p.name && !p.added.contains(key) {
+                        return None;
+                    }
+                } else {
+                    pending = Some(Self {
+                        name: key.clone(),
+                        old,
+                        added: BTreeSet::new(),
+                    });
                 }
             } else {
-                added = Some(key.clone());
+                added.insert(key.clone());
             }
         }
-        let (name, old) = original?;
-        Some(Self { name, old, added })
+        let mut pending = pending?;
+        pending.added.extend(added);
+        Some(pending)
     }
 
     pub fn patch(&self, tools: &crate::tools::Tools, site: &Site, draft: &Draft) -> Option<Site> {
         let name = &self.name;
         let old = &self.old;
         let new = draft.text(name)?;
-        if self.added.is_none() {
+        if self.added.is_empty() {
             if let Some(page) = binding::patch(site, name, old, &new) {
                 return Some(page);
             }
@@ -237,7 +234,7 @@ impl Pending {
             return None;
         }
         let mut deps = String::new();
-        let mut loaded = false;
+        let mut loaded = 0;
         for (id, names) in &after.imports {
             if matches!(id.as_str(), "react" | "react/jsx-runtime") {
                 continue;
@@ -251,9 +248,9 @@ impl Pending {
             let code = self.helper(id, names, draft)?;
             let id = serde_json::json!(id);
             deps.push_str(&format!("if(id==={id})return {code};"));
-            loaded = true;
+            loaded += 1;
         }
-        if self.added.is_some() && !loaded {
+        if !self.added.is_empty() && loaded != self.added.len() {
             return None;
         }
         let code = after.code;
@@ -266,12 +263,7 @@ return exports.default}}}};"#
         )
     }
 
-    fn helper(
-        &self,
-        id: &str,
-        names: &std::collections::BTreeSet<String>,
-        draft: &Draft,
-    ) -> Option<String> {
+    fn helper(&self, id: &str, names: &BTreeSet<String>, draft: &Draft) -> Option<String> {
         let file = id.strip_prefix("./")?;
         if file.contains('/') || !file.ends_with(".js") && !file.ends_with(".ts") {
             return None;
@@ -280,7 +272,7 @@ return exports.default}}}};"#
             .name
             .rsplit_once('/')
             .map_or_else(|| file.to_owned(), |(dir, _)| format!("{dir}/{file}"));
-        if self.added.as_ref().is_some_and(|p| *p != path) {
+        if !self.added.is_empty() && !self.added.contains(&path) {
             return None;
         }
         let source = draft.text(&path)?;
@@ -328,10 +320,11 @@ return exports.default}}}};"#
             (prefix, format!("{}{tail}", &new[..open]))
         };
         let (key, expr) = binding::leaf(site, &self.name, old, &rest)?;
-        if !matches!(
-            parse(added)?.body.as_slice(),
-            [ModuleItem::ModuleDecl(ModuleDecl::Import(_))]
-        ) {
+        if !parse(added)?.body.iter().all(|item| {
+            matches!(item,
+                ModuleItem::ModuleDecl(ModuleDecl::Import(import)) if !import.specifiers.is_empty()
+            )
+        }) {
             return None;
         }
         let module = compile(
@@ -342,18 +335,25 @@ return exports.default}}}};"#
             ),
         )
         .ok()?;
-        if module.vite || module.imports.len() != 1 {
+        if module.vite
+            || module.imports.is_empty()
+            || (!self.added.is_empty() && module.imports.len() != self.added.len())
+        {
             return None;
         }
-        let (id, bindings) = module.imports.first_key_value()?;
-        let functions: Vec<_> = bindings.iter().cloned().collect();
+        let functions: Vec<_> = module.imports.values().flatten().cloned().collect();
         binding::expression(expr, &self.name, &functions)?;
-        let code = self.helper(id, bindings, draft)?;
+        let mut deps = String::new();
+        for (id, names) in &module.imports {
+            let code = self.helper(id, names, draft)?;
+            let id = serde_json::json!(id);
+            deps.push_str(&format!("if(id==={id})return {code};"));
+        }
         binding::value(
             site,
             &key,
             &format!(
-                "(()=>{{const exports={{}},require=()=>{code};{}\nreturn exports.default}})()",
+                "(()=>{{const exports={{}},require=id=>{{{deps}}};{}\nreturn exports.default}})()",
                 module.code
             ),
         )

@@ -62,6 +62,25 @@ export function previewSlot(container, initialUrl) {
   if (initialUrl != null) warm(initialUrl);
   return {
     warm,
+    // Start the real app on intent. The editor still owns selection and focus.
+    bind(control, value) {
+      const src = url(value);
+      const prepare = () => warm(src);
+      const release = () => {
+        if (spare?.src === src && !control.matches(':focus, :hover')) cancelPending();
+      };
+      control.addEventListener('pointerenter', prepare);
+      control.addEventListener('pointerleave', release);
+      control.addEventListener('blur', release);
+      control.addEventListener('focus', prepare);
+      return () => {
+        control.removeEventListener('pointerenter', prepare);
+        control.removeEventListener('pointerleave', release);
+        control.removeEventListener('blur', release);
+        control.removeEventListener('focus', prepare);
+        if (spare?.src === src) cancelPending();
+      };
+    },
     get pending() { return spare?.frame; },
     open(value = spare?.src ?? current?.src) {
       if (value == null) throw Error('Expected a preview URL');

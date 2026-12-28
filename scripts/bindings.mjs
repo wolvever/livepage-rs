@@ -25,7 +25,10 @@ const runtime={
         return React.createElement(useSyncExternalStore(subscribe,snapshot),props);
       }
     }
-    const subscribe=notify=>{addEventListener('lp:value',notify);return ()=>removeEventListener('lp:value',notify)};
+    // One browser listener per runtime, independent of the number of leaves.
+    const listeners=new Set();
+    addEventListener('lp:value',()=>{for(const notify of [...listeners])notify()});
+    const subscribe=notify=>{listeners.add(notify);return ()=>listeners.delete(notify)};
     export function LiveText({id,value}) {
       return useSyncExternalStore(subscribe,()=>globalThis.__lpValues?.[id]??value);
     }`,
@@ -137,6 +140,14 @@ export function bindings(root,files,project){
   }
   return {
     name:'livepage-bindings',enforce:'pre',
+    // Only prepared previews run in the modern viewer. Preserve explicit
+    // project settings and leave deployment builds alone.
+    config({build={}}){
+      return {build:{
+        ...(build.target==null?{target:'es2022'}:{}),
+        ...(build.modulePreload==null?{modulePreload:{polyfill:false}}:{})
+      }};
+    },
     resolveId(id){if(id==='livepage:react'||id==='livepage:vue')return '\0'+id},
     load(id){
       if(id.startsWith('\0livepage:'))return runtime[id.slice(10)];

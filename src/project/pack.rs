@@ -59,29 +59,113 @@ fn read_sized(
     Ok((expected, bytes))
 }
 
-// The digest covers the format tag, decoded length and compressed payload.
-// Postcard uses field order. Bump the tag if the schema changes.
-const FORMAT: &[u8] = b"LP2\0";
+// LP3 stores two independently compressed blocks under the same digest.
+// Local dev only needs the first. A new pool also needs the source graph.
+const FORMAT: &[u8] = b"LP3\0";
+type Page = (String, Site);
+type Checkout = (String, Site, Arc<Site>, Vec<String>, objects::Index);
 
 fn encode_pack(pack: &Pack) -> Result<Vec<u8>> {
-    let data = postcard::to_stdvec(pack)?;
-    ensure!(u64::try_from(data.len())? <= LIMIT, "cache exceeds 192 MiB");
-    let mut bytes = lz4_flex::compress_prepend_size(&data);
-    bytes.splice(..0, FORMAT.iter().copied());
+    // Public bytes already exist in the checkout. Keep just their input paths.
+    let paths = pack
+        .assets
+        .iter()
+        .map(|(name, bytes)| {
+            if pack.inputs.get(name) == Some(bytes) {
+                return Ok(name.clone());
+            }
+            let path = format!("public/{name}");
+            ensure!(pack.inputs.get(&path) == Some(bytes), "missing asset input");
+            Ok(path)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let page = postcard::to_stdvec(&(&pack.context, &pack.page))?;
+    let files = postcard::to_stdvec(&(
+        &pack.entry,
+        &pack.sources,
+        &pack.inputs,
+        paths,
+        &pack.objects,
+    ))?;
+    ensure!(
+        u64::try_from(page.len() + files.len())? <= LIMIT,
+        "cache exceeds 192 MiB"
+    );
+    let mut bytes = FORMAT.to_vec();
+    let page = lz4_flex::compress_prepend_size(&page);
+    bytes.extend_from_slice(&u32::try_from(page.len())?.to_le_bytes());
+    bytes.extend_from_slice(&page);
+    bytes.extend_from_slice(&lz4_flex::compress_prepend_size(&files));
     Ok(bytes)
 }
 
-fn parse(bytes: &[u8]) -> Result<Pack> {
-    let Some(block) = bytes.strip_prefix(FORMAT) else {
-        return serde_json::from_slice(bytes).context("invalid cache");
-    };
+fn blocks(bytes: &[u8]) -> Result<(&[u8], &[u8])> {
+    let (len, data) = bytes
+        .strip_prefix(FORMAT)
+        .and_then(|b| b.split_at_checked(4))
+        .context("short cache")?;
+    let len = usize::try_from(u32::from_le_bytes(len.try_into()?))?;
+    let (page, files) = data.split_at_checked(len).context("invalid cache offset")?;
+    let total = u64::try_from(lz4_flex::block::uncompressed_size(page)?.0)?
+        + u64::try_from(lz4_flex::block::uncompressed_size(files)?.0)?;
+    ensure!(total <= LIMIT, "cache exceeds 192 MiB");
+    Ok((page, files))
+}
+
+fn decode_block<T: serde::de::DeserializeOwned>(block: &[u8]) -> Result<T> {
     let (size, input) = lz4_flex::block::uncompressed_size(block)?;
     ensure!(u64::try_from(size)? <= LIMIT, "cache exceeds 192 MiB");
     let data = lz4_flex::decompress(input, size).context("invalid cache")?;
     ensure!(data.len() == size, "invalid cache size");
-    let (pack, tail) = postcard::take_from_bytes(&data).context("invalid cache")?;
+    let (value, tail) = postcard::take_from_bytes(&data).context("invalid cache")?;
     ensure!(tail.is_empty(), "trailing cache data");
-    Ok(pack)
+    Ok(value)
+}
+
+fn parse(bytes: &[u8]) -> Result<Pack> {
+    if let Some(block) = bytes.strip_prefix(b"LP2\0") {
+        return decode_block(block);
+    }
+    if !bytes.starts_with(FORMAT) {
+        return serde_json::from_slice(bytes).context("invalid cache");
+    }
+    let (page, files) = blocks(bytes)?;
+    let ((context, page), (entry, sources, inputs, paths, objects)): (Page, Checkout) =
+        if page.len().min(files.len()) >= 512 * 1024
+            && crate::limits::workers() > 1
+            && !crate::limits::pressure()
+        {
+            std::thread::scope(|scope| -> Result<_> {
+                let job = std::thread::Builder::new()
+                    .spawn_scoped(scope, || decode_block::<Page>(page))?;
+                let checkout = decode_block(files);
+                Ok((
+                    job.join()
+                        .map_err(|_| anyhow::anyhow!("cache decode failed"))??,
+                    checkout?,
+                ))
+            })?
+        } else {
+            (decode_block(page)?, decode_block(files)?)
+        };
+    let mut assets = Site::new();
+    for path in paths {
+        let value = inputs.get(&path).context("missing asset input")?;
+        let key = path.strip_prefix("public/").unwrap_or(&path);
+        ensure!(
+            assets.insert(key.to_owned(), Arc::clone(value)).is_none(),
+            "duplicate asset"
+        );
+    }
+    Ok(Pack {
+        context,
+        entry,
+        sources,
+        inputs,
+        assets: Arc::new(assets),
+        page,
+        objects,
+    })
 }
 
 fn pin() -> Result<Option<blake3::Hash>> {
@@ -228,8 +312,14 @@ impl Project {
     pub fn cached_page(root: &Path, dir: &Path, files: &Site) -> Option<([u8; 32], Site)> {
         let id = crate::prepared::key(root, files)?;
         let digest = reference(&dir.join(format!(".{id}.ref")))?;
-        let pack = parse(&cached(dir, digest)?).ok()?;
-        (pack.context == context(root).ok()?).then_some((*digest.as_bytes(), pack.page))
+        let data = cached(dir, digest)?;
+        let (key, page): Page = if data.starts_with(FORMAT) {
+            decode_block(blocks(&data).ok()?.0).ok()?
+        } else {
+            let pack = parse(&data).ok()?;
+            (pack.context, pack.page)
+        };
+        (key == context(root).ok()?).then_some((*digest.as_bytes(), page))
     }
 
     pub fn cache_checkout(
@@ -381,10 +471,30 @@ mod tests {
         let legacy = br#"{"context":"env","entry":"app.ts","sources":{"app.ts":"const x = 42"},"inputs":{},"assets":{},"page":{"index.html":"Hello"}}"#;
         let old = parse(legacy)?;
         let encoded = encode_pack(&old)?;
-        assert!(encoded.starts_with(b"LP2\0"));
+        assert!(encoded.starts_with(FORMAT));
+        let mut previous = b"LP2\0".to_vec();
+        previous.extend(lz4_flex::compress_prepend_size(&postcard::to_stdvec(&old)?));
+        assert_eq!(parse(&previous)?.sources, old.sources);
+        let mut damaged = encoded.clone();
+        damaged[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(parse(&damaged).is_err());
         let decoded = parse(&encoded)?;
         assert_eq!(old.sources, decoded.sources);
         assert_eq!(old.page, decoded.page);
+        let mut aliases = decoded;
+        aliases.inputs = Arc::new(Site::from([(
+            "public/logo.svg".into(),
+            Arc::new("logo".into()),
+        )]));
+        aliases.assets = Arc::new(Site::from([(
+            "logo.svg".into(),
+            Arc::clone(&aliases.inputs["public/logo.svg"]),
+        )]));
+        let round_trip = parse(&encode_pack(&aliases)?)?;
+        assert!(Arc::ptr_eq(
+            &round_trip.assets["logo.svg"],
+            &round_trip.inputs["public/logo.svg"]
+        ));
         assert!(parse(b"LP2\0\xff\xff\xff\xff").is_err());
         assert!(parse(&encoded[..encoded.len() - 1]).is_err());
         Ok(())
