@@ -309,3 +309,36 @@ test('prepared React hydrates the original server node before attaching live tex
   const result=run('-C','app','preview','--sandbox','button','--steps','[{"click":"button"}]','--wait','3000');
   assert.equal(result.text,'Hydrated');
 });
+
+test('prepared Vue logic edits retain imported values and fall back for a new dependency',async t=>{
+  const {dir,run}=await fixture(t);
+  const app=join(dir,'app');
+  await mkdir(join(app,'src'),{recursive:true});
+  await symlink(resolve('node_modules'),join(app,'node_modules'));
+  await writeFile(join(app,'package.json'),'{"type":"module"}');
+  await writeFile(join(app,'package-lock.json'),'{}');
+  await writeFile(join(app,'index.html'),'<div id="app"></div><script type="module" src="/src/main.ts"></script>');
+  await writeFile(join(app,'vite.config.mjs'),"import vue from '@vitejs/plugin-vue';export default {plugins:[vue()]}");
+  await writeFile(join(app,'src/main.ts'),"import {createApp} from 'vue';import Page from './Page.vue';createApp(Page).mount('#app');");
+  for(const [name,price] of [['base',3],['other',7]])
+    await writeFile(join(app,'src',name+'.ts'),'export const price='+price);
+  const file=join(app,'src/Page.vue');
+  const source=(n,name='base')=>`<script setup lang="ts">
+    import {ref} from 'vue';import {price} from './${name}';
+    const units=ref(${n})
+    </script><template><h1>Cost {{price*units}}</h1></template>`;
+  await writeFile(file,source(2));
+  run('cache','app','--vite');
+  assert.equal(run('dev','app','--vite','-d')[0].prepared,true);
+  const check=(value,...extra)=>run('-C','app','preview','--sandbox','h1','--after','src/Page.vue','--expect','Cost '+value,'--wait','5000',...extra);
+  assert.equal(check(6).text,'Cost 6');
+  for(const n of [3,4]){
+    await writeFile(file,source(n));
+    assert.equal(check(n*3).text,'Cost '+n*3);
+    assert.equal(run('-C','app','preview').engine,'vite');
+  }
+  assert.equal(check(12,'--reload').text,'Cost 12');
+  await writeFile(file,source(4,'other'));
+  assert.equal(check(28).text,'Cost 28');
+  assert.equal(run('-C','app','preview').engine,'vite-dev');
+});

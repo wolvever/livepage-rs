@@ -4,7 +4,7 @@ import {catalog} from './precompile.mjs';
 import {createHash} from 'node:crypto';
 import {relative} from 'node:path';
 import {parse as jsx} from '@babel/parser';
-import {parse as sfc} from '@vue/compiler-sfc';
+import {parse as sfc,compileScript} from '@vue/compiler-sfc';
 
 const tags=/^(?:a|b|button|div|em|h[1-6]|label|li|p|small|span|strong|td|th)$/;
 const runtime={
@@ -79,7 +79,24 @@ const runtime={
     export function LiveText({id,value}) {
       return useSyncExternalStore(subscribe,()=>globalThis.__lpValues?.[id]??value,()=>value);
     }`,
-  vue:`import {shallowRef} from 'vue';
+  vue:`import {shallowRef,h} from 'vue';
+    import * as Vue from 'vue';
+    const edits=shallowRef(globalThis.__lpVue);
+    addEventListener('lp:value',()=>{edits.value=globalThis.__lpVue});
+    export function component(key,original,imports){
+      let last,current=original;
+      return {name:original.name||original.__name,inheritAttrs:false,
+        setup(_,ctx){return ()=>{
+          const load=edits.value?.[key];
+          if(load&&last!==load){
+            const deps=imports();
+            current=load(id=>id==='vue'?Vue:deps[id]);
+            last=load;
+          }
+          return h(current,ctx.attrs,ctx.slots);
+        }}
+      };
+    }
     const values=shallowRef(globalThis.__lpValues);
     addEventListener('lp:value',()=>{values.value=globalThis.__lpValues});
     export function liveText(id,value){return values.value?.[id]??value}`
@@ -240,4 +257,45 @@ export function bindings(root,files,project,automatic=true){
       if(typeof src==='string')return transform(src,id);
     }
   };
+}
+
+// Run after the project's SFC compiler. Retain only the names the compiled
+// component already imports. The preview and the replacement share Vue.
+export function vueComponents(root,files){
+  return {name:'livepage-vue-components',enforce:'post',transform(code,id){
+    if(!id.endsWith('.vue'))return;
+    const name=relative(root,id).replaceAll('\\','/');
+    const src=files[name];
+    if(!src||src.length>131072||!src.includes('<script setup')||
+        /<style|<script(?! setup)|define(?:Props|Expose|Options|Emits|Slots|Model)|__LpVue|import\s*[.(]/.test(src))return;
+    let body;
+    try{body=jsx(code,{sourceType:'module',plugins:['typescript']}).program.body}catch{return}
+    const out=body.find(n=>n.type==='ExportDefaultDeclaration');
+    if(!out||out.declaration.type.endsWith('Declaration'))return;
+    // A TS SFC may put its entire script in a sibling virtual module.
+    // Read the source bindings, then let Vite resolve those exact imports.
+    let imports;
+    try{
+      const {descriptor}=sfc(src,{filename:name});
+      if(!descriptor.scriptSetup||descriptor.scriptSetup.src||descriptor.template?.lang)return;
+      imports=compileScript(descriptor,{id:'livepage'}).imports;
+    }catch{return}
+    const deps=new Map(),declarations=[];
+    for(const binding of Object.values(imports)){
+      const {source,imported,isType}=binding;
+      if(source==='vue'||isType)continue;
+      if(imported==='*'||!/^[$\w]+$/.test(imported))return;
+      const ref='__LpVueImport'+declarations.length;
+      declarations.push('import {'+imported+' as '+ref+'} from '+JSON.stringify(source)+';');
+      const fields=deps.get(source)??[];
+      fields.push('['+JSON.stringify(imported)+']:'+ref);
+      deps.set(source,fields);
+    }
+    const refs=Array.from(deps,([id,fields])=>'['+JSON.stringify(id)+']:{__esModule:true,'+fields.join(',')+'}');
+    const key='lp-vue-'+createHash('sha256').update(name+'\0'+src).digest('hex').slice(0,32);
+    const decl=out.declaration;
+    return {code:code.slice(0,decl.start)+'__LpVue("'+key+'",'+code.slice(decl.start,decl.end)+
+      ',()=>({'+refs.join(',')+'}))'+code.slice(decl.end)+
+      "\nimport {component as __LpVue} from 'livepage:vue';"+declarations.join(''),map:null};
+  }};
 }

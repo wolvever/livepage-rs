@@ -4,7 +4,7 @@ import {text} from 'node:stream/consumers';
 
 // The UI must get data from the case's loopback service and produce a
 // matching write there. A stale client-side confirmation cannot pass.
-export async function backend(protocol='http'){
+export async function backend(protocol='http',port=0){
   const state={writes:0};
   const records=[2,4,6];
   const json=JSON.stringify(records);
@@ -112,7 +112,7 @@ export async function backend(protocol='http'){
     ws.on('connection',socket=>socket.on('message',msg=>socket.send(String(msg)==='read'?json:save(msg))));
     dispose=()=>ws.close();
   }
-  server.listen(0,'127.0.0.1');
+  server.listen(port,'127.0.0.1');
   await once(server,'listening');
   return Object.assign(state,{
     source:`const url='http://127.0.0.1:${server.address().port}';\n${client}`,

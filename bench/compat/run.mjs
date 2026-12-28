@@ -8,6 +8,7 @@ import {fileURLToPath} from 'node:url';
 import {chromium,_electron} from 'playwright-core';
 import {preview} from 'vite';
 import {once} from 'node:events';
+import {createInterface} from 'node:readline';
 import {generate} from './generate.mjs';
 import {backend} from './backend.mjs';
 
@@ -24,6 +25,16 @@ const selected=process.argv.slice(3).map(Number);
 const engines=(process.env.ENGINES||'stock,rust,optimized').split(',');
 
 const env={...process.env,LIVEPAGE_BROWSER_WARM:'0',LIVEPAGE_VITE_WARM:'0'};
+const timing=process.env.PERF==='1';
+if(timing&&process.platform!=='darwin')throw Error('Physical memory sampling requires macOS');
+const meter=timing&&spawn('python3',['-B',join(deps,'sample.py')],{stdio:['pipe','pipe','inherit']});
+const samples=meter&&createInterface({input:meter.stdout});
+async function measure(command){
+  const reply=once(samples,'line');
+  meter.stdin.write(command+'\n');
+  return JSON.parse((await reply)[0]);
+}
+const elapsed=start=>Math.round((performance.now()-start)*10)/10;
 const quiet={logLevel:'silent',clearScreen:false};
 const host={host:'127.0.0.1',port:0};
 const clean=e=>String(e.stderr||e.stdout||e.message||e).trim().replace(/\s+/g,' ').slice(0,380);
@@ -53,9 +64,9 @@ async function cli(cwd,...args){
   return JSON.parse(stdout);
 }
 
-async function visit(app,url,state,phase,edit,window){
-  const context=window?null:await chrome.newContext(app.context);
-  const page=window??await context.newPage();
+async function visit(app,url,state,phase,edit,window,opened){
+  const context=window?null:opened?.context??await chrome.newContext(app.context);
+  const page=window??opened?.page??await context.newPage();
   const errors=[];
   const error=e=>errors.push(clean(e));
   const response=r=>{if(r.status()>=400)errors.push(r.status()+' '+r.url().split('?')[0])};
@@ -65,14 +76,23 @@ async function visit(app,url,state,phase,edit,window){
   try{
     await page.goto(url,{waitUntil:'domcontentloaded',timeout:20000});
     for(const revision of edit?[0,1]:[1]){
+      const start=performance.now();
       if(revision&&edit)await edit();
       const check=revision&&edit?'edit':phase;
       await page.waitForFunction(([label,version])=>{
         const doc=document.querySelector('iframe[data-livepage]')?.contentDocument??document;
-        return doc.querySelector('h1')?.textContent===label &&
+        const title=doc.querySelector('h1');
+        return title?.textContent===label && title.checkVisibility({visibilityProperty:true}) &&
+          title.getBoundingClientRect().height>0 &&
           doc.querySelector('[data-version]')?.getAttribute('data-version')===String(version) &&
           doc.querySelector('button[data-run]:enabled');
       },[app.title,revision]).then(handle=>handle.dispose());
+      if(opened){
+        if(check==='edit')state.editMs=elapsed(start);
+        else state[phase+'Ms']=elapsed(opened.start);
+        if(phase==='cold')return;
+        if(!revision)await opened.ready();
+      }
       const scope=await page.locator('iframe[data-livepage]').count()?page.frameLocator('iframe[data-livepage]'):page;
       if(app.color){
         const color=await scope.locator('h1').evaluate(el=>getComputedStyle(el).color);
@@ -102,7 +122,7 @@ async function visit(app,url,state,phase,edit,window){
 async function run(app,engine,window){
   const root=await mkdtemp(join(tmpdir(),'lp-compat-'));
   const result={engine,dev:false,edit:false,build:false};
-  let server,local=false;
+  let server,local=false,metering=false;
   try{
     const files={'package.json':JSON.stringify(pkg),'package-lock.json':lock,...app.files};
     for(const [file,content] of Object.entries(files)){
@@ -116,23 +136,47 @@ async function run(app,engine,window){
     const args=engine==='rust'?['--entry',app.entry]:['--vite'];
     let updated=false;
     try{
-      let url;
-      if(stock){
-        server=await stockServer(root);
-        url=server.url;
-      }else{
-        if(engine==='optimized'){
-          try{await cli(root,'cache','--vite');result.cache=true}
-          catch(e){result.cache=false;result.cacheError=clean(e)}
+      for(const cold of timing?[true,false]:[false]){
+        const context=timing?await chrome.newContext(app.context):null;
+        const page=context&&await context.newPage();
+        if(timing&&!cold){await measure('start');metering=true}
+        const start=performance.now();
+        let url;
+        try{
+          if(stock){
+            server=await stockServer(root);
+            url=server.url;
+          }else{
+            if(engine==='optimized'&&(cold||!timing)){
+              const prepare=performance.now();
+              try{await cli(root,'cache','--vite');result.cache=true}
+              catch(e){result.cache=false;result.cacheError=clean(e)}
+              if(timing)result.prepareMs=elapsed(prepare);
+            }
+            const [s]=await cli(root,'dev','-d',...args);
+            local=true;
+            result.prepared=s.prepared;
+            if(s.error)throw Error(s.error);
+            url=s.url;
+          }
+        }catch(e){await context?.close();throw e}
+        const ready=async()=>{
+          if(stock)return;
+          const status=await cli(root,'preview');
+          result.start=status.engine;
+          if(timing&&!cold){
+            if(!status.pid)throw Error('Missing LivePage process');
+            await measure(String(status.pid));
+          }
+        };
+        if(!timing)await ready();
+        await visit(app,url,result,cold?'cold':'dev',async()=>{await change();updated=true},null,
+          timing?{context,page,start,ready}:null);
+        if(cold){
+          if(local){await cli(root,'stop');local=false}
+          await server?.close();server=null;
         }
-        const [s]=await cli(root,'dev','-d',...args);
-        local=true;
-        result.prepared=s.prepared;
-        if(s.error)throw Error(s.error);
-        url=s.url;
-        result.start=(await cli(root,'preview')).engine;
       }
-      await visit(app,url,result,'dev',async()=>{await change();updated=true});
     }catch(e){result.error=clean(e)}
     finally{await server?.close();server=null}
     if(local){
@@ -151,11 +195,14 @@ async function run(app,engine,window){
     }
     try{
       const outDir=join(root,'dist');
+      const building=performance.now();
       if(stock)await exec(process.execPath,[join(root,'node_modules/vite/bin/vite.js'),'build','--logLevel','error'],{cwd:root,env,timeout:60000});
       else await cli(root,'build',...(!local?args:engine==='optimized'?['--vite']:[]),'--outDir',outDir);
+      if(timing)result.buildMs=elapsed(building);
       server=await preview({...quiet,root,configFile:false,preview:host,build:{outDir}});
       const url=server.resolvedUrls.local[0];
       await visit(app,url,result,'build');
+      if(metering){Object.assign(result,await measure('end'));metering=false}
       if(window){
         result.desktop=false;
         try{await visit(app,url,result,'desktop',null,window)}
@@ -164,6 +211,7 @@ async function run(app,engine,window){
     }catch(e){result.buildError=clean(e)}
     return result;
   }finally{
+    if(metering)await measure('end');
     await server?.close();
     if(local)await cli(root,'stop');
     await rm(root,{recursive:true,force:true,maxRetries:5});
@@ -178,7 +226,8 @@ async function worker(){
   try{
     electron=await _electron.launch({executablePath:env.ELECTRON_BIN,cwd,
       args:[fileURLToPath(new URL('./desktop.cjs',import.meta.url)),'--user-data-dir='+cwd],
-      env:{...env,HOME:cwd,CFFIXED_USER_HOME:cwd},timeout:25000});
+      env:{...env,HOME:cwd,CFFIXED_USER_HOME:cwd},timeout:90000});
+    if(timing)await measure('exclude '+electron.process().pid);
     await consume(await electron.firstWindow());
   }finally{
     await electron?.close();
@@ -192,7 +241,9 @@ async function consume(window){
     try{
       const app=generate(spec,api);
       const row={round,id,title:app.title,framework:app.framework,tech:spec.tech,protocol:spec.protocol??'http',chrome:chrome.version(),runs:[]};
-      for(const engine of engines){
+      // Rotate order to balance filesystem and Chrome warmup effects.
+      const split=timing?(id-1+round)%engines.length:0;
+      for(const engine of [...engines.slice(split),...engines.slice(0,split)]){
         try{row.runs.push(await run(app,engine,window))}
         catch(e){row.runs.push({engine,error:clean(e)})}
       }
@@ -204,5 +255,5 @@ async function consume(window){
 }
 if(!queue.length||engines.some(e=>!['stock','rust','optimized'].includes(e)))throw Error('Invalid selection');
 const chrome=await chromium.launch({channel:'chrome'});
-try{await Promise.all(Array.from({length:Math.min(2,queue.length)},worker))}
-finally{await chrome.close()}
+try{await Promise.all(Array.from({length:timing?1:Math.min(2,queue.length)},worker))}
+finally{await chrome.close();if(meter)meter.stdin.end()}

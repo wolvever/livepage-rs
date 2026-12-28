@@ -99,7 +99,11 @@ pub fn capture(
                         || relative.starts_with("locales")
                         || !livepage_rs::valid_name(relative.to_str().unwrap_or("")))
             };
-            if !include {
+            if !include
+                || relative.starts_with("src")
+                    && livepage_rs::valid_name(relative.to_str().unwrap_or(""))
+                    && !name.ends_with(".d.ts")
+            {
                 continue;
             }
             let meta = fs::symlink_metadata(&path)?;
@@ -211,7 +215,35 @@ fn option(text: &str, key: &str) -> bool {
             _ => after,
         };
         let tail = tail.trim_start();
-        tail.starts_with(':') || key == "transform" && tail.starts_with('(')
+        tail.starts_with(':')
+            || matches!(
+                key,
+                "transform" | "load" | "resolveId" | "renderChunk" | "transformIndexHtml"
+            ) && tail.starts_with('(')
+    })
+}
+
+// Imported integrations can provide transforms without a literal hook in
+// vite.config. Parse only configurations that actually register integrations.
+fn custom_integration(name: &str, text: &str) -> bool {
+    if !option(text, "plugins") {
+        return false;
+    }
+    if text.contains("require(") || text.contains("import(") {
+        return true;
+    }
+    livepage_rs::compile(name, text).map_or(true, |unit| {
+        unit.imports.keys().any(|id| {
+            !matches!(
+                id.as_str(),
+                "vite"
+                    | "path"
+                    | "url"
+                    | "@vitejs/plugin-react"
+                    | "@vitejs/plugin-vue"
+                    | "@tailwindcss/vite"
+            ) && !id.starts_with("node:")
+        })
     })
 }
 
@@ -224,14 +256,28 @@ pub fn transforms(files: &Site) -> Transforms {
         if !name.starts_with("vite.config.") || name.contains(".dev.") {
             continue;
         }
-        result.scripts |= option(text, "define") || option(text, "transform");
+        result.scripts |= [
+            "define",
+            "transform",
+            "load",
+            "resolveId",
+            "renderChunk",
+            "jsxInject",
+            "jsxFactory",
+            "jsxImportSource",
+            "jsxFragment",
+            "oxc",
+            "babel",
+        ]
+        .iter()
+        .any(|key| option(text, key))
+            || custom_integration(name, text);
         result.project |= result.scripts
             || option(text, "alias")
             || text.contains("@tailwindcss/vite")
             || text.contains("rolldownOptions")
             || text.contains("rollupOptions")
-            || text.contains("transformIndexHtml")
-            || text.contains("resolveId(");
+            || option(text, "transformIndexHtml");
     }
     result
 }
@@ -246,6 +292,10 @@ mod tests {
             r#"{"define":{}}"#,
             "{transform (code) {}}",
             "{transform: rewrite}",
+            "export default {plugins:[{resolveId (id){return id}}]}",
+            "import local from './local';export default {plugins:[local()]}",
+            "export default {plugins:[{load: read}]}",
+            "export default {oxc:{jsx:{runtime:'classic'}}}",
         ] {
             let files = Site::from([("vite.config.ts".into(), Arc::new(config.into()))]);
             let flags = transforms(&files);
@@ -254,7 +304,10 @@ mod tests {
         let flags = transforms(&Site::from([
             (
                 "vite.config.js".into(),
-                Arc::new("defineConfig({resolve:{alias:{}},redefine: true})".into()),
+                Arc::new(
+                    "defineConfig({resolve:{alias:{}},redefine: true,esbuild:{jsx:'automatic'}})"
+                        .into(),
+                ),
             ),
             ("postcss.config.mjs".into(), Arc::default()),
         ]));

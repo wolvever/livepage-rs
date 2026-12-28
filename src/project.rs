@@ -112,7 +112,8 @@ pub fn source_root(root: &Path, entry: &str) -> PathBuf {
 }
 
 fn load_import(root: &Path, graph: &mut Graph, name: &str) -> Result<bool> {
-    if !valid_name(name)
+    let media = crate::assets::mime(name);
+    if (!valid_name(name) && !(media.is_some() && livepage_rs::valid_path(name)))
         || name.ends_with(".d.ts")
         || graph.entry.starts_with("src/") && !name.starts_with("src/")
         || name
@@ -135,6 +136,15 @@ fn load_import(root: &Path, graph: &mut Graph, name: &str) -> Result<bool> {
         path.metadata()?.len() <= u64::try_from(MAX_BYTES)?,
         "source limit exceeded"
     );
+    if let Some(mime) = media {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        graph.add_media(
+            name.to_owned(),
+            mime,
+            Arc::new(STANDARD.encode(fs::read(path)?)),
+        );
+        return Ok(true);
+    }
     graph.draft.apply(&Edit {
         base: 0,
         changes: BTreeMap::from([(
@@ -385,6 +395,7 @@ impl Project {
             &mut Manifest::default(),
         )?;
         project.imports_only = true;
+        project.graph.imports_only();
         let tasks = project.root.join("tasks");
         if fs::is_dir(&tasks) && !fs::is_symlink(&tasks) {
             let mut edit = Edit {
@@ -505,6 +516,13 @@ impl Project {
 
     fn from_parts(root: PathBuf, mut graph: Graph, inputs: Arc<Site>, assets: Arc<Site>) -> Self {
         let transforms = crate::inputs::transforms(&inputs);
+        for (name, data) in inputs.iter() {
+            if name.starts_with("src/")
+                && let Some(mime) = crate::assets::mime(name)
+            {
+                graph.add_media(name.clone(), mime, Arc::clone(data));
+            }
+        }
         graph.configure(crate::inputs::aliases(&inputs), assets.keys().cloned());
         Self {
             cache_digest: None,
@@ -1045,6 +1063,21 @@ impl Project {
             && self.root.join("node_modules/vite").is_dir()
         {
             return self.site(Backend::Vite);
+        }
+        // A disk-only build usually loads just the import graph. A glob
+        // needs the directory membership, including files with no other edges.
+        if self.imports_only
+            && view.modules.iter().any(|(name, unit)| {
+                unit.vite
+                    && self
+                        .graph
+                        .draft
+                        .text(name)
+                        .is_some_and(|text| text.contains("glob"))
+            })
+        {
+            *self = Self::open(self.root.clone(), self.graph.entry.clone())?;
+            return self.render_inner(cache);
         }
         if view.modules.values().any(|unit| unit.vite) {
             ensure!(

@@ -266,7 +266,7 @@ test('preview and release select native or project Vite for each feature',async 
   ]){
     await t.test(feature,async sub=>{
       const {w}=await fixture(sub,{[entry]:source,...extra});
-      const native=feature==='module CSS'||feature==='dynamic import';
+      const native=['module CSS','dynamic import','glob','CSS import'].includes(feature);
       assert.equal((await rpc(w,'preview',{})).engine,native?'rust':'vite');
       await page.goto(w.previewUrl);
       const inspect=async heading=>{

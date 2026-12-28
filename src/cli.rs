@@ -637,12 +637,34 @@ pub fn run(mut args: Vec<String>) -> Result<bool> {
             return output::preview(&value, machine, cwd.as_deref());
         }
         "stop" => {
-            let session = if args.is_empty() {
-                client()?
+            if args.is_empty() && url.is_some() {
+                client()?.call("stop", &json!({}))?
             } else {
-                Client::local(&root(&args)?)?
-            };
-            session.call("stop", &json!({}))?
+                let dir = root(&args)?;
+                let status = Client::local(&dir)?.call("stop", &json!({}))?;
+                // The HTTP reply starts graceful shutdown. The session still
+                // owns its directory until the last connection has drained.
+                #[cfg(unix)]
+                if status["stopped"] == true {
+                    let lease = fs::File::open(&dir)?;
+                    let start = std::time::Instant::now();
+                    loop {
+                        match lease.try_lock_shared() {
+                            Ok(()) => break,
+                            Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+                            Err(std::fs::TryLockError::WouldBlock) => {
+                                ensure!(
+                                    start.elapsed() < std::time::Duration::from_secs(5),
+                                    "preview is still stopping in {}",
+                                    dir.display()
+                                );
+                                std::thread::sleep(std::time::Duration::from_millis(2));
+                            }
+                        }
+                    }
+                }
+                status
+            }
         }
         _ => bail!("unknown command {name}. Run livepage --help"),
     };

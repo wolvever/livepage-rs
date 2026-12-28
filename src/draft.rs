@@ -59,10 +59,11 @@ pub fn valid_path(path: &str) -> bool {
 pub fn valid_name(path: &str) -> bool {
     valid_path(path)
         && !path.contains('@')
-        && matches!(
+        && (matches!(
             path.rsplit('.').next(),
             Some("tsx" | "jsx" | "js" | "ts" | "css" | "vue" | "html" | "htm" | "svg" | "mjs")
-        )
+        ) || path.starts_with("src/")
+            && matches!(path.rsplit('.').next(), Some("json" | "md" | "txt" | "csv")))
 }
 
 fn check_size(bytes: usize, count: usize) -> Result<()> {

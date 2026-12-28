@@ -1,4 +1,4 @@
-use crate::{Change, Draft, Edit, Imports, Unit, compile};
+use crate::{Change, Draft, Edit, Imports, Unit, compiler::compile_for, resources};
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc};
@@ -65,6 +65,8 @@ pub struct Graph {
     cache: BTreeMap<String, Arc<Unit>>,
     single: Option<String>,
     aliases: Arc<BTreeMap<String, String>>,
+    partial: bool,
+    media: Arc<BTreeMap<String, (&'static str, Arc<String>)>>,
     public: Arc<std::collections::BTreeSet<String>>,
 }
 
@@ -96,8 +98,19 @@ impl Graph {
             cache: BTreeMap::new(),
             single: None,
             aliases: Arc::default(),
+            partial: false,
+            media: Arc::default(),
             public: Arc::default(),
         }
+    }
+
+    /// A graph loaded on demand cannot enumerate all glob matches.
+    pub fn imports_only(&mut self) {
+        self.partial = true;
+    }
+
+    pub fn add_media(&mut self, name: String, mime: &'static str, data: Arc<String>) {
+        Arc::make_mut(&mut self.media).insert(name, (mime, data));
     }
 
     pub fn configure(
@@ -236,7 +249,7 @@ impl Graph {
             "/index.js",
         ] {
             let key = format!("{base}{suffix}");
-            if self.draft.contains(&key) || load(self, &key)? {
+            if self.draft.contains(&key) || self.media.contains_key(&key) || load(self, &key)? {
                 return Ok(key);
             }
         }
@@ -248,54 +261,63 @@ impl Graph {
         path: &str,
         sfc: &mut impl FnMut(&str, &str) -> Result<Sfc>,
     ) -> Result<Arc<Unit>> {
-        Ok(if let Some(unit) = self.cached(path) {
-            Arc::clone(unit)
-        } else {
-            let Some(text) = self.draft.text(path) else {
-                bail!("missing {path}")
-            };
-            let mut unit = if path.ends_with(".vue") {
-                let Sfc { code, css } = sfc(path, &text)?;
-                Unit {
-                    css,
-                    ..compile(path, &code)?
-                }
-            } else if path.ends_with(".svg") {
-                // The same self-contained asset works in the live graph and offline builds.
-                let svg = serde_json::to_string(text.as_ref())?;
-                Unit {
-                    code: format!(
-                        "exports.__esModule=true;exports.default='data:image/svg+xml;charset=utf-8,'+encodeURIComponent({svg});"
-                    ),
-                    ..Unit::default()
-                }
-            } else if path.ends_with(".module.css") {
-                crate::css_module::compile(path, &text).unwrap_or_else(|| Unit {
-                    vite: true,
-                    ..Unit::default()
-                })
-            } else if path.ends_with(".css") {
-                Unit {
-                    css: text.into_owned(),
-                    ..Unit::default()
-                }
-            } else if let Some(unit) = self.shared.get(path)
-                && let Some(original) = self.draft.template_text(path)
-                && let Some(updated) = unit.relabel(original, &text)
-            {
-                updated
+        Ok(
+            if let Some(unit) = self.cached(path).filter(|u| !u.contextual) {
+                Arc::clone(unit)
             } else {
-                compile(path, &text)?
-            };
-            if let Some(base) = self.shared.get(path)
-                && base.tokens == unit.tokens
-            {
-                unit.tokens = Arc::clone(&base.tokens);
-            }
-            let unit = Arc::new(unit);
-            self.cache.insert(path.to_owned(), Arc::clone(&unit));
-            unit
-        })
+                let Some(text) = self.draft.text(path) else {
+                    bail!("missing {path}")
+                };
+                let compile = |name: &str, code: &str| {
+                    compile_for(
+                        name,
+                        code,
+                        (code.contains("import.meta") && !(self.partial && code.contains("glob")))
+                            .then_some(&self.draft),
+                    )
+                };
+                let mut unit = if path.ends_with(".json") {
+                    resources::data(&text)?
+                } else if path.ends_with(".vue") {
+                    let Sfc { code, css } = sfc(path, &text)?;
+                    Unit {
+                        css,
+                        ..compile(path, &code)?
+                    }
+                } else if path.ends_with(".svg") {
+                    // The same self-contained asset works in the live graph and offline builds.
+                    let svg = serde_json::to_string(text.as_ref())?;
+                    Unit {
+                        code: format!(
+                            "exports.__esModule=true;exports.default='data:image/svg+xml;charset=utf-8,'+encodeURIComponent({svg});"
+                        ),
+                        ..Unit::default()
+                    }
+                } else if path.ends_with(".module.css") {
+                    crate::css_module::compile(path, &text).unwrap_or_else(|| Unit {
+                        vite: true,
+                        ..Unit::default()
+                    })
+                } else if path.ends_with(".css") {
+                    resources::stylesheet(&text)
+                } else if let Some(unit) = self.shared.get(path)
+                    && let Some(original) = self.draft.template_text(path)
+                    && let Some(updated) = unit.relabel(original, &text)
+                {
+                    updated
+                } else {
+                    compile(path, &text)?
+                };
+                if let Some(base) = self.shared.get(path)
+                    && base.tokens == unit.tokens
+                {
+                    unit.tokens = Arc::clone(&base.tokens);
+                }
+                let unit = Arc::new(unit);
+                self.cache.insert(path.to_owned(), Arc::clone(&unit));
+                unit
+            },
+        )
     }
 
     // A single existing module with unchanged imports and CSS cannot alter
@@ -309,9 +331,13 @@ impl Graph {
             && base.checked_add(1) == Some(self.draft.revision)
             && let Some(path) = self.single.take()
             && let Some(old) = prev.modules.get(&path)
+            && !prev
+                .modules
+                .keys()
+                .any(|key| key.split_once('?').is_some_and(|(id, _)| id == path))
         {
             let new = self.unit(&path, &mut sfc)?;
-            if old.imports == new.imports && old.css == new.css {
+            if old.imports == new.imports && old.css == new.css && old.styles == new.styles {
                 let mut modules = prev.modules.clone();
                 modules.insert(path, new);
                 return Ok(Snapshot {
@@ -339,16 +365,15 @@ impl Graph {
         let mut modules = BTreeMap::new();
         let mut links = BTreeMap::<String, BTreeMap<String, String>>::new();
         let mut packages = Imports::new();
-        let mut css = String::new();
+        let mut styles = Vec::new();
         let mut pending = vec![self.entry.to_owned()];
         while let Some(path) = pending.pop() {
             if modules.contains_key(&path) {
                 continue;
             }
             let unit = self.unit(&path, &mut sfc)?;
-            if !unit.css.is_empty() {
-                css.push_str(&unit.css);
-                css.push('\n');
+            if !unit.css.is_empty() || !unit.styles.is_empty() {
+                styles.push(path.clone());
             }
             for (spec, names) in &unit.imports {
                 let alias = self.alias(spec);
@@ -368,8 +393,41 @@ impl Graph {
                         .insert(spec.clone(), spec.clone());
                 } else if alias.is_some() || spec.starts_with(['.', '/']) || spec.starts_with("@/")
                 {
-                    let target =
-                        self.resolve(&path, alias.as_deref().unwrap_or(spec), &mut load)?;
+                    let source = alias.as_deref().unwrap_or(spec);
+                    let (file, query) = source
+                        .split_once('?')
+                        .map_or((source, None), |(f, q)| (f, Some(q)));
+                    let target = self.resolve(&path, file, &mut load)?;
+                    if let Some((mime, data)) = self.media.get(&target) {
+                        let id = format!("{target}?{}", query.unwrap_or("url"));
+                        if !modules.contains_key(&id) {
+                            modules
+                                .insert(id.clone(), Arc::new(resources::media(mime, data, query)?));
+                        }
+                        links
+                            .entry(path.clone())
+                            .or_default()
+                            .insert(spec.clone(), id);
+                        continue;
+                    }
+                    if let Some(kind) = query {
+                        let id = format!("{target}?{kind}");
+                        if !modules.contains_key(&id) {
+                            let text = self
+                                .draft
+                                .text(&target)
+                                .ok_or_else(|| anyhow::anyhow!("missing {target}"))?;
+                            modules.insert(
+                                id.clone(),
+                                Arc::new(resources::query(&target, &text, kind)?),
+                            );
+                        }
+                        links
+                            .entry(path.clone())
+                            .or_default()
+                            .insert(spec.clone(), id);
+                        continue;
+                    }
                     links
                         .entry(path.to_owned())
                         .or_default()
@@ -400,6 +458,7 @@ impl Graph {
                 packages.entry(dep.into()).or_default().insert(name.into());
             }
         }
+        let css = resources::styles(styles, &modules, &links)?;
         self.cache.retain(|key, _| modules.contains_key(key));
         Ok(Snapshot {
             modules,

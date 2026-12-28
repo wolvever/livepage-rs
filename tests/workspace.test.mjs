@@ -98,6 +98,8 @@ for(const [entry,source] of [
   const page=await browser.newPage();
   await page.goto(app.previewUrl);
   await page.getByText('B',{exact:true}).waitFor({timeout:5000});
+  // The cached DOM can paint before the viewer socket connects.
+  await until(async()=> (await rpc(app,'preview')).clients===1);
   const selector='main button:nth-child(2)';
   const located=await rpc(app,'editor/actions',{base:0,action:'locate',selector});
   assert.equal(located.error,undefined);

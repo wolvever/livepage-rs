@@ -52,7 +52,7 @@ The design takes short references from [agent-browser](https://github.com/vercel
 
 The [100-app comparison](../bench/compat/README.md) checks 50 React and 50 Vue applications against stock Vite. Each application reads and writes data through a Node service. See [results by app](../bench/compat/results.csv) for the actual engines before and after each edit.
 
-A successful Rust entry can include a fallback to project Vite. LivePage checks the project configuration when it opens the workspace. It uses Vite for aliases declared in Vite configuration, inline transform hooks, Vite constants, and CSS imports or PostCSS configuration that require project processing. A prepared page can open immediately in these projects. If the edit needs a script transform, LivePage starts project Vite to preserve its behavior. Use `dev --vite` for custom tooling that automatic detection cannot identify.
+A successful Rust entry can include a fallback to project Vite. LivePage checks the project configuration when it opens the workspace. It uses Vite for aliases declared in Vite configuration, inline transform hooks, Vite constants, and styles that need project processing. The Rust engine resolves basic relative CSS imports, JSON, raw text, local media, self-contained workers and simple glob imports directly. A prepared page can open immediately in these projects. If the edit needs a script transform, LivePage starts project Vite to preserve its behavior. Use `dev --vite` for custom tooling that automatic detection cannot identify.
 
 ## Browser comparison
 
