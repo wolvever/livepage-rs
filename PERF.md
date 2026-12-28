@@ -42,6 +42,12 @@ The launch clock starts before `dev --template STARTER NEW_DIR --vite -d`. URL t
 
 The tests set `LIVEPAGE_VITE_WARM=0` and `LIVEPAGE_BROWSER_WARM=1`. Two LivePage workers, V8 old space 512 MiB, semi-space 4 MiB. The runs kept all samples. No sleeps, separate builds or test suites ran during measurement. The host was busy. Its one-minute load averages were 24.59, 41.05 and 33.08 at the start, between groups and at the end. Percentiles use nearest rank. CPU sums the latest observed user and system CPU times per process. Peak memory is the largest simultaneous sum of macOS physical footprints. Sampling every 200 ms after the command returned covered LivePage and its children, including Chrome. Sampling can miss short-lived processes. It excludes Codex and separate CLI processes. The rewrite resource row covers all three edits. The other rows cover one first edit each.
 
+### Follow-up trace
+
+The final change kept Vite's CSS defaults in projects without global styles. After rebuilding, all 576 starter assets and all 568 finished-app assets matched the benchmark versions byte for byte. Three extra checks used the new binary. They are separate from the distributions above.
+
+One profiled rewrite took 691 ms, including 303 ms for the direct writes. The watcher delivered three revisions. Server rendering took 0.10, 0.08 and 11.44 ms. Full journal sync took 30.79, 118.16 and 53.15 ms. These operations can overlap the writes. A single sync exceeded the entire target. The two other first edits took 51 ms for CSS and 185 ms for the new import.
+
 ### One durable batch against a shared cache
 
 A separate 20-run test opened a fresh daemon, Chrome profile and private store with `serve STARTER --cache FILE.lp`. After the sample page check, one `POST /v2/editor/draft` sent the same four sources as `changes` with `base: 0`. The next `POST /v2/preview` checked the caption and saved revision 1. All 20 passed. This uses a private SQLite overlay with FULL sync. It avoids creating a checkout and running the CLI for each check. Agents that require physical source files should use the checkout results above.

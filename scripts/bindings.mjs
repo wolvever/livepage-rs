@@ -167,6 +167,9 @@ export function bindings(root,files,project,automatic=true){
   for(const [name,min] of [['vue',3],['react',18]]){
     try{if(parseInt(project(name+'/package.json').version)>=min)supported.add(name)}catch{}
   }
+  // Keep the source markers only for React previews with global styles.
+  const globalStyles=imports&&supported.has('react')&&Object.keys(files).some(
+    path=>path.startsWith('src/')&&path.endsWith('.css')&&!path.endsWith('.module.css'));
   function transform(src,id){
     const vue=id.endsWith('.vue');
     if(!(vue||/\.[jt]sx$/.test(id))||!supported.has(vue?'vue':'react')||src.length>131072
@@ -209,7 +212,7 @@ export function bindings(root,files,project,automatic=true){
     // project settings and leave deployment builds alone.
     config({build={}}){
       return {build:{
-        ...(imports&&supported.has('react')&&build.cssMinify==null?{cssMinify:false}:{}),
+        ...(globalStyles&&build.cssMinify==null?{cssMinify:false}:{}),
         ...(build.target==null?{target:'es2022'}:{}),
         ...(build.modulePreload==null?{modulePreload:{polyfill:false}}:{})
       }};
@@ -217,7 +220,7 @@ export function bindings(root,files,project,automatic=true){
     configResolved(config){if(supported.has('react'))imports?.configure(config)},
     generateBundle(){imports?.emit(this)},
     transform(code,id){
-      if(!imports||!supported.has('react')||!id.endsWith('.css')||id.endsWith('.module.css'))return;
+      if(!globalStyles||!id.endsWith('.css')||id.endsWith('.module.css'))return;
       const name=relative(root,id).replaceAll('\\','/');
       if(!name.startsWith('src/')||files[name]!==code||code.length>131072||/@(?:import|charset|tailwind|apply|layer)|url\(/i.test(code))return;
       const mark='/*lp-'+createHash('sha256').update(name).digest('hex')+'*/';

@@ -808,6 +808,9 @@ test('prepared browser defaults preserve explicit project targets and preload op
   assert.deepEqual(config({}).build,{target:'es2022',modulePreload:{polyfill:false}});
   assert.deepEqual(config({build:{target:'esnext',modulePreload:false}}).build,{});
   assert.deepEqual(config({build:{modulePreload:{polyfill:true}}}).build,{target:'es2022'});
+  const css=bindings('/app',{'src/app.css':'body { color: red }'},()=>({version:'19.0.0'}));
+  assert.equal(css.config({}).build.cssMinify,false);
+  assert.equal(css.config({build:{cssMinify:'lightningcss'}}).build.cssMinify,undefined);
 });
 
 test('prepared React leaves erased imports unused before project transforms',async()=>{
