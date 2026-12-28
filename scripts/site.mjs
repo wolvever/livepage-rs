@@ -90,7 +90,9 @@ export async function buildSite(files,base='./',preset=false,binary=[],preview=f
       ...(preset?{configFile:false,resolve:{alias:{'@':resolve('src')}}}:{}),
       build:{
         ...(preset?{target:'es2022',...(input.length>1?{rollupOptions:{input}}:{})}:{}),
-        write:false,copyPublicDir:false,assetsInlineLimit:()=>true
+        // Let the project and Vite decide which preview assets to inline.
+        // A large optional image should not delay parsing the entry script.
+        write:false,copyPublicDir:false,...(preview?{}:{assetsInlineLimit:()=>true})
       },
       plugins:preset?webPreset(project,files):preview?[(await import('./bindings.mjs')).bindings(root,files,project)]:[],
     };

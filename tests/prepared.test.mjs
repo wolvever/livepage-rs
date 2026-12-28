@@ -55,16 +55,15 @@ test('each pinned project has a concrete visibility check',()=>{
 
 test('prepared page starts without Node and rejects changed source, lock and corrupted cache',async t=>{
   const {app,file}=await fixture(t);
-  run(['serve',app,'--prepare','--vite']);
-  const reused=run(['serve',app,'--prepare','--vite'],{env:{...env,PATH:''}});
-  assert.equal(reused.compiled,0);
-  assert(reused.reused>0);
-  assert.throws(()=>run(['serve',app,'--prepare','--vite','--refresh'],{env:{...env,PATH:''}}));
+  run(['cache',app,'--vite']);
+  const reused=run(['cache',app,'--vite'],{env:{...env,PATH:''}});
+  assert.equal(reused.hit,true);
+  assert.throws(()=>run(['cache',app,'--vite','--refresh'],{env:{...env,PATH:''}}));
   const launchNoNode=()=>launch(app,['--vite'],{PATH:''});
   const cached=await launchNoNode();
   try {assert.equal((await fetch(new URL('/site/',cached.url))).status,200)}
   finally{await cached.stop()}
-  for(const path of [file,join(app,'package-lock.json'),join(app,'.livepage-cache/vite-page')]){
+  for(const path of [file,join(app,'package-lock.json'),reused.path]){
     const bytes=await readFile(path);
     await writeFile(path,'changed');
     await assert.rejects(launchNoNode);
@@ -72,18 +71,24 @@ test('prepared page starts without Node and rejects changed source, lock and cor
   }
 });
 
-test('prepare prints the location of a layer or snapshot before its statistics',async t=>{
+test('a single cache command populates one reusable file and rejects a redirected parent',async t=>{
   const {app,layer}=await fixture(t);
-  for(const [flag,path] of [['--layer',layer],['--snapshot',layer+'.lp']]){
-    const output=execFileSync(bin,['serve',app,'--prepare',flag,path],{env,encoding:'utf8'});
-    assert.equal(output.split('\n')[0],path);
-    assert.match(output,/compiled, .* reused/);
-  }
+  const local=join(app,'.livepage');
+  await mkdir(layer);
+  await symlink(layer,local,'dir');
+  assert.throws(()=>run(['cache',app],{stdio:'pipe'}),e=>/symlink/.test(JSON.parse(e.stdout).error));
+  await rm(local);
+  const first=run(['cache',app]);
+  assert.equal(first.path,join(local,'cache',first.digest+'.lp'));
+  const again=run(['cache',app],{env:{...env,PATH:''}});
+  assert.equal(again.hit,true);
+  assert.equal(again.path,first.path);
+  await assert.rejects(stat(join(local,'cache','vite-page')),{code:'ENOENT'});
 });
 
 test('a private layer leaves unchanged files alone and switches the first page to live Vite on edit',async t=>{
   const {app,layer,mount,file}=await fixture(t);
-  run(['serve',app,'--prepare','--vite','--layer',layer]);
+  run(['cache',app,'--vite','--layer',layer]);
   // A disposable copy exercises the mounted directory contract without privileges.
   await cp(layer,mount,{recursive:true});
   const original=(await stat(join(mount,'index.html'))).mtimeMs;
@@ -128,9 +133,9 @@ test('foreground project scripts use the mounted checkout directly',async t=>{
 
 test('the shared Vite page remains immutable when two workspace workers diverge',async t=>{
   const {app}=await fixture(t);
-  run(['serve',app,'--prepare','--vite']);
+  run(['cache',app,'--vite']);
   const {rpc}=await import('./http.mjs');
-  const child=spawn(bin,['serve',app,'--template','--vite'],{
+  const child=spawn(bin,['serve',app,'--pool','--vite'],{
     env:{...env,LIVEPAGE_MAX_FRAMEWORKS:'1',LIVEPAGE_STORE:join(app,'.livepage-store')},
     stdio:['ignore','pipe','inherit']});
   t.after(()=>child.kill());
@@ -175,7 +180,7 @@ test('Vite preserves binary assets and manifests in the prepared site and releas
       this.emitFile({type:'asset',fileName:'site.webmanifest',source:'{}'});
     }
   }]}`);
-  run(['serve',app,'--prepare','--vite']);
+  run(['cache',app,'--vite']);
   const result=run(['build',app,'--vite']);
   assert(result.output);
   const expected=Buffer.from([0,255,1,254]);
@@ -245,7 +250,7 @@ test('a history router without a base starts at / in both prepared and live Vite
   await writeFile(file,`import {createWebHistory} from './history';
     document.querySelector('h1').textContent=createWebHistory();`);
   await writeFile(join(app,'src/history.ts'),'export function createWebHistory(){return location.pathname}');
-  run(['serve',app,'--prepare','--vite']);
+  run(['cache',app,'--vite']);
   const worker=await launch(app,['--vite']);
   t.after(worker.stop);
   const browser=await chromium.launch({channel:'chrome'});
@@ -278,8 +283,8 @@ test('stopping a dev process group removes the private Vite tree',{skip:process.
 
 test('prepared releases survive process restart and invalidate on an equal length edit',async t=>{
   const {app,file}=await fixture(t);
-  run(['serve',app,'--prepare','--vite']);
-  assert((await stat(join(app,'.livepage-cache/.sources'))).size>0);
+  run(['cache',app,'--vite']);
+  assert((await stat(join(app,'.livepage/cache/.sources'))).size>0);
   const build=()=>run(['build',app,'--vite','--outDir','second'],{env:{...env,PATH:''}});
   run(['build',app,'--vite']);
   build();
@@ -289,7 +294,7 @@ test('prepared releases survive process restart and invalidate on an equal lengt
   await rm(join(app,'second'),{recursive:true});
   await writeFile(file,'document.querySelector("h1").textContent="Change"');
   assert.throws(build);
-  await writeFile(join(app,'.livepage-cache/.sources'),'damaged');
+  await writeFile(join(app,'.livepage/cache/.sources'),'damaged');
   run(['build',app,'--vite','--outDir','second']);
   assert.notEqual(await doc('dist'),await doc('second'));
 });
@@ -302,7 +307,7 @@ test('a static React child update executes in a prepared Vite chunk without Node
   const file=join(app,'src/main.jsx');
   await writeFile(file,source);
   await writeFile(join(app,'vite.config.mjs'),"export default {esbuild:{jsx:'automatic'}}");
-  run(['serve',app,'--prepare','--vite']);
+  run(['cache',app,'--vite']);
   const s=await launch(app,['--vite'],{PATH:''});
   t.after(s.stop);
   const chrome=await chromium.launch({channel:'chrome'});
@@ -345,8 +350,8 @@ test('editing workspaces start with live Vite, preserve the iframe and reset pri
   const {rpc,request}=await import('./http.mjs');
   const source=text=>'document.querySelector("h1").textContent="'+text+'"; if(import.meta.hot)import.meta.hot.accept()';
   await writeFile(file,source('Before'));
-  run(['serve',app,'--prepare','--vite']);
-  const child=spawn(bin,['serve',app,'--template','--vite'],{
+  run(['cache',app,'--vite']);
+  const child=spawn(bin,['serve',app,'--pool','--vite'],{
     env:{...env,LIVEPAGE_MAX_FRAMEWORKS:'1',LIVEPAGE_STORE:join(app,'.livepage-store')},
     stdio:['ignore','pipe','inherit']});
   t.after(()=>child.kill());
@@ -383,9 +388,9 @@ test('a clean lease reuses the graph, restores modules and detaches the old brow
   const {app,file}=await fixture(t);
   const {rpc,request}=await import('./http.mjs');
   const original=await readFile(file,'utf8');
-  const prep=run(['serve',app,'--prepare']);
+  const prep=run(['cache',app]);
   assert.equal(prep.vendor,'vite');
-  const child=spawn(bin,['serve',app,'--template'],{
+  const child=spawn(bin,['serve',app,'--pool'],{
     env:{...env,LIVEPAGE_PROFILE:'1',LIVEPAGE_MAX_FRAMEWORKS:'1',LIVEPAGE_STORE:join(app,'.livepage-store')},
     stdio:['ignore','pipe','pipe']});
   t.after(()=>child.kill());
@@ -427,10 +432,10 @@ test('cache builds once outside the checkout and retains independent revisions',
   const offline={env:{...env,PATH:''}};
   assert.deepEqual(run(args,offline),{...first,hit:true});
   assert.equal((await stat(first.path)).ino,before.ino);
-  await assert.rejects(stat(join(app,'.livepage-cache')),{code:'ENOENT'});
+  await assert.rejects(stat(join(app,'.livepage/cache')),{code:'ENOENT'});
   const text=execFileSync(bin,args,{...offline,encoding:'utf8'});
   assert.equal(text.split('\n')[0],first.path);
-  assert.ok(text.includes('livepage serve '+app+' --template --snapshot '+first.path));
+  assert.ok(text.includes('livepage serve '+app+' --workspace --cache '+first.path));
   const source=await readFile(file,'utf8');
   await writeFile(file,source.replace('Before','Edited'));
   const next=run(args);
@@ -445,14 +450,14 @@ test('cache builds once outside the checkout and retains independent revisions',
 
 test('cache reuses the prepared page, respects input changes and reports write errors',async t=>{
   const {app,layer,file}=await fixture(t);
-  run(['serve',app,'--prepare','--vite']);
-  const opts={env:{...env,LIVEPAGE_SNAPSHOT_CACHE:'',PATH:''},stdio:'pipe'};
+  run(['cache',app,'--vite']);
+  const opts={env:{...env,LIVEPAGE_CACHE_DIR:'',PATH:''},stdio:'pipe'};
   const args=['cache',app];
   const {path,digest}=run(args,opts);
-  assert.equal(path,join(app,'.livepage-cache',digest+'.lp'));
+  assert.equal(path,join(app,'.livepage/cache',digest+'.lp'));
   assert.equal(run(args,opts).hit,true);
-  await symlink(join(app,'.livepage-cache'),layer,'dir');
-  assert.throws(()=>run([...args,'--outDir',layer],opts),e=>/symlinked snapshot cache/.test(JSON.parse(e.stdout).error));
+  await symlink(join(app,'.livepage/cache'),layer,'dir');
+  assert.throws(()=>run([...args,'--outDir',layer],opts),e=>/symlinked cache directory/.test(JSON.parse(e.stdout).error));
   assert.throws(()=>run([...args,'--outDir',file],opts),e=>e.status===1);
   // With no Node available, a stale build cannot be replaced.
   assert.throws(()=>run(args,{...opts,env:{...opts.env,VITE_TEST_NEW:'1'}}),e=>e.status===1);
@@ -462,22 +467,21 @@ test('cache reuses the prepared page, respects input changes and reports write e
 
 test('cache prefetch verifies the pin and lockfile, repairs damage and runs offline',async t=>{
   const {app,layer,mount}=await fixture(t);
-  const pack=layer+'.lp';
-  const {digest}=run(['serve',app,'--prepare','--snapshot',pack]);
+  const {path:pack,digest}=run(['cache',app,'--outDir',layer]);
   const bytes=await readFile(pack);
-  const args=['cache',app,'--snapshot',pack];
-  const settings={...env,PATH:'',LIVEPAGE_SNAPSHOT_CACHE:mount,LIVEPAGE_SNAPSHOT_DIGEST:digest};
+  const args=['cache',app,'--from',pack];
+  const settings={...env,PATH:'',LIVEPAGE_CACHE_DIR:mount,LIVEPAGE_CACHE_DIGEST:digest};
   const opts={env:settings,stdio:'pipe',timeout:5000};
   const rejects=re=>e=>e.status===1&&re.test(JSON.parse(e.stdout).error);
   const local=join(mount,digest+'.lp');
-  assert.throws(()=>run(args,{...opts,env:{...settings,LIVEPAGE_SNAPSHOT_DIGEST:'0'.repeat(64)}}),rejects(/unexpected snapshot digest/));
+  assert.throws(()=>run(args,{...opts,env:{...settings,LIVEPAGE_CACHE_DIGEST:'0'.repeat(64)}}),rejects(/unexpected cache digest/));
   const lock=join(app,'package-lock.json');
   await writeFile(lock,'changed');
   assert.throws(()=>run(args,opts),rejects(/lockfile mismatch/));
   await assert.rejects(stat(local),{code:'ENOENT'});
   await writeFile(lock,'{}');
   await rm(join(app,'src'),{recursive:true});
-  const stream=['cache',app,'--snapshot','-'];
+  const stream=['cache',app,'--from','-'];
   assert.throws(()=>run(stream,{...opts,input:bytes.subarray(0,-1)}),rejects(/damaged/));
   const result=run(stream,{...opts,input:bytes});
   assert.deepEqual(result,{hit:false,path:local,digest,bytes:bytes.length});
@@ -486,7 +490,7 @@ test('cache prefetch verifies the pin and lockfile, repairs damage and runs offl
   assert.deepEqual(await readFile(local),bytes);
   await rm(pack);
   assert.deepEqual(run(args,opts),{...result,hit:true});
-  const child=spawn(bin,['serve',app,'--template','--snapshot',local,'--json'],{
+  const child=spawn(bin,['serve',app,'--pool','--cache',local,'--json'],{
     env:{...env,PATH:'',LIVEPAGE_STORE:join(app,'.livepage-store')},stdio:['ignore','pipe','inherit']});
   t.after(()=>child.kill());
   const admin=JSON.parse((await once(child.stdout,'data',{signal:AbortSignal.timeout(5000)}))[0]);
@@ -495,25 +499,24 @@ test('cache prefetch verifies the pin and lockfile, repairs damage and runs offl
   assert.match(await (await fetch(workspace.url+'site/')).text(),/assets/);
 });
 
-test('one immutable snapshot starts a pool without the checkout, rejects damage and isolates edits',async t=>{
+test('one immutable cache file starts a pool without the checkout, rejects damage and isolates edits',async t=>{
   const {app}=await fixture(t);
   const {rpc,request}=await import('./http.mjs');
-  const pack=join(app,'base.lp');
-  const args=['serve',app,'--prepare','--snapshot',pack];
-  const result=run(args);
+  const args=['cache',app];
+  const result=run(args),pack=result.path;
   assert.match(result.digest,/^[a-f0-9]{64}$/);
   const rejects=expected=>error=>error.status===1&&expected.test(JSON.parse(error.stdout).error);
-  assert.throws(()=>run(args),rejects(/new snapshot file/));
+  assert.equal(run(args).hit,true);
   const bytes=await readFile(pack);
   await rm(join(app,'src'),{recursive:true});
   await rm(join(app,'index.html'));
   await rm(join(app,'vite.config.mjs'));
-  const serve=['serve',app,'--template','--snapshot','-'];
+  const serve=['serve',app,'--pool','--cache','-'];
   const opts={env:{...env,LIVEPAGE_STORE:join(app,'.livepage-store')},stdio:'pipe',timeout:8000};
-  assert.throws(()=>run(serve,{...opts,input:bytes.subarray(0,-1)}),rejects(/damaged or oversized snapshot/));
-  assert.throws(()=>run(serve,{...opts,input:bytes,env:{...opts.env,VITE_TEST_NEW:'1'}}),rejects(/snapshot environment/));
-  assert.throws(()=>run(serve,{...opts,input:bytes,env:{...opts.env,LIVEPAGE_SNAPSHOT_DIGEST:'0'.repeat(64)}}),rejects(/unexpected snapshot digest/));
-  const child=spawn(bin,serve,{env:{...opts.env,LIVEPAGE_SNAPSHOT_DIGEST:result.digest},stdio:['pipe','pipe','inherit']});
+  assert.throws(()=>run(serve,{...opts,input:bytes.subarray(0,-1)}),rejects(/damaged or oversized cache/));
+  assert.throws(()=>run(serve,{...opts,input:bytes,env:{...opts.env,VITE_TEST_NEW:'1'}}),rejects(/cache environment/));
+  assert.throws(()=>run(serve,{...opts,input:bytes,env:{...opts.env,LIVEPAGE_CACHE_DIGEST:'0'.repeat(64)}}),rejects(/unexpected cache digest/));
+  const child=spawn(bin,serve,{env:{...opts.env,LIVEPAGE_CACHE_DIGEST:result.digest},stdio:['pipe','pipe','inherit']});
   t.after(()=>child.kill());
   child.stdin.end(bytes);
   const admin=JSON.parse((await once(child.stdout,'data',{signal:AbortSignal.timeout(12000)}))[0]);
@@ -528,12 +531,12 @@ test('one immutable snapshot starts a pool without the checkout, rejects damage 
   assert.deepEqual(await readFile(pack),bytes);
 });
 
-test('pinned snapshot survives a missing mount and repairs a corrupt local copy',async t=>{
+test('pinned cache file survives a missing mount and repairs a corrupt local copy',async t=>{
   const {app}=await fixture(t);
-  const pack=join(app,'base.lp'),cache=join(app,'..','local');
-  const {digest}=run(['serve',app,'--prepare','--snapshot',pack]);
-  const settings={...env,LIVEPAGE_SNAPSHOT_DIGEST:digest,LIVEPAGE_SNAPSHOT_CACHE:cache};
-  const args=['serve',app,'--template','--snapshot',pack,'--json'];
+  const cache=join(app,'..','local');
+  const {path:pack,digest}=run(['cache',app]);
+  const settings={...env,LIVEPAGE_CACHE_DIGEST:digest,LIVEPAGE_CACHE_DIR:cache};
+  const args=['serve',app,'--pool','--cache',pack,'--json'];
   async function open(){
     const child=spawn(bin,args,{env:settings,stdio:['ignore','pipe','pipe']});
     const done=once(child,'exit');
@@ -550,7 +553,7 @@ test('pinned snapshot survives a missing mount and repairs a corrupt local copy'
   assert.deepEqual(await readFile(local),await readFile(pack));
   await rm(pack);
   await open();
-  const miss={...settings,LIVEPAGE_SNAPSHOT_DIGEST:'0'.repeat(64)};
+  const miss={...settings,LIVEPAGE_CACHE_DIGEST:'0'.repeat(64)};
   assert.throws(()=>run(args.slice(0,-1),{env:miss,timeout:3000}),e=>e.status===1);
 });
 
@@ -558,8 +561,8 @@ test('overlapping Vite leases see only their own edits',async t=>{
   const {app,file}=await fixture(t);
   const {rpc}=await import('./http.mjs');
   await writeFile(join(app,'package.json'),JSON.stringify({type:'module',scripts:{dev:'echo disabled'}}));
-  assert.equal(run(['serve',app,'--prepare']).vendor,'vite');
-  const child=spawn(bin,['serve',app,'--template'],{
+  assert.equal(run(['cache',app]).vendor,'vite');
+  const child=spawn(bin,['serve',app,'--pool'],{
     env:{...env,LIVEPAGE_MAX_FRAMEWORKS:'2',LIVEPAGE_STORE:join(app,'.livepage-store')},
     stdio:['ignore','pipe','inherit']});
   t.after(()=>child.kill());
@@ -583,7 +586,7 @@ for(const vue of [false,true])test('prepared '+(vue?'Vue':'React')+' evaluates e
   await writeFile(join(app,'index.html'),'<div id="root"></div><script type="module" src="/src/main.'+(vue?'ts':'jsx')+'"></script>');
   await writeFile(file,original);
   await writeFile(join(app,'vite.config.mjs'),vue?"import vue from '@vitejs/plugin-vue';export default {plugins:[vue()]}":"export default {esbuild:{jsx:'automatic'}}");
-  run(['serve',app,'--prepare','--vite']);
+  run(['cache',app,'--vite']);
   const s=await launch(app,['--vite'],{PATH:''});
   t.after(s.stop);
   const chrome=await chromium.launch({channel:'chrome'});
@@ -605,12 +608,12 @@ for(const vue of [false,true])test('prepared '+(vue?'Vue':'React')+' evaluates e
 test('a packed pool reads large public objects on demand and verifies bytes before caching',async t=>{
   const {app}=await fixture(t);
   const {rpc}=await import('./http.mjs');
-  const pack=join(app,'base.lp'),objects=join(app,'..','objects');
+  const objects=join(app,'..','objects');
   const payload=Buffer.alloc(350000,203);
   await mkdir(join(app,'public'));
   await writeFile(join(app,'public/clip.mp4'),payload);
   const settings={...env,LIVEPAGE_OBJECTS:objects,LIVEPAGE_STORE:join(app,'.livepage-store')};
-  const result=run(['serve',app,'--prepare','--snapshot',pack],{env:settings});
+  const result=run(['cache',app],{env:settings}),pack=result.path;
   assert.equal(result.objects,1);
   assert(result.bytes<payload.length);
   const {readdir}=await import('node:fs/promises');
@@ -618,7 +621,7 @@ test('a packed pool reads large public objects on demand and verifies bytes befo
   assert.match(id,/^[0-9a-f]{64}$/);
   const object=join(objects,id);
   await writeFile(object,Buffer.alloc(payload.length));
-  const child=spawn(bin,['serve',app,'--template','--snapshot',pack],{env:settings,stdio:['ignore','pipe','inherit']});
+  const child=spawn(bin,['serve',app,'--pool','--cache',pack],{env:settings,stdio:['ignore','pipe','inherit']});
   t.after(()=>child.kill());
   const admin=JSON.parse((await once(child.stdout,'data',{signal:AbortSignal.timeout(12000)}))[0]);
   const a=await rpc(admin,'workspaces',{});
@@ -685,6 +688,26 @@ test('bundled Vite loads dynamic imports through the workspace origin',async t=>
   assert.equal(await probe.text(),'forwarded');
 });
 
+test('a discarded Vite graph releases its workspace even when shutdown hangs',async t=>{
+  const {app}=await fixture(t);
+  const child=spawn(process.execPath,[resolve('scripts/vite-dev.mjs'),'--worker'],{cwd:app,env});
+  t.after(()=>child.kill());
+  const exit=once(child,'exit');
+  const files={'index.html':'<h1>App</h1>','vite.config.mjs':`export default {
+    plugins:[{name:'blocked-close',configureServer(server){server.close=()=>new Promise(()=>{})}}]
+  }`};
+  async function send(message,timeout){
+    child.stdin.write(JSON.stringify(message)+'\n');
+    const [data]=await once(child.stdout,'data',{signal:AbortSignal.timeout(timeout)});
+    return JSON.parse(data);
+  }
+  assert.ok((await send({files,private:true},15000)).output);
+  const result=await send({reset:true,changes:{'src/new.ts':null}},3000);
+  assert.match(result.error,/fresh workspace/);
+  const timer=setTimeout(()=>child.kill(),3000);
+  try{assert.deepEqual(await exit,[1,null])}finally{clearTimeout(timer)}
+});
+
 test('a failed Vite startup releases the worker even when project timers survive',async t=>{
   const {app}=await fixture(t);
   const child=spawn(process.execPath,[resolve('scripts/vite-dev.mjs'),'--worker'],{cwd:app,env});
@@ -720,8 +743,8 @@ for(const vue of [false,true])test('prepared '+(vue?'Vue':'React')+' applies a l
     "import {createRoot} from 'react-dom/client';import App from './App.jsx';createRoot(document.getElementById('root')).render(<App />)");
   await writeFile(join(app,'index.html'),'<div id="root"></div><script type="module" src="/src/main.jsx"></script>');
   await writeFile(join(app,'vite.config.mjs'),vue?"import vue from '@vitejs/plugin-vue';export default {plugins:[vue()]}":"export default {esbuild:{jsx:'automatic'}}");
-  run(['serve',app,'--prepare','--vite']);
-  const child=spawn(bin,['serve',app,'--template','--vite'],{env:{...env,PATH:'',LIVEPAGE_STORE:join(app,'.livepage-store')},stdio:['ignore','pipe','inherit']});
+  run(['cache',app,'--vite']);
+  const child=spawn(bin,['serve',app,'--pool','--vite'],{env:{...env,PATH:'',LIVEPAGE_STORE:join(app,'.livepage-store')},stdio:['ignore','pipe','inherit']});
   t.after(()=>child.kill());
   const admin=JSON.parse((await once(child.stdout,'data',{signal:AbortSignal.timeout(15000)}))[0]);
   const a=await rpc(admin,'workspaces',{});
@@ -785,8 +808,8 @@ test('prepared React leaves erased imports unused before project transforms',asy
 test('warm pool rotates sites and keeps each workspace on its assigned host',async t=>{
   const {app}=await fixture(t);
   const {rpc,request}=await import('./http.mjs');
-  run(['serve',app,'--prepare']);
-  const child=spawn(bin,['serve',app,'--template'],{env:{...env,LIVEPAGE_STORE:join(app,'.livepage-store')},stdio:['ignore','pipe','inherit']});
+  run(['cache',app]);
+  const child=spawn(bin,['serve',app,'--pool'],{env:{...env,LIVEPAGE_STORE:join(app,'.livepage-store')},stdio:['ignore','pipe','inherit']});
   t.after(()=>child.kill());
   const admin=JSON.parse((await once(child.stdout,'data',{signal:AbortSignal.timeout(15000)}))[0]);
   const hosts=new Set();
@@ -918,4 +941,21 @@ test('fresh Vite builds do not retain module state from a discarded checkout',as
   assert.match(await release(),/original-route/);
   await rpc(session,'PATCH source',{path:'src/main.ts',old:'original-route',new:'edited-route'});
   assert.match(await release(),/edited-route/);
+});
+
+test('cached previews keep large optional images out of the startup script',async t=>{
+  const {app,file}=await fixture(t);
+  const bytes=Buffer.alloc(256*1024,123);
+  await writeFile(join(app,'src/optional.png'),bytes);
+  await writeFile(file,"import url from './optional.png'; window.optional = url");
+  run(['cache',app]);
+  const worker=await launch(app,['--vite'],{PATH:''});
+  try{
+    const site=new URL('/site/',worker.url);
+    const html=await (await fetch(site)).text();
+    const js=await (await fetch(new URL(html.match(/src="([^"]+\.js)"/)[1],site))).text();
+    assert(!js.includes('data:image/png'));
+    const asset=js.match(/\/site\/assets\/optional-[\w-]+\.png/)[0];
+    assert.deepEqual(Buffer.from(await (await fetch(new URL(asset,site))).arrayBuffer()),bytes);
+  }finally{await worker.stop()}
 });

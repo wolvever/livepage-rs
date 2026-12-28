@@ -42,8 +42,8 @@ Use `livepage -C DIR COMMAND --json` to select a checkout and get structured out
 | `lint [FILE or DIR]` | Check saved files. See [rule filters](inspection.md#check-source-code) |
 | `build [DIR]` | Write `dist/`, `--outDir DIR` or `--zip FILE`. See [build options](cli.md#files-zips-and-vite) |
 | `stop [DIR]` | Close one dev session |
-| `cache [DIR] [--outDir DIR] [--snapshot FILE]` | [Cache a Vite template](vite-workspaces.md#create-a-reusable-cache) or prefetch a snapshot from a file or stdin (`-`). Prints the path and serve command |
-| `serve [DIR] [--entry FILE]` | Private HTTP workspace. Use `--template` for an empty pool, `--workspace` for a pool with its first workspace, or `--prepare [--refresh]` to prepare the cache |
+| `cache [DIR] [--outDir DIR] [--refresh]` | [Build the project cache](vite-workspaces.md#create-a-reusable-cache). Use `--from FILE` or `--from -` to import a Vite cache. |
+| `serve [DIR] [--entry FILE]` | Serve the checkout. Use `--workspace` for the first workspace, `--pool` for an unassigned pool or `--cache PATH` to select a cache. |
 | `mcp [--source]` | Stdio tools. Optional remote source access |
 
 ## HTTP and WebSocket routes
@@ -55,7 +55,7 @@ See the [control API](api.md) for requests, scopes, editor and viewer operations
 | Method and route | Purpose |
 | --- | --- |
 | GET `/connect`, POST and DELETE `/v2/connect` | Pairing page, one-use invitation exchange, browser disconnect. The browser sends raw invitation or viewer text and its origin |
-| GET `/`, `/vendor.js`, `/app.js`, `/template.json` | Preview shell, dependency code, runtime and pool snapshot |
+| GET `/`, `/vendor.js`, `/app.js`, `/template.json` | Preview shell, dependency code, runtime and initial page data |
 | GET `/site/{*name}`, `/{*name}` | HTML project files and public assets |
 | WS `/events`, `/actions/{key}/{id}` | Initial frame and updates with receipts, and separate viewer actions |
 | GET `/mapped/{key}/{rev}` | Source markers for the selected viewer |

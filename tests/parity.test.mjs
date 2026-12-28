@@ -29,7 +29,7 @@ async function fixture(t,extra={},selected=entry){
     'public/files/mark.png':Buffer.from([0,255,1]),...extra
   }))if(data!==null)await write(name,data);
   await symlink(resolve('node_modules'),join(root,'node_modules'));
-  const child=spawn(bin,['serve',root,'--template','--entry',selected],{stdio:['ignore','pipe','inherit'],
+  const child=spawn(bin,['serve',root,'--pool','--entry',selected],{stdio:['ignore','pipe','inherit'],
     env:{...process.env,LIVEPAGE_STORE:join(dir,'state'),LIVEPAGE_BROWSER_WARM:'0'}});
   t.after(async()=>{
     if(child.exitCode===null){const done=once(child,'exit');child.kill();await done}

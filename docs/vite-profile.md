@@ -81,7 +81,7 @@ Two additional runs used Vitesse Lite with browser prewarming disabled. Each use
 
 | Operation | Observed wall time | Follow-up |
 | --- | ---: | --- |
-| First `serve --prepare --vite` | 22.7–37.9 s | Run while provisioning the template. |
+| First `cache --vite` | 22.7–37.9 s | Run while provisioning the template. |
 | Repeat preparation | 17–41 ms | Preserve the read-only output and matching dependency installation. |
 | `dev --vite -d` to URL | 59–228 ms | Track visible content separately. |
 | `preview` status | 14–25 ms | Use status for a revision check, without opening Chrome. |

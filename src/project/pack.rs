@@ -27,7 +27,7 @@ fn context(root: &Path) -> Result<String> {
     hash.update(include_bytes!("../../scripts/snapshot.mjs"));
     hash.update(
         &fs::read(root.join("node_modules/vite/package.json"))
-            .context("snapshot requires local Vite dependencies")?,
+            .context("cache requires local Vite dependencies")?,
     );
     hash.update(&serde_json::to_vec(&(
         env::var("NODE_ENV").ok(),
@@ -38,15 +38,15 @@ fn context(root: &Path) -> Result<String> {
 
 fn read(mut input: impl Read, pin: Option<blake3::Hash>) -> Result<([u8; 32], Vec<u8>)> {
     let mut expected = [0; 32];
-    input.read_exact(&mut expected).context("short snapshot")?;
+    input.read_exact(&mut expected).context("short cache")?;
     if let Some(pin) = pin {
-        ensure!(pin.as_bytes() == &expected, "unexpected snapshot digest");
+        ensure!(pin.as_bytes() == &expected, "unexpected cache digest");
     }
     let mut bytes = Vec::new();
     input.take(LIMIT + 1).read_to_end(&mut bytes)?;
     ensure!(
         u64::try_from(bytes.len())? <= LIMIT && blake3::hash(&bytes).as_bytes() == &expected,
-        "damaged or oversized snapshot"
+        "damaged or oversized cache"
     );
     Ok((expected, bytes))
 }
@@ -57,10 +57,7 @@ const FORMAT: &[u8] = b"LP2\0";
 
 fn encode_pack(pack: &Pack) -> Result<Vec<u8>> {
     let data = postcard::to_stdvec(pack)?;
-    ensure!(
-        u64::try_from(data.len())? <= LIMIT,
-        "snapshot exceeds 192 MiB"
-    );
+    ensure!(u64::try_from(data.len())? <= LIMIT, "cache exceeds 192 MiB");
     let mut bytes = lz4_flex::compress_prepend_size(&data);
     bytes.splice(..0, FORMAT.iter().copied());
     Ok(bytes)
@@ -68,23 +65,23 @@ fn encode_pack(pack: &Pack) -> Result<Vec<u8>> {
 
 fn parse(bytes: &[u8]) -> Result<Pack> {
     let Some(block) = bytes.strip_prefix(FORMAT) else {
-        return serde_json::from_slice(bytes).context("invalid snapshot");
+        return serde_json::from_slice(bytes).context("invalid cache");
     };
     let (size, input) = lz4_flex::block::uncompressed_size(block)?;
-    ensure!(u64::try_from(size)? <= LIMIT, "snapshot exceeds 192 MiB");
-    let data = lz4_flex::decompress(input, size).context("invalid snapshot")?;
-    ensure!(data.len() == size, "invalid snapshot size");
-    let (pack, tail) = postcard::take_from_bytes(&data).context("invalid snapshot")?;
-    ensure!(tail.is_empty(), "trailing snapshot data");
+    ensure!(u64::try_from(size)? <= LIMIT, "cache exceeds 192 MiB");
+    let data = lz4_flex::decompress(input, size).context("invalid cache")?;
+    ensure!(data.len() == size, "invalid cache size");
+    let (pack, tail) = postcard::take_from_bytes(&data).context("invalid cache")?;
+    ensure!(tail.is_empty(), "trailing cache data");
     Ok(pack)
 }
 
 fn pin() -> Result<Option<blake3::Hash>> {
-    env::var("LIVEPAGE_SNAPSHOT_DIGEST")
+    env::var("LIVEPAGE_CACHE_DIGEST")
         .ok()
         .map(blake3::Hash::from_hex)
         .transpose()
-        .context("invalid LIVEPAGE_SNAPSHOT_DIGEST")
+        .context("invalid LIVEPAGE_CACHE_DIGEST")
 }
 
 fn cached(dir: &Path, digest: blake3::Hash) -> Option<Vec<u8>> {
@@ -97,7 +94,7 @@ fn cached(dir: &Path, digest: blake3::Hash) -> Option<Vec<u8>> {
 
 fn store(dir: &Path, digest: blake3::Hash, bytes: &[u8]) -> Result<()> {
     fs::create_dir_all(dir)?;
-    ensure!(!fs::is_symlink(dir), "symlinked snapshot cache");
+    ensure!(!fs::is_symlink(dir), "symlinked cache directory");
     fs::publish(
         &dir.join(format!("{digest}.lp")),
         &[digest.as_bytes(), bytes],
@@ -111,7 +108,7 @@ fn fetch(path: &str, pin: Option<blake3::Hash>) -> Result<([u8; 32], Vec<u8>)> {
         return read(std::io::stdin().lock(), pin);
     }
     read(
-        fs::open(Path::new(path)).with_context(|| format!("open snapshot {path}"))?,
+        fs::open(Path::new(path)).with_context(|| format!("open cache {path}"))?,
         pin,
     )
 }
@@ -119,7 +116,7 @@ fn fetch(path: &str, pin: Option<blake3::Hash>) -> Result<([u8; 32], Vec<u8>)> {
 fn load(path: &str) -> Result<([u8; 32], Vec<u8>)> {
     let pin = pin()?;
     let Some((digest, dir)) =
-        pin.zip(env::var_os("LIVEPAGE_SNAPSHOT_CACHE").filter(|p| path != "-" && !p.is_empty()))
+        pin.zip(env::var_os("LIVEPAGE_CACHE_DIR").filter(|p| path != "-" && !p.is_empty()))
     else {
         return fetch(path, pin);
     };
@@ -129,7 +126,7 @@ fn load(path: &str) -> Result<([u8; 32], Vec<u8>)> {
     }
     let (expected, bytes) = fetch(path, pin)?;
     if let Err(error) = store(&dir, digest, &bytes) {
-        eprintln!("snapshot cache: {error}");
+        eprintln!("cache write: {error}");
     }
     Ok((expected, bytes))
 }
@@ -167,24 +164,41 @@ fn reference(index: &Path) -> Option<blake3::Hash> {
 }
 
 impl Project {
-    pub fn pack(&self, path: &Path) -> Result<serde_json::Value> {
-        ensure!(
-            !fs::present(path) && !fs::is_symlink(path),
-            "choose a new snapshot file"
-        );
-        let (digest, bytes, stats) = self.encode(context(&self.root)?)?;
-        fs::publish(path, &[digest.as_bytes(), &bytes], fs::Publish::New)?;
-        Ok(stats)
+    // Both the editable checkout and the pinned runtime consume the same file.
+    pub fn cached_page(root: &Path, dir: &Path, files: &Site) -> Option<([u8; 32], Site)> {
+        let id = crate::prepared::key(root, files)?;
+        let digest = reference(&dir.join(format!(".{id}.ref")))?;
+        let pack = parse(&cached(dir, digest)?).ok()?;
+        (pack.context == context(root).ok()?).then_some((*digest.as_bytes(), pack.page))
     }
 
-    fn encode(&self, context: String) -> Result<(blake3::Hash, Vec<u8>, serde_json::Value)> {
-        let cached = crate::prepared::read(&self.root, &self.checkout());
-        let reused = cached.is_some();
-        let page = match cached {
-            Some(site) => site,
-            None => self.vite("/site/", ViteConfig::Prepared)?,
-        };
-        let count = page.len();
+    pub fn cache_checkout(
+        &self,
+        dir: &Path,
+        usage: Usage,
+        layer: Option<&Path>,
+    ) -> Result<serde_json::Value> {
+        let files = self.checkout();
+        let id = crate::prepared::key(&self.root, &files)
+            .context("cache requires installed dependencies and an app lockfile")?;
+        let index = dir.join(format!(".{id}.ref"));
+        if let Some(path) = layer {
+            crate::prepared::write_layer(path, &files)?;
+        }
+        if usage == Usage::Reuse
+            && env::var_os("LIVEPAGE_OBJECTS").is_none()
+            && let Some(digest) = reference(&index)
+            && let Some(bytes) = cached(dir, digest)
+        {
+            let mut result = CacheResult::Reused.report(dir, digest, bytes.len());
+            result["vendor"] = json!("vite");
+            return Ok(result);
+        }
+        if usage == Usage::Refresh && fs::try_exists(&dir.join("vite-release"))? {
+            fs::remove_file(dir.join("vite-release"))?;
+        }
+        let page = self.vite("/site/", ViteConfig::Prepared)?;
+        let context = context(&self.root)?;
         let mut inputs = Arc::clone(&self.inputs);
         let mut assets = Arc::clone(&self.assets);
         let objects = objects::split(Arc::make_mut(&mut inputs), Arc::make_mut(&mut assets))?;
@@ -200,44 +214,19 @@ impl Project {
         })?;
         ensure!(
             u64::try_from(bytes.len())? <= LIMIT,
-            "snapshot exceeds 192 MiB"
+            "cache exceeds 192 MiB"
         );
         let digest = blake3::hash(&bytes);
-        let stats = json!({"compiled":if reused {0}else{count},"reused":if reused {count}else{0},
-            "objects":object_count,"digest":digest.to_string(),"bytes":bytes.len()+32,"vendor":"vite","tailwind":"vite"});
-        Ok((digest, bytes, stats))
-    }
-
-    // A checkout can change between preparations. Index its complete Vite
-    // inputs separately from the digest of the immutable output.
-    pub fn cache_checkout(root: PathBuf, dir: &Path) -> Result<serde_json::Value> {
-        let project = Self::discover(root, None)?;
-        let context = context(&project.root)?;
-        let mut key = blake3::Hasher::new();
-        key.update(context.as_bytes());
-        key.update(project.graph.entry.as_bytes());
-        let inputs = crate::prepared::key(&project.root, &project.checkout())
-            .context("cache requires installed dependencies and an app lockfile")?;
-        key.update(inputs.as_bytes());
-        let index = dir.join(format!(".{}.ref", key.finalize()));
-        // Detached objects have their own lifecycle. Recheck them on each
-        // preparation instead of trusting a previous object directory.
-        let indexed = env::var_os("LIVEPAGE_OBJECTS").is_none();
-        if indexed
-            && let Some(digest) = reference(&index)
-            && let Some(bytes) = cached(dir, digest)
-        {
-            return Ok(CacheResult::Reused.report(dir, digest, bytes.len()));
+        let mut result = install(dir, digest, &bytes)?;
+        result["vendor"] = json!("vite");
+        if object_count > 0 {
+            result["objects"] = json!(object_count);
         }
-        let (digest, bytes, _) = project.encode(context)?;
-        let result = install(dir, digest, &bytes)?;
-        if indexed {
-            fs::publish(&index, &[digest.as_bytes()], fs::Publish::Cache)?;
-        }
+        fs::publish(&index, &[digest.as_bytes()], fs::Publish::Cache)?;
         Ok(result)
     }
 
-    pub fn cache_snapshot(root: PathBuf, dir: &Path, path: &str) -> Result<serde_json::Value> {
+    pub fn import_cache(root: PathBuf, dir: &Path, path: &str) -> Result<serde_json::Value> {
         let pin = pin()?;
         if path != "-"
             && let Some(digest) = pin
@@ -255,19 +244,19 @@ impl Project {
     pub fn unpack(root: PathBuf, path: &str) -> Result<Self> {
         let mut profile = crate::profile::Startup::start();
         let (expected, bytes) = load(path)?;
-        profile.mark("snapshot-read");
+        profile.mark("cache-read");
         let pack = parse(&bytes)?;
         drop(bytes);
-        profile.mark("snapshot-parse");
-        let project = Self::decode(root, expected, pack)?.vite_template()?;
-        profile.mark("snapshot-graph");
+        profile.mark("cache-parse");
+        let project = Self::decode(root, expected, pack)?.freeze_vite()?;
+        profile.mark("cache-graph");
         Ok(project)
     }
 
     fn decode(root: PathBuf, expected: [u8; 32], pack: Pack) -> Result<Self> {
         ensure!(
             pack.context == context(&root)?,
-            "snapshot environment or Vite version changed"
+            "cache environment or Vite version changed"
         );
         ensure!(
             valid_name(&pack.entry)
@@ -281,7 +270,7 @@ impl Project {
                     .all(|k| !k.contains(['\\', '\0', ':'])
                         && k.split('/')
                             .all(|p| !p.is_empty() && !p.starts_with('.') && p != "node_modules")),
-            "invalid snapshot path"
+            "invalid cache path"
         );
         for lock in [
             "package-lock.json",
@@ -291,7 +280,7 @@ impl Project {
         ] {
             if let Some(data) = pack.inputs.get(lock) {
                 match fs::read(root.join(lock)) {
-                    Ok(bytes) => ensure!(bytes == data.as_bytes(), "snapshot lockfile mismatch"),
+                    Ok(bytes) => ensure!(bytes == data.as_bytes(), "cache lockfile mismatch"),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                     Err(e) => return Err(e.into()),
                 }
@@ -309,7 +298,7 @@ impl Project {
         graph.draft.revision = 0;
         let mut project = Self::from_parts(root, graph, pack.inputs, pack.assets);
         project.objects = Arc::new(objects::Objects::new(pack.objects)?);
-        project.snapshot_id = Some(expected);
+        project.cache_digest = Some(expected);
         project.site(Backend::Prepared(pack.page))?;
         Ok(project)
     }
@@ -320,7 +309,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn snapshot_codec() -> Result<()> {
+    fn cache_codec() -> Result<()> {
         let legacy = br#"{"context":"env","entry":"app.ts","sources":{"app.ts":"const x = 42"},"inputs":{},"assets":{},"page":{"index.html":"Hello"}}"#;
         let old = parse(legacy)?;
         let encoded = encode_pack(&old)?;

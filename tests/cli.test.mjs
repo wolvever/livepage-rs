@@ -46,7 +46,7 @@ test('short CLI, one daemon, automatic warm, visual preview and file output',asy
   assert.equal(sessions.length,2);
   assert.equal(sessions[0].pid,sessions[1].pid);
   assert(!JSON.stringify(sessions).includes('token'));
-  assert((await stat(join(app,'.livepage-cache'))).isDirectory());
+  assert((await stat(join(app,'.livepage/cache'))).isDirectory());
   assert.match(run(app,'preview'),/^http:/);
   assert.match(run(blank,'preview'),/waiting/i);
   const env={...process.env,LIVEPAGE_URL:'http://127.0.0.1:1/',LIVEPAGE_TOKEN:'test'};

@@ -43,7 +43,7 @@ The previous loader read every eligible source file before resolving imports. It
 
 1. Start with a disposable installed checkout. Add the desired number of real local packages to the existing runtime dependencies. Use distinct exports from 1 to the package count. Generate the source tree and import the last module and all package values as described above.
 2. Begin with no Livepage cache or output. Run `livepage build "$APP" --entry src/main.tsx --json` three times in separate processes. Edit one literal TSX heading before the third call. The default directory output writes two changed files after this edit. The test includes process creation, build and output writes. It excludes the source write itself.
-3. Run `livepage serve "$APP" --entry src/main.tsx --prepare --json`. Every row reported 42 reused transforms, zero compilations and cache hits for dependencies and Tailwind. Check the edited output through a web server in Chrome.
+3. Run `livepage cache "$APP" --entry src/main.tsx --json`. Every row reported 42 reused transforms, zero compilations and cache hits for dependencies and Tailwind. Check the edited output through a web server in Chrome.
 4. For cold builds, sample the process tree with macOS `proc_pid_rusage` at approximately 10 ms intervals and sum physical footprints at each sample. Polling adds up to one sampling interval plus scheduling and sampling overhead. Short peaks can fall between samples. Cold means no Livepage cache. The OS file cache and installed dependencies can already be warm.
 
 ## What gets synced

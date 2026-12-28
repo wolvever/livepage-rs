@@ -77,7 +77,7 @@ pub struct Project {
     pub waiting: bool,
     initial_disk: bool,
     cached_vite: bool,
-    pub(crate) snapshot_id: Option<[u8; 32]>,
+    pub(crate) cache_digest: Option<[u8; 32]>,
     pub(crate) host: Option<String>,
     layers: Option<Arc<crate::vite_pool::Layers>>,
     spare: Arc<Mutex<Option<Arc<crate::tools::DevServer>>>>,
@@ -342,9 +342,19 @@ pub(crate) fn history(path: &str, source: &str) -> bool {
 
 impl Project {
     pub fn discover(root: PathBuf, entry: Option<String>) -> Result<Self> {
+        let dir = crate::cache::directory(&root).ok();
+        Self::discover_in(root, entry, dir.as_deref())
+    }
+
+    pub fn discover_in(root: PathBuf, entry: Option<String>, dir: Option<&Path>) -> Result<Self> {
         let selected = entry.or_else(|| disk_entry(&root));
         let waiting = selected.is_none();
-        let mut project = Self::open(root, selected.unwrap_or_else(|| "index.html".to_owned()))?;
+        let (mut project, _) = Self::indexed(
+            root,
+            selected.unwrap_or_else(|| "index.html".to_owned()),
+            dir,
+            None,
+        )?;
         project.waiting = waiting;
         if waiting && let Some(path) = project.graph.draft.names().find(|p| document(p)) {
             project.graph.entry = path.to_owned();
@@ -403,18 +413,54 @@ impl Project {
     }
 
     pub fn open(root: PathBuf, entry: String) -> Result<Self> {
-        Self::indexed(root, entry, None)
+        let dir = crate::cache::directory(&root).ok();
+        Ok(Self::indexed(root, entry, dir.as_deref(), None)?.0)
     }
 
-    pub fn prepare_checkout(root: PathBuf, entry: Option<String>, usage: &Usage) -> Result<Self> {
+    pub fn prepare_checkout(
+        root: PathBuf,
+        entry: Option<String>,
+        dir: &Path,
+        usage: &Usage,
+    ) -> Result<Self> {
         let entry = entry
             .or_else(|| disk_entry(&root))
             .unwrap_or_else(|| "index.html".into());
-        Self::indexed(root, entry, Some(usage))
+        Ok(Self::indexed(root, entry, Some(dir), Some(usage))?.0)
     }
 
-    fn indexed(root: PathBuf, entry: String, usage: Option<&Usage>) -> Result<Self> {
-        let mut index = Manifest::open(&root, usage);
+    pub fn cache_native(
+        root: PathBuf,
+        entry: Option<String>,
+        dir: &Path,
+        usage: Usage,
+    ) -> Result<serde_json::Value> {
+        let entry = entry.or_else(|| disk_entry(&root));
+        let (mut project, unchanged) = match entry {
+            Some(name) if document(&name) => Self::indexed(root, name, Some(dir), Some(&usage))?,
+            other => (Self::for_build(root, other)?, false),
+        };
+        let mut value = serde_json::to_value(project.warm(dir, usage)?)?;
+        value["path"] = json!(dir);
+        value["hit"] = json!(
+            unchanged
+                || (value["compiled"] == 0
+                    && value["reused"] != 0
+                    && value["vendor"] != "built"
+                    && value["tailwind"] != "built")
+        );
+        Ok(value)
+    }
+
+    fn indexed(
+        root: PathBuf,
+        entry: String,
+        cache: Option<&Path>,
+        usage: Option<&Usage>,
+    ) -> Result<(Self, bool)> {
+        let mut index = cache
+            .map(|dir| Manifest::open(dir, usage))
+            .unwrap_or_default();
         ensure!(valid_name(&entry), "invalid entry");
         let mut graph = Graph::new(entry);
         let mut edit = Edit {
@@ -437,10 +483,12 @@ impl Project {
         graph.draft.revision = 0;
         let project = Self::empty(root, graph, Scope::Checkout, &mut index)?;
         index.profile();
-        if usage.is_some() {
-            index.save(&project.root, &project.checkout())?
-        }
-        Ok(project)
+        let unchanged = if let (Some(dir), Some(_)) = (cache, usage) {
+            index.save(dir, &project.checkout())?
+        } else {
+            false
+        };
+        Ok((project, unchanged))
     }
 
     fn empty(root: PathBuf, graph: Graph, scope: Scope, index: &mut Manifest) -> Result<Self> {
@@ -459,7 +507,7 @@ impl Project {
         let configured = crate::inputs::configured(&inputs);
         graph.configure(crate::inputs::aliases(&inputs), assets.keys().cloned());
         Self {
-            snapshot_id: None,
+            cache_digest: None,
             objects: Arc::default(),
             waiting: false,
             initial_disk: true,
@@ -493,7 +541,15 @@ impl Project {
         Ok(())
     }
 
-    pub fn vite_template(mut self) -> Result<Self> {
+    pub fn vite_from_cache(mut self, dir: &Path) -> Result<Self> {
+        let (digest, site) = Self::cached_page(&self.root, dir, &self.checkout())
+            .ok_or_else(|| anyhow::anyhow!("missing or stale page, run livepage cache --vite"))?;
+        self.cache_digest = Some(digest);
+        self.site(Backend::Prepared(site))?;
+        self.freeze_vite()
+    }
+
+    pub fn freeze_vite(mut self) -> Result<Self> {
         self.cached_vite = true;
         if self.frame.is_none() {
             self.site(Backend::Vite)?;
@@ -563,24 +619,24 @@ impl Project {
         Ok(())
     }
 
-    pub fn template(mut self) -> Result<Self> {
+    pub fn template(mut self, dir: &Path) -> Result<Self> {
         if document(&self.graph.entry) {
             self.render()?;
             self.graph.freeze()?;
             return Ok(self);
         }
-        let mut cache = Cache::open(&self.root, &mut self.graph, Usage::Reuse)?;
+        let mut cache = Cache::open_in(dir, &mut self.graph, Usage::Reuse)?;
         self.render_inner(Some(&mut cache))?;
         self.graph.freeze()?;
         Ok(self)
     }
 
-    pub fn warm(&mut self, usage: Usage) -> Result<Stats> {
+    pub fn warm(&mut self, dir: &Path, usage: Usage) -> Result<Stats> {
         if document(&self.graph.entry) {
             self.render()?;
             return Ok(Stats::default());
         }
-        let mut cache = Cache::open(&self.root, &mut self.graph, usage)?;
+        let mut cache = Cache::open_in(dir, &mut self.graph, usage)?;
         let frame = self.render_inner(Some(&mut cache))?;
         if frame.site.is_some() {
             return Ok(Stats::default());
@@ -604,7 +660,7 @@ impl Project {
             site
         } else if self.cached_vite && self.frame.is_none() {
             crate::prepared::read(&self.root, &self.checkout()).ok_or_else(|| {
-                anyhow::anyhow!("missing or stale page, run serve --prepare --vite")
+                anyhow::anyhow!("missing or stale page, run livepage cache --vite")
             })?
         } else if let Some(dev) = &self.dev {
             let draft = &self.graph.draft;

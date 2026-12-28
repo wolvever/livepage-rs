@@ -2,16 +2,16 @@
 // to the live development server. Do not put /site/ URLs into a release archive.
 pub mod binding;
 pub mod component;
-use crate::project::{Project, Site, ViteConfig};
+use crate::project::{Project, Site};
 use crate::volume as fs;
 use anyhow::{Result, ensure};
 use std::path::Path;
 
-const DIR: &str = ".livepage-cache";
 const LIMIT: u64 = 64 << 20;
 
 pub(crate) fn key(root: &Path, files: &Site) -> Option<blake3::Hash> {
     let mut hash = blake3::Hasher::new();
+    hash.update(&fs::read(root.join("node_modules/vite/package.json")).ok()?);
     hash.update(include_bytes!("../scripts/site.mjs"));
     hash.update(include_bytes!("../scripts/bindings.mjs"));
     hash.update(include_bytes!("../scripts/vite-api.mjs"));
@@ -34,38 +34,6 @@ pub(crate) fn key(root: &Path, files: &Site) -> Option<blake3::Hash> {
         }
     }
     Some(hash.finalize())
-}
-
-pub fn prepare(
-    project: &Project,
-    layer: Option<&Path>,
-    usage: crate::cache::Usage,
-) -> Result<(usize, usize)> {
-    let dir = project.root.join(DIR);
-    ensure!(!fs::is_symlink(&dir), "symlinked template cache");
-    let sources = project.checkout();
-    if matches!(usage, crate::cache::Usage::Reuse)
-        && let Some(page) = read(&project.root, &sources)
-    {
-        if let Some(path) = layer {
-            write_layer(path, &sources)?;
-        }
-        return Ok((0, page.len()));
-    }
-    let id = key(&project.root, &sources).ok_or_else(|| {
-        anyhow::anyhow!("prepare requires installed dependencies and an app lockfile")
-    })?;
-    let files = project.vite("/site/", ViteConfig::Prepared)?;
-    if let Err(e) = fs::remove_file(dir.join("vite-release"))
-        && e.kind() != std::io::ErrorKind::NotFound
-    {
-        return Err(e.into());
-    }
-    write(&dir, "vite-page", id, &files)?;
-    if let Some(path) = layer {
-        write_layer(path, &sources)?;
-    }
-    Ok((files.len(), 0))
 }
 
 pub(crate) fn write(dir: &Path, name: &str, id: blake3::Hash, files: &Site) -> Result<()> {
@@ -128,19 +96,21 @@ pub(crate) fn materialize(root: &Path, sources: &Site) -> Result<()> {
 }
 
 pub fn read(root: &Path, files: &Site) -> Option<Site> {
-    read_bytes(&root.join(DIR), "vite-page", key(root, files)?)
+    Project::cached_page(root, &crate::cache::directory(root).ok()?, files).map(|(_, site)| site)
 }
 
 // Opt in by preparing the checkout. Never persist per-workspace edits or
 // publish preview bytes as production files. One relative-base release per root.
 pub fn production(project: &Project, build: impl FnOnce() -> Result<Site>) -> Result<Site> {
-    let dir = project.root.join(DIR);
-    if fs::is_symlink(&dir) || !fs::is_file(dir.join("vite-page")) {
+    let Ok(dir) = crate::cache::directory(&project.root) else {
         return build();
-    }
+    };
     let Some(id) = key(&project.root, &project.checkout()) else {
         return build();
     };
+    if !dir.join(format!(".{id}.ref")).is_file() {
+        return build();
+    }
     let mut hash = blake3::Hasher::new();
     hash.update(b"production:./");
     hash.update(id.as_bytes());

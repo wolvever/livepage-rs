@@ -1,17 +1,31 @@
 # Migrate to Livepage v2
 
-Upgrade the binary, browser runtime and control client together. Restart the service and obtain fresh workspace credentials. Old command names, v1 routes and unversioned control routes have been removed. Bookmarks for previous sessions expire on restart. Keep saved workspace IDs and template paths.
+Upgrade the binary, browser runtime and control client together. Restart the service and obtain fresh workspace credentials. Old command names, v1 routes and unversioned control routes have been removed. Bookmarks for previous sessions expire on restart. Keep saved workspace IDs and project paths.
+
+## One cache per project
+
+Run `livepage cache DIR` to rebuild in `.livepage/cache/`. Keep the workspace journal. Previous cache directories are disposable. Restart pools with the new binary. A Vite file built with an older adapter can require a rebuild. Keep the previous project revision and journal if you need to recover its edits.
+
+| Previous interface | Current interface |
+| --- | --- |
+| `.livepage-cache/` | `.livepage/cache/` |
+| `serve DIR --prepare` | `cache DIR` |
+| `serve DIR --template` | `serve DIR --pool` |
+| `serve DIR --prepare --snapshot FILE` | `cache DIR --outDir FOLDER --json`, then read `path` |
+| `serve DIR --template --snapshot FILE` | `serve DIR --pool --cache FILE` |
+| `cache DIR --snapshot FILE` | `cache DIR --from FILE` |
+| `LIVEPAGE_SNAPSHOT_CACHE`, `LIVEPAGE_SNAPSHOT_DIGEST` | `LIVEPAGE_CACHE_DIR`, `LIVEPAGE_CACHE_DIGEST` |
 
 ## Commands
 
 | Before | Now |
 | --- | --- |
-| `daemon DIR...`, `warm DIR ENTRY` | `dev -d DIR...` warms on startup. For offline preparation use `serve DIR --entry ENTRY --prepare` |
+| `daemon DIR...`, `warm DIR ENTRY` | `dev -d DIR...` warms on startup. For offline preparation use `cache DIR --entry ENTRY` |
 | `state`, `page CSS`, `screenshot FILE` | `preview`, `preview CSS`, `preview --screenshot FILE` |
 | `preview --outDir DIR` | `preview --dist DIR`. A missing live session never serves an old build |
 | `check` | `lint` |
 | `build ROOT ENTRY OUT MODE`, `browser ROOT ENTRY OUT` | `build ROOT --entry ENTRY --outDir OUT` with `--mode MODE` or `--target browser` |
-| `pool ROOT ENTRY`, `serve ROOT ENTRY` | `serve ROOT --entry ENTRY` with `--template` for a pool |
+| `pool ROOT ENTRY`, `serve ROOT ENTRY` | `serve ROOT --entry ENTRY` with `--pool` for a pool |
 | `edit`, `inspect`, `files`, `source` | Write files directly. Use optional remote source access or owner export when needed |
 | `verify`, `locate`, `save`, `restore`, `diff`, `comments`, `pair`, `unpair` | [Owner API](api.md#editor) for editing and viewer control |
 

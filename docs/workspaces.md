@@ -1,6 +1,6 @@
 # Editing and recovering a workspace
 
-Use `dev` or `dev -d` for a checkout. Use `serve ROOT --entry ENTRY` for an explicit HTTP session. Choose `serve --template` when several agents start from the same immutable project. Run trusted projects only. The local server is a development tool. Run untrusted code in a separate isolated environment.
+Use `dev` or `dev -d` for a checkout. Use `serve ROOT --entry ENTRY` for an explicit HTTP session. Choose `serve --pool` when several agents start from the same immutable project. Run trusted projects only. The local server is a development tool. Run untrusted code in a separate isolated environment.
 
 ## What gets saved
 
@@ -18,17 +18,17 @@ A successful compile only checks the source transformation and import graph. Use
 
 ### Why SQLite
 
-The compiler reads source files and a disposable build cache. A disk build or `serve --prepare` needs no workspace database. Rendering a page also needs no database server.
+The compiler reads source files and a disposable build cache. A disk build or `cache` needs no workspace database. Rendering a page also needs no database server.
 
-The editor needs durable revision numbers and a way to undo a partial update across files. With a read-only template there is nowhere to put private changes in the template itself. One embedded SQLite file stores the change history for the pool. It also holds review notes, pinned manifests and their shared assets. An untouched workspace needs no private copy of the template. Losing that file can lose saved work. Losing the build cache only costs a rebuild.
+The editor needs durable revision numbers and a way to undo a partial update across files. A shared read-only project needs a separate place for private changes. One embedded SQLite file stores the change history for the pool. It also holds review notes, pinned manifests and their shared assets. An untouched workspace needs no private copy of the template. Losing that file can lose saved work. Losing the build cache only costs a rebuild.
 
 ### Local projects
 
 The server compares original bytes before replacing files. A SQLite journal under `.livepage/` records the prior version before the first replacement. On a fresh database, SQLite creates the schema in the same transaction as the first undo record or direct checkpoint. A local save prepares and syncs temporary files while SQLite writes the undo record. Only then does Livepage recheck the source and rename the files. It commits the version and clears the undo record together. If an update fails, the server rolls back. On restart it checks the journal before serving. An unrelated program can observe intermediate files during a batch. The editor rejects conflicting bytes instead of silently applying a stale save. A disk watcher follows ordinary filesystem edits.
 
-### Shared templates
+### Shared projects
 
-Each pool uses one database in the sibling directory `.livepage-workspaces` by default. One process shares source, transformed modules, vendor output, CSS and the initial preview. Creation of an untouched workspace makes no private source tree. For each changed path the database records a deletion, a new file or the changed span of an existing file. Spans refer to the immutable template. A short file or a large rewrite can use a full replacement. Earlier revisions stay available for undo. Reopening combines those changes with the original read-only files. Keep the same absolute template path, entry, source version and storage directory. A fresh pool administrator can reopen a workspace with its ID. Each session has new URLs and credentials.
+Each pool uses one database in the sibling directory `.livepage-workspaces` by default. One process shares source, transformed modules, vendor output, CSS and the initial preview. Creation of an untouched workspace makes no private source tree. For each changed path the database records a deletion, a new file or the changed span of an existing file. Spans refer to the original project. A short file or a large rewrite can use a full replacement. Earlier revisions stay available for undo. Reopening combines those changes with the original read-only files. Keep the same absolute project path, entry, source version and storage directory. A fresh pool administrator can reopen a workspace with its ID. Each session has new URLs and credentials.
 
 Set `LIVEPAGE_STORE` to select a private writable directory. Pools use SQLite WAL with `synchronous=FULL` on every connection. SQLite syncs the log at commit. Local projects use FULL too. No environment variable is needed. The guarantee depends on the operating system and storage device honoring sync requests. New local databases start with a reusable rollback journal. Existing databases reopen through SQLite WAL. A direct edit can appear in the browser before the checkpoint completes. Wait for the expected `savedRevision` before stopping the service. Workspaces and releases have no automatic time limit. Closing a listener retains history. Keep the database, WAL and any backups private. Stop the service before moving them.
 

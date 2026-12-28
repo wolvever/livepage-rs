@@ -2,22 +2,22 @@
 
 Use a trusted project with its dependencies installed. The examples assume the release binary is on `PATH`. Local [CLI commands](cli.md) discover the current folder. For a pool set `LIVEPAGE_URL` and `LIVEPAGE_TOKEN` from the workspace response for `livepage` and `livepage mcp`. Keep the administrator token separate.
 
-## Prepare the template
+## Cache the project
 
 ```sh
-livepage serve /path/to/starter --entry src/main.tsx --prepare --json
-livepage serve /path/to/starter --entry src/main.tsx --template
+livepage cache /path/to/starter --entry src/main.tsx --json
+livepage serve /path/to/starter --entry src/main.tsx --pool
 ```
 
-Run `serve --prepare` when you receive a template. It compiles reachable source files and prepares the dependency bundle and CSS. Use the same entry for each run. Pin dependencies with a lockfile. A second `serve --prepare` reports the modules reused and the status of each asset. Make the template read-only after preparation. A pool can also start without a snapshot. In that case it builds shared output in memory once.
+Run `livepage cache DIR` when you receive a project. It compiles reachable source files and prepares the dependency bundle and CSS. Use the same entry for each run. Pin dependencies with a lockfile. A second `cache` reports the modules reused and the status of each asset. Make the template read-only after preparation. A pool can also start without a snapshot. In that case it builds shared output in memory once.
 
-The first Tailwind 3 pass records CSS rules and their positions in the cascade. Rust can insert common spacing, text and layout utilities, including supported whole pixel values such as `text-[37px]`. This works after the Node worker has exited. Each workspace starts with the template CSS. Removing a class can leave its original template rule in the stylesheet. Private additions stay local to the workspace. Unsupported candidates, changed stylesheets and configurations that use a prefix or global `important` still use the installed compiler. Use `serve ROOT --entry ENTRY --prepare --refresh` and restart the service when a configuration depends on files or environment values outside the tracked inputs.
+The first Tailwind 3 pass records CSS rules and their positions in the cascade. Rust can insert common spacing, text and layout utilities, including supported whole pixel values such as `text-[37px]`. This works after the Node worker has exited. Each workspace starts with the template CSS. Removing a class can leave its original template rule in the stylesheet. Private additions stay local to the workspace. Unsupported candidates, changed stylesheets and configurations that use a prefix or global `important` still use the installed compiler. Use `cache ROOT --entry ENTRY --refresh` and restart the service when a configuration depends on files or environment values outside the tracked inputs.
 
 ## Edit files with any local editor
 
 For a normal checkout, start `livepage dev ROOT` and write files in the source tree. No edit request is needed. For an entry under `src/`, keep editable sources there. Save a complete file in one rename when possible. A watcher can see intermediate writes.
 
-In a pool, request a writable directory when creating the workspace. This example uses the administrator URL and token printed by `serve --template`.
+In a pool, request a writable directory when creating the workspace. This example uses the administrator URL and token printed by `serve --pool`.
 
 ```sh
 workspace=$(curl -fsS -H "Authorization: Bearer $ADMIN_TOKEN" \
@@ -29,7 +29,7 @@ dir=$(echo "$workspace" | jq -r .directory)
 livepage preview --json
 ```
 
-The directory holds only the files requested and files you create. Imports still resolve against the shared template. To expose another existing file, send `{"paths":["src/Card.tsx"]}` to `PUT /v2/editor/files` with the workspace owner token. For an existing pool session, this also works if you omitted `files` at creation. An empty list requests an empty directory for new files.
+The directory holds only the files requested and files you create. Imports still resolve against the shared project. To expose another existing file, send `{"paths":["src/Card.tsx"]}` to `PUT /v2/editor/files` with the workspace owner token. For an existing pool session, this also works if you omitted `files` at creation. An empty list requests an empty directory for new files.
 
 A successful compile saves the workspace overlay. In a local checkout the browser can display a disk edit while Livepage writes the history. Check that `savedRevision` has advanced before relying on that checkpoint. The pool commits a completed edit before sending the patch. During a syntax error the invalid bytes are still in the editor's file and the previous page stays visible. Correct the file to resume. Normal workspace closure removes its private directory. Reopen by ID and request paths again to recreate the files from saved state. Abrupt termination can leave temporary directories in the store.
 

@@ -12,7 +12,7 @@ Start with `livepage dev -d .`. Run `livepage preview --json` to see the active 
 | `vite-dev` | `livepage dev --vite .` or [automatic dev selection](startup.md) with installed project Vite and `index.html` | Keep one project server for the local checkout. Send changed files and deletions after the initial sync. Use the project's hot updates. Production export is a separate build. |
 | `project` | A trusted installed project with its own dev or build scripts | Runs in the checkout. The framework owns the page and the file watcher. |
 
-The native engine resolves single-target local `paths` mappings from JSON `tsconfig.json`, `tsconfig.app.json` and `jsconfig.json`. It accepts exact names and trailing wildcards. It loads local `import("./path")` targets into the same bundle. It does not split the bundle into chunks. The CSS module subset covers local class selectors with a default export. Use Vite for compositions, nested selectors, global rules and project-specific CSS transforms. See [prepared previews and project scripts](cli.md#prepared-previews).
+The native engine resolves single-target local `paths` mappings from JSON `tsconfig.json`, `tsconfig.app.json` and `jsconfig.json`. It accepts exact names and trailing wildcards. It loads local `import("./path")` targets into the same bundle. It does not split the bundle into chunks. The CSS module subset covers local class selectors with a default export. Use Vite for compositions, nested selectors, global rules and project-specific CSS transforms. See [prepared previews and project scripts](cli.md#cached-previews).
 
 Automatic detection handles common syntax. It cannot infer arbitrary JavaScript configuration. Select `dev --vite` explicitly for development transforms. The Vite worker runs trusted project code. Its HTTP and hot update connections use loopback. The browser must be on the same machine for this hot update connection. Use the normal service preview for remote viewers. The local HTTP forwarder serves Vite GET requests under `/site/` with a 32 MiB response limit and a 15-second deadline. It does not forward credentials, cookies or application API requests. Restart the session after changes to dependencies, environment, immutable inputs or the configuration.
 
@@ -95,7 +95,7 @@ First-read maximum was 148.98 ms. One edit and inspection took 104.40 ms. The wa
 The parked median was 101.6 MiB in the earlier run. The current run shows no parked memory improvement. Summed RSS at the first read and after release was 641 and 392 MiB respectively. It includes shared mappings. These are macOS process measurements. Test pod limits, throttling and restarts on the deployment cluster before setting capacity.
 
 ```sh
-livepage serve "$APP" --entry src/main.tsx --prepare
+livepage cache "$APP" --entry src/main.tsx
 LIVEPAGE_BROWSER=chrome node scripts/bench-inspect.mjs "$APP" src/main.tsx "$HEADING" 20 --pool --edit src/pages/HomePage.tsx --park
 node scripts/bench-clients.mjs
 ```

@@ -54,7 +54,8 @@ struct Status {
 type Probe = (Value, tokio::sync::oneshot::Sender<Value>);
 struct Template {
     document: Bytes,
-    wire: Bytes,
+    wire: std::sync::OnceLock<Bytes>,
+    initial: Arc<Frame>,
     script: std::sync::OnceLock<Bytes>,
     files: once_cell::sync::OnceCell<files::Hub>,
 }
@@ -478,7 +479,7 @@ impl App {
             let template = self
                 .template
                 .as_ref()
-                .ok_or_else(|| anyhow!("missing template"))?;
+                .ok_or_else(|| anyhow!("missing cached page"))?;
             // Only watcher startup is shared. Create directories concurrently.
             let hub = template.files.get_or_try_init(|| {
                 let db = store::lock(&w.db)?;
@@ -901,7 +902,7 @@ fn inline_document(frame: &Frame) -> Option<Bytes> {
             "/site/"
         };
         format!(
-            r#"<iframe data-livepage title="Page preview" src="{src}" style="position:fixed;inset:0;border:0;height:100%;width:100%"></iframe>"#
+            r#"<iframe data-livepage title="Page preview" fetchpriority="high" src="{src}" style="position:fixed;inset:0;border:0;height:100%;width:100%"></iframe>"#
         )
     } else {
         String::new()
@@ -1002,7 +1003,13 @@ fn preview(router: Router) -> Router {
                                 (header::CONTENT_TYPE, "application/json"),
                                 (header::CACHE_CONTROL, "no-store"),
                             ],
-                            template.wire.clone(),
+                            template
+                                .wire
+                                .get_or_init(|| {
+                                    let frame = &template.initial;
+                                    Bytes::from(update(&frame.entry, frame, None, None))
+                                })
+                                .clone(),
                         )
                     })
                     .ok_or(StatusCode::NOT_FOUND)
@@ -1396,14 +1403,17 @@ pub enum Start {
 
 pub fn pool(template: Project, start: Start) -> Result<()> {
     #[cfg(feature = "bench-nfs")]
-    crate::nfs::report("template");
+    crate::nfs::report("cache");
     let frame = template
         .frame
         .as_ref()
-        .ok_or_else(|| anyhow!("missing template"))?;
+        .ok_or_else(|| anyhow!("missing cached page"))?;
     let payload = Arc::new(Template {
         document: inline_document(frame).unwrap_or_else(|| Bytes::from_static(HTML.as_bytes())),
-        wire: Bytes::from(update(&template.graph.entry, frame, None, None)),
+        // The inline viewer already has this data. Serialize the fallback
+        // only when a browser actually asks for it.
+        wire: Default::default(),
+        initial: Arc::clone(frame),
         script: std::sync::OnceLock::new(),
         files: Default::default(),
     });
@@ -1424,6 +1434,14 @@ pub fn pool(template: Project, start: Start) -> Result<()> {
                     .acquire()
                     .map_err(|_| anyhow!("workspace unavailable"))?;
                 let first = pool.anonymous()?;
+                // Open the journal while the first page loads. A concurrent save
+                // joins the same OnceCell and still waits for its FULL commit.
+                let journal = Arc::clone(&pool.db);
+                tokio::task::spawn_blocking(move || {
+                    if let Err(error) = store::lock(&journal) {
+                        eprintln!("journal warmup: {error}");
+                    }
+                });
                 credentials["workspace"] = pool
                     .assign(first, permit, Value::Null)
                     .map_err(|_| anyhow!("cannot register workspace"))?

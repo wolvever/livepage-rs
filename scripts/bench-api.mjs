@@ -13,7 +13,7 @@ const fixture=await exampleCopy('examples/react');
 const store=await mkdtemp(join(tmpdir(),'lp-bench-'));
 const path='App.tsx',source=await readFile(join(fixture.root,path),'utf8');
 await writeFile(join(fixture.root,'large.ts'),'//'+ 'x'.repeat(1<<20));
-const proc=spawn(bin,['serve',fixture.root,'--template','--entry',path],{
+const proc=spawn(bin,['serve',fixture.root,'--pool','--entry',path],{
   env:{...process.env,LIVEPAGE_STORE:store},stdio:['ignore','pipe','inherit']});
 async function call(session,route,body={},method='POST',accept='application/json'){
   const res=await fetch(session.url+'v2/'+route,{

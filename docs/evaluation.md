@@ -25,7 +25,7 @@ For self-contained apps, `--local` uses an unavailable loopback proxy for extern
 node bench/matrix.mjs "$CORPUS" --deps "$DEPS" --mode latency --edits 20
 ```
 
-This mode runs the native and Vite template cases. Use the normal matrix for projects that own their development process. The runner starts one Chrome instance per app and disables the internal inspector. It creates a new workspace and origin for each trial. It reports the first trial separately and computes nearest-rank p50 and p95 only for at least 20 more completed samples. Each edit posts the full changed file at revision zero and checks that revision one was saved. A real application label must stay visible across animation frames. The startup clock includes workspace allocation and navigation. The edit clock includes the request, save and visible result. Preparation, Chrome launch and the service startup are outside both clocks.
+This mode runs the native and Vite pool cases. Use the normal matrix for projects that own their development process. The runner starts one Chrome instance per app and disables the internal inspector. It creates a new workspace and origin for each trial. It reports the first trial separately and computes nearest-rank p50 and p95 only for at least 20 more completed samples. Each edit posts the full changed file at revision zero and checks that revision one was saved. A real application label must stay visible across animation frames. The startup clock includes workspace allocation and navigation. The edit clock includes the request, save and visible result. Preparation, Chrome launch and the service startup are outside both clocks.
 
 `initial`, `edited` and `final` are point samples of the server and Chrome process trees. CPU is cumulative for processes alive at the sample. A worker that exited earlier is absent. Total memory uses physical footprint on macOS and summed RSS elsewhere. These values do not measure peak memory. The browser uses a local proxy to block external traffic. Selected API-dependent examples use local fixture responses. A text edit does not establish the cost of a new import, changed component logic or a rebuild.
 
@@ -71,13 +71,13 @@ node bench/matrix.mjs "$CORPUS" vuejs/docs --deps "$DEPS" --mode cold --nfs --ed
 node bench/storage.mjs /app /templates/shop.lp --workspace --change edit.json
 ```
 
-Use `--mode latency` for pools. With `--nfs`, the first server opens a workspace in its startup record. Chrome is running before the process starts. `readyMs` ends at credentials and `launchToVisible` waits for the expected text on two frames. `launchP95Ms` covers 20 further process launches to first workspace credentials, each with the same local cache. The additional processes do not render pages. `samples` covers new origins in the original pool and includes actual page loads and edits. Use `--mode cold` for project scripts. This measures one server launch per run. The source archive, dependency installation, preparation and browser launch are outside the page clock.
+Use `--mode latency` for pools. With `--nfs`, the first server opens a workspace in its startup record. Chrome is running before the process starts. `readyMs` ends at credentials and `launchToVisible` waits for the expected text on two frames. `launchP95Ms` covers 20 further process launches to first workspace credentials, each with the same local cache. Each of those processes opens its own journal and a new origin. `visibleP95Ms` includes browser navigation and two frames with the app label. `saveP95Ms` measures the first edit request through the FULL commit and saved revision. `editP95Ms` includes that request and two frames with the changed text. The test keeps the HTTP caller and Chrome running. `samples` covers new origins in the original pool and includes actual page loads and edits. Add `--preload` to measure a reveal from a running pool instead. This skips process restarts and times the background load, reveal and combined interval separately. Use `--mode cold` for project scripts. This measures one server launch per run. The source archive, dependency installation, preparation and browser launch are outside the page clock.
 
-For Vite pools the builder creates a snapshot. A separate app directory has only the local installation and lockfile. The benchmark fetches one pinned snapshot through the Rust delay model and checks that the main process reports zero remote work on startup and edits. Other engines stage one gzip archive of the selected source tree. The runner charges one 20 ms open and one read at 5,000,000 bytes/s and records unpack time separately. App scripts, dependencies and writes run locally. These counts describe the remote boundary, excluding local calls inside framework tools or Chrome. To count reads from an unpacked checkout, use the Rust model below.
+For Vite pools the builder creates a cache file. A separate app directory has only the local installation and lockfile. The benchmark fetches one pinned cache file through the Rust delay model and checks that the main process reports zero remote work on startup and edits. Other engines stage one gzip archive of the selected source tree. The runner charges one 20 ms open and one read at 5,000,000 bytes/s and records unpack time separately. App scripts, dependencies and writes run locally. These counts describe the remote boundary, excluding local calls inside framework tools or Chrome. To count reads from an unpacked checkout, use the Rust model below.
 
 ### Model a slow NFS mount
 
-The [Rust mock](../bench/nfs.rs) runs the actual template loader against a directory on local disk. It needs no mount privileges. Compile it explicitly with `bench-nfs`. A standard release has no timer or counter. The host can compare the same operations in two modes.
+The [Rust mock](../bench/nfs.rs) runs the actual cache loader against a directory on local disk. It needs no mount privileges. Compile it explicitly with `bench-nfs`. A standard release has no timer or counter. The host can compare the same operations in two modes.
 
 - `count` records the calls and computes how long they would take in sequence.
 - `delay` also waits 20 ms for each metadata call and limits reads and writes to **5,000,000 bytes per second combined**. Transfers in one process share the bandwidth. Independent metadata waits can overlap. Each process has its own limit.
@@ -87,7 +87,7 @@ Use absolute paths. `APP` is an installed Vite checkout with a lockfile. `EDIT` 
 ```sh
 cargo build --release --locked --features bench-nfs
 export LIVEPAGE_BIN="${CARGO_TARGET_DIR:-target}/release/livepage"
-"$LIVEPAGE_BIN" serve "$APP" --prepare --vite --json
+"$LIVEPAGE_BIN" cache "$APP" --vite --json
 
 # Count first. A large checkout can take minutes with delays enabled.
 LIVEPAGE_NFS_ROOT="$APP" LIVEPAGE_NFS_MODE=count \
@@ -97,27 +97,27 @@ LIVEPAGE_NFS_ROOT="$APP" LIVEPAGE_NFS_MODE=delay \
 
 # Charge the destination mount for publication. Use new paths on every run.
 LIVEPAGE_NFS_ROOT="$REMOTE" LIVEPAGE_NFS_MODE=delay \
-  "$LIVEPAGE_BIN" serve "$APP" --prepare --layer "$REMOTE/layer" --json
+  "$LIVEPAGE_BIN" cache "$APP" --refresh --layer "$REMOTE/layer" --json
 LIVEPAGE_NFS_ROOT="$REMOTE" LIVEPAGE_NFS_MODE=delay \
-  "$LIVEPAGE_BIN" serve "$APP" --prepare --snapshot "$REMOTE/app.lp" --json
+  "$LIVEPAGE_BIN" cache "$APP" --vite --outDir "$REMOTE" --json
 
 # Set DIGEST to the digest from the previous command.
 LIVEPAGE_NFS_ROOT="$REMOTE" LIVEPAGE_NFS_MODE=delay \
-  LIVEPAGE_SNAPSHOT_DIGEST="$DIGEST" LIVEPAGE_SNAPSHOT_CACHE="$CACHE" \
-  node bench/storage.mjs "$APP" "$REMOTE/app.lp" --change "$EDIT" --runs 2
+  LIVEPAGE_CACHE_DIGEST="$DIGEST" LIVEPAGE_CACHE_DIR="$CACHE" \
+  node bench/storage.mjs "$APP" "$REMOTE/$DIGEST.lp" --change "$EDIT" --runs 2
 ```
 
-For a snapshot, `first` measures one miss if the cache is empty. The two following `samples` use the local copy. Repeat with `count` and a different empty cache to get a matched local control. Use 20 or more samples for p95. Keep the same install, binary and edits for both modes.
+For a cache file, `first` measures one miss if the cache is empty. The two following `samples` use the local copy. Repeat with `count` and a different empty cache to get a matched local control. Use 20 or more samples for p95. Keep the same install, binary and edits for both modes.
 
-The runner records `io.template` through template loading and `io.edit` from that point through the first save. A one-shot prepare writes a `livepage-io` JSON line to stderr. No path or source content appears in the counters. `byOp` breaks down metadata calls. A lookup, stat, link check, directory listing, directory creation, path resolution, open, create, sync, removal or publish counts once, including failed probes. A listing includes the entry types it returns. `reads` and `writes` count nonempty application transfers. A whole-file read counts once. A streamed snapshot can take multiple reads after one open.
+The runner records `io.cache` through cache loading and `io.edit` from that point through the first save. A cache build writes a `livepage-io` JSON line to stderr. No path or source content appears in the counters. `byOp` breaks down metadata calls. A lookup, stat, link check, directory listing, directory creation, path resolution, open, create, sync, removal or publish counts once, including failed probes. A listing includes the entry types it returns. `reads` and `writes` count nonempty application transfers. A whole-file read counts once. A streamed cache file can take multiple reads after one open.
 
 ```text
 serialNs = 20,000,000 × metadata + 200 × (readBytes + writeBytes)
 ```
 
-For example, the Miaoda dashboard checkout used 283 metadata calls and read 2,850,757 bytes. The serial estimate is 5,660 ms for metadata plus 570.2 ms for data. Compare this with `ready` from both modes. The [results](../PERF.md#nfs-cost-model) also show the effect of a local snapshot cache.
+For example, the Miaoda dashboard checkout used 283 metadata calls and read 2,850,757 bytes. The serial estimate is 5,660 ms for metadata plus 570.2 ms for data. Compare this with `ready` from both modes. The [results](../PERF.md#nfs-cost-model) also show the effect of a local cache.
 
-The model covers Rust discovery of Vite template checkouts, prepared caches, layer publication, snapshot files and detached public objects under `LIVEPAGE_NFS_ROOT`. Use the same root spelling for the tested paths. An operation on an alias outside that tree can escape the model. It excludes child tools, browser traffic, SQLite, kernel-internal operations and reads from stdin. It adds delay to the local operation. Use the elapsed fields to measure the full request, including local work and timer overhead.
+The model covers Rust discovery of Vite checkouts, cache reads, layer publication, cache files and detached public objects under `LIVEPAGE_NFS_ROOT`. Use the same root spelling for the tested paths. An operation on an alias outside that tree can escape the model. It excludes child tools, browser traffic, SQLite, kernel-internal operations and reads from stdin. It adds delay to the local operation. Use the elapsed fields to measure the full request, including local work and timer overhead.
 
 [slowfs](https://github.com/nirs/slowfs) delays individual FUSE operations. [nfsserve](https://github.com/huggingface/nfsserve) supports building a user-space NFSv3 server. Both approaches require a mounted filesystem for an application test. The mock works inside an ordinary sandbox. [NFS clients cache file attributes and lookup results](https://man7.org/linux/man-pages/man5/nfs.5.html), so these application counts can differ from network RPC counts. Use the pod benchmark above on a real mount to measure that difference.
 

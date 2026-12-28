@@ -22,7 +22,7 @@ async function fixture(t,entry='main.ts',source=original){
   const path=join(root,entry);
   await writeFile(path,source);
   const start=async(mode='serve',overrides={})=>{
-    const child=spawn(bin,['serve',root,'--entry',entry,...(mode==='pool'?['--template']:mode==='workspace'?['--workspace']:[])],{stdio:['ignore','pipe','inherit'],env:{...process.env,...overrides,LIVEPAGE_STORE:join(dir,'store')}});
+    const child=spawn(bin,['serve',root,'--entry',entry,...(mode==='pool'?['--pool']:mode==='workspace'?['--workspace']:[])],{stdio:['ignore','pipe','inherit'],env:{...process.env,...overrides,LIVEPAGE_STORE:join(dir,'store')}});
     const stop=async signal=>{if(child.exitCode==null&&!child.killed){child.kill(signal);await once(child,'exit')}};
     stops.push(stop);
     return {...JSON.parse((await once(child.stdout,'data',{signal:AbortSignal.timeout(15000)}))[0]),stop};

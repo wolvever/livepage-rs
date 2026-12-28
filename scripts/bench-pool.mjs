@@ -35,7 +35,7 @@ function interval(a,b){
 const workspaces = [], sockets = [], saved = [];
 
 async function snapshot() {
-  const dir = resolve(root, '.livepage-cache');
+  const dir = resolve(root, '.livepage/cache');
   const items = await readdir(dir).catch(e => {if (e.code === 'ENOENT') return []; throw e;});
   return Promise.all(items.sort().map(async file => {
     const {ino, size, mtimeMs} = await stat(resolve(dir, file));
@@ -116,7 +116,7 @@ async function edit(i) {
 
 report.cache = await snapshot();
 const store=await mkdtemp(resolve(tmpdir(),'livepage-pool-'));
-const launch=()=>spawn(bin,['serve',root,'--template','--entry',entry],{env:{...process.env,LIVEPAGE_STORE:store},stdio:['ignore','pipe','inherit']});
+const launch=()=>spawn(bin,['serve',root,'--pool','--entry',entry],{env:{...process.env,LIVEPAGE_STORE:store},stdio:['ignore','pipe','inherit']});
 const start = now();
 let pool=launch();
 let browser;

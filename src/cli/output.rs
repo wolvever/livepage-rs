@@ -53,34 +53,38 @@ pub(super) fn started(row: &Value) {
     println!("Stop     livepage stop {dir}");
 }
 
-pub(super) fn cache(root: &Path, value: &Value, machine: Format) -> Result<bool> {
+pub(super) fn cache(
+    root: &Path,
+    value: &Value,
+    machine: Format,
+    entry: Option<&str>,
+) -> Result<bool> {
     if machine == Format::Json {
         println!("{value}");
     } else {
         let path = text(&value["path"]);
-        let status = if value["hit"] == true {
-            "Reused"
-        } else {
-            "Cached"
-        };
         println!("{path}");
-        println!("{status}  {} B", value["bytes"]);
+        if let Some(bytes) = value["bytes"].as_u64() {
+            let status = if value["hit"] == true {
+                "Reused"
+            } else {
+                "Cached"
+            };
+            println!("{status}  {bytes} B");
+        } else {
+            show("cache", value, machine)?;
+        }
+        let arg = entry
+            .filter(|_| value.get("digest").is_none())
+            .map(|name| format!(" --entry {}", quote(name)))
+            .unwrap_or_default();
         println!(
-            "Reuse   livepage serve {} --template --snapshot {}",
+            "Reuse   livepage serve {} --workspace --cache {}{arg}",
             quote(&root.to_string_lossy()),
             quote(path)
         );
     }
     Ok(true)
-}
-
-pub(super) fn prepared(v: &Value, machine: Format, artifact: Option<&str>) -> Result<bool> {
-    if machine == Format::Text
-        && let Some(file) = artifact
-    {
-        println!("{}", std::env::current_dir()?.join(file).display());
-    }
-    show("prepare", v, machine)
 }
 
 pub(super) fn build(root: &Path, value: Value, machine: Format) -> Result<bool> {
@@ -240,7 +244,7 @@ pub fn show(name: &str, v: &Value, machine: Format) -> Result<bool> {
                 }
             }
         }
-        "prepare" => println!(
+        "cache" => println!(
             "{} compiled, {} reused, CSS {}, npm {}",
             v["compiled"],
             v["reused"],

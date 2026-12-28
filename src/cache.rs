@@ -13,7 +13,19 @@ use std::{
 use tempfile::NamedTempFile;
 
 const LIMIT: usize = 32 << 20;
-const DIR: &str = ".livepage-cache";
+pub fn directory(root: &Path) -> Result<PathBuf> {
+    let state = root.join(".livepage");
+    ensure!(
+        !crate::volume::is_symlink(&state),
+        "symlinked .livepage directory"
+    );
+    let dir = state.join("cache");
+    ensure!(
+        !crate::volume::is_symlink(&dir),
+        "symlinked cache directory"
+    );
+    Ok(dir)
+}
 
 #[derive(Default, Serialize, Deserialize)]
 struct Image {
@@ -134,8 +146,11 @@ fn dependencies(root: &Path) -> Option<blake3::Hasher> {
 
 impl Cache {
     pub fn open(root: &Path, graph: &mut Graph, usage: Usage) -> Result<Self> {
-        let dir = root.join(DIR);
-        ensure!(!dir.is_symlink(), "cache directory is a symbolic link");
+        Self::open_in(&directory(root)?, graph, usage)
+    }
+
+    pub fn open_in(dir: &Path, graph: &mut Graph, usage: Usage) -> Result<Self> {
+        ensure!(!dir.is_symlink(), "symlinked cache directory");
         let file = dir.join(digest(graph.entry.as_bytes()));
         let stamp = stamp();
         let mut image = if usage == Usage::Refresh {
@@ -286,10 +301,7 @@ impl Cache {
                 asset.output = Some(Arc::clone(&frame.css));
             }
             let payload = serde_json::to_vec(&self.image)?;
-            ensure!(
-                payload.len() + 32 <= LIMIT,
-                "template snapshot exceeds 32 MiB"
-            );
+            ensure!(payload.len() + 32 <= LIMIT, "native cache exceeds 32 MiB");
             let dir = self.file.parent().context("invalid cache path")?;
             if !dir.exists() {
                 fs::create_dir_all(dir)?;

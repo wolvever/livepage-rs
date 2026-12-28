@@ -9,11 +9,11 @@ import {pipeline} from 'node:stream/promises';
 import {parseArgs} from 'node:util';
 import {rpc,request} from '../tests/http.mjs';
 
-const {positionals:[root,snapshot],values:{runs,pipe,inspect,change,workspace:immediate}}=parseArgs({allowPositionals:true,options:{
+const {positionals:[root,cacheFile],values:{runs,pipe,inspect,change,workspace:immediate}}=parseArgs({allowPositionals:true,options:{
   workspace:{type:'boolean'},runs:{type:'string',default:'20'},pipe:{type:'boolean'},inspect:{type:'string'},change:{type:'string'}
 }});
 const count=Number(runs);
-if(!root||!Number.isInteger(count)||count<1||pipe&&!snapshot)throw Error('storage.mjs APP [SNAPSHOT] [--workspace] [--pipe] [--inspect TEXT] [--runs N] [--change EDIT.json]');
+if(!root||!Number.isInteger(count)||count<1||pipe&&!cacheFile)throw Error('storage.mjs APP [CACHE_FILE] [--workspace] [--pipe] [--inspect TEXT] [--runs N] [--change EDIT.json]');
 const bin=process.env.LIVEPAGE_BIN??resolve(process.env.CARGO_TARGET_DIR??'target','release/livepage');
 const profile=process.env.LIVEPAGE_NFS_ROOT;
 if(profile&&pipe)throw Error('Use a file for the NFS mock. The parent reads stdin outside LivePage.');
@@ -33,7 +33,7 @@ function pod(){
 }
 async function trial(){
   const start=now();
-  const child=spawn(bin,['serve',resolve(root),immediate?'--workspace':'--template','--json',...(snapshot?['--snapshot',pipe?'-':resolve(snapshot)]:[])],{
+  const child=spawn(bin,['serve',resolve(root),immediate?'--workspace':'--pool','--json',...(cacheFile?['--cache',pipe?'-':resolve(cacheFile)]:[])],{
     env:{...process.env,LIVEPAGE_BROWSER_WARM:inspect?'1':'0'},stdio:[pipe?'pipe':'ignore','pipe',profile?'pipe':'inherit']
   });
   const exit=once(child,profile?'close':'exit');
@@ -46,7 +46,7 @@ async function trial(){
   try{
     const line=once(createInterface({input:child.stdout}),'line',{signal:AbortSignal.timeout(profile?900000:90000)});
     const ready=Promise.race([line,exit.then(()=>{throw Error('pool exited before it was ready')})]);
-    const [[data]]=await Promise.all([ready,pipe?pipeline(createReadStream(snapshot),child.stdin):null]);
+    const [[data]]=await Promise.all([ready,pipe?pipeline(createReadStream(cacheFile),child.stdin):null]);
     const admin=JSON.parse(data);
     if(!admin.url)throw Error(admin.error??'missing service address');
     const sample={ready:elapsed(start)};
@@ -73,7 +73,7 @@ async function trial(){
 }
 async function measure(){
   const sample=await trial();
-  if(profile&&(!sample.io.template||!sample.io.edit))
+  if(profile&&(!sample.io.cache||!sample.io.edit))
     throw Error('Missing NFS counters. Build livepage with --features bench-nfs.');
   return sample;
 }
@@ -86,4 +86,4 @@ for(const field of Object.keys(first)){
   const sorted=samples.map(s=>s[field]).sort((a,b)=>a-b);
   if(count>=20)p95[field]=sorted[Math.ceil(.95*count)-1];
 }
-console.log(JSON.stringify({mode:pipe?'pipe':snapshot?'file':'checkout',before,after:pod(),first,p95,samples}));
+console.log(JSON.stringify({mode:pipe?'pipe':cacheFile?'file':'checkout',before,after:pod(),first,p95,samples}));
