@@ -12,7 +12,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-type Files = BTreeMap<String, Option<Arc<String>>>;
+pub(crate) type Files = BTreeMap<String, Option<Arc<String>>>;
 pub type Database = Arc<Journal>;
 pub struct Journal {
     path: PathBuf,
@@ -307,10 +307,19 @@ type Staged = BTreeMap<String, tempfile::NamedTempFile>;
 
 fn prepare(path: &Path, text: &str) -> Result<tempfile::NamedTempFile> {
     let dir = path.parent().context("missing parent")?;
-    fs::create_dir_all(dir)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-    if let Ok(old) = path.metadata() {
-        tmp.as_file().set_permissions(old.permissions())?;
+    // Most saves target existing directories. Avoid a failed mkdir and a
+    // metadata check for each file in the batch.
+    let mut tmp = match tempfile::NamedTempFile::new_in(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(dir)?;
+            tempfile::NamedTempFile::new_in(dir)?
+        }
+        result => result?,
+    };
+    match path.metadata() {
+        Ok(old) => tmp.as_file().set_permissions(old.permissions())?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
     }
     tmp.write_all(text.as_bytes())?;
     tmp.as_file().sync_all()?;
@@ -576,6 +585,10 @@ impl Workspace {
     }
 
     pub fn save(&mut self, origin: Origin) -> Result<()> {
+        self.commit(origin, &self.diff())
+    }
+
+    pub(crate) fn commit(&mut self, origin: Origin, changes: &Files) -> Result<()> {
         let revision = self.project.graph.draft.revision;
         ensure!(
             self.project
@@ -587,7 +600,6 @@ impl Workspace {
         if revision == self.saved {
             return Ok(());
         }
-        let changes = self.diff();
         let patch = if self.pool {
             let spans: BTreeMap<_, _> = changes
                 .iter()
@@ -598,7 +610,7 @@ impl Workspace {
                 .collect();
             serde_json::to_string(&spans)?
         } else {
-            serde_json::to_string(&changes)?
+            serde_json::to_string(changes)?
         };
         let disk = !self.pool && origin == Origin::Agent && !changes.is_empty();
         // A checkout is a disposable mirror. Never write the template.
@@ -614,7 +626,7 @@ impl Workspace {
                         .map(|(k, v)| (k.to_owned(), v.clone()))
                         .collect()
                 };
-                (checkout.path(), subset(&self.prior), subset(&changes))
+                (checkout.path(), subset(&self.prior), subset(changes))
             });
         if let Some((dir, before, _)) = &mirror {
             for (name, old) in before {
@@ -635,7 +647,7 @@ impl Workspace {
         let staged = if disk {
             Some(std::thread::scope(|scope| -> Result<_> {
                 let job =
-                    std::thread::Builder::new().spawn_scoped(scope, || stage(root, &changes))?;
+                    std::thread::Builder::new().spawn_scoped(scope, || stage(root, changes))?;
                 transaction(&self.db, |db| {
                     ensure!(
                         head(db, &self.id)? == self.saved,
@@ -657,7 +669,7 @@ impl Workspace {
         };
         let commit = || -> Result<()> {
             if let Some(files) = staged {
-                write(root, &self.prior, &changes, files?)?;
+                write(root, &self.prior, changes, files?)?;
             }
             if let Some((dir, before, after)) = &mirror {
                 write(dir, before, after, Staged::new())?;
@@ -678,7 +690,7 @@ impl Workspace {
 
         if let Err(error) = commit() {
             if disk {
-                write(root, &changes, &self.prior, Staged::new())?;
+                write(root, changes, &self.prior, Staged::new())?;
                 lock(&self.db)?.execute("DELETE FROM recovery WHERE id=?", [&self.id])?;
             }
             if let Some((dir, before, after)) = &mirror {

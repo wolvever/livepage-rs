@@ -2,7 +2,76 @@
 
 28 December 2026 · Apple M1, 16 GiB, external T7, Chrome 159.0.8154.113. Seven Miaoda projects and [30 pinned public projects](bench/projects.json).
 
-## Four-file Field Notes rewrite with fresh Chrome
+## FULL sync and direct file writes in Field Notes
+
+28 December 2026 · Miaoda React release/1217, React 18.3.1, Vite 8.3.8 and Node 24.22.2. Each of 100 trials started a new daemon and full Chrome with a fresh profile. Edits began immediately after the first DOM check, with no settling delay. The local trials used a new checkout. The pool trials used a new private SQLite store. Both used prepared caches with no import hints. The [previous run](https://github.com/wolvever/livepage-rs/blob/a36f3720e1ce57af8e065dfd2e1af57e2ea03e78/PERF.md) used the same files and timing method. One-minute system load averages at trial group boundaries ranged from 22 to 32. These are separate runs under varying load.
+
+**The 100 ms p95 target is still open.** The rewrite fell from 430 to 295 ms at p95. All 40 timed rewrites produced one four-file SQLite revision each. The next caption and CSS changes each produced one more revision. A read-only database check after shutdown verified the patch sizes. The next caption edit regressed from 146 to 173 ms at p95. First CSS and import edits improved but still missed the target. All 100 trials passed the page and revision checks.
+
+### Write through verified preview
+
+All times are milliseconds. p95 uses the nearest rank. The two parts of a rewrite add up per trial. Their percentiles cannot be added.
+
+| Operation | Trials | Previous p95 | Median | p95 | Max | Under 100 ms |
+|---|---:|---:|---:|---:|---:|---:|
+| Four-file rewrite | 40 | 430.0 | 168.4 | 295.0 | 308.9 | 8/40 |
+| Source writes alone | 40 | 232.6 | 91.5 | 197.3 | 218.0 | 24/40 |
+| Last write to verified result | 40 | 245.8 | 78.7 | 111.6 | 115.1 | 36/40 |
+| Next caption edit | 40 | 146.1 | 65.3 | 172.7 | 188.1 | 29/40 |
+| Next CSS edit | 40 | 155.2 | 50.7 | 100.2 | 183.4 | 37/40 |
+| First CSS edit in finished app | 20 | 139.0 | 71.2 | 120.4 | 192.5 | 13/20 |
+| First date-fns import in finished app | 20 | 192.4 | 85.4 | 158.5 | 162.3 | 12/20 |
+| Four files in one pool request through preview | 20 | 236.0 | 127.1 | 293.1 | 347.2 | 3/20 |
+| Pool request through FULL commit | 20 | 171.2 | 71.2 | 239.2 | 293.4 | 11/20 |
+| Pool preview after commit | 20 | 64.8 | 52.8 | 57.8 | 58.0 | 20/20 |
+
+The rewrite clock includes directory creation and ordinary writes of 35,371 bytes from memory in this order — two TypeScript helpers, plain CSS and the importing TSX page. It ends when the CLI confirms both the expected text in Chrome and matching `revision` and `savedRevision` from LivePage. CSS checks also require the computed color. On the finished app the first edit alternates between appending a CSS rule and importing `format` to render a year. The first page load is timed separately. The checks measure DOM and style, excluding display scanout.
+
+The pool test sends all four sources in one `POST /v2/editor/draft` request, waits for the FULL commit and checks Chrome through `POST /v2/preview`. It stores changes in a private overlay and avoids writing a checkout. Both requests use the same HTTP connection. Pool p95 rose from 236 to 293 ms. The commit reached 239 ms at p95, while all 20 post-commit previews finished within 58 ms. The pool already saved this request in one transaction. It does not use the local watcher.
+
+### File I/O and durability
+
+- The local watcher groups new helpers and styles on a prepared React page for up to 200 ms. An existing file, component or matching `--after` ends the wait. A slower writer can still produce multiple revisions. Use one API request when the edit must be one revision.
+- The watcher reuses directory checks within a batch. On supported macOS and Linux versions it opens a source once, refuses symlinks and reads the same file descriptor it checked.
+- Read-only sandbox checks can start during the local FULL commit. A matching `--after` check waits for the result of the commit. Tests block the database, force an insert failure and check that the saved revision stays unchanged. A separate test kills the daemon after success, restarts and undoes all four files together.
+
+Sixteen rewrites spent at least 100 ms on direct writes alone. Even after the last write, p95 was 111.6 ms. That interval includes any remaining watcher work, SQLite sync, CLI and browser work.
+
+Five additional profiled runs used the same workload with `LIVEPAGE_PROFILE=1`. Four grouped all four files. In those four runs the watcher read the batch in 0.14–0.39 ms, the server rendered in 6.59–10.15 ms and SQLite sync took 14.56–39.72 ms. In the fifth run the writer took 266 ms, crossed the 200 ms window and produced two commits. Those syncs took 65.90 and 22.27 ms. The read timer starts after notification and grouping.
+
+A separate disk check wrote the same sources and made one FULL SQLite commit per run. I ran six trials each with no browser, a new blank Chrome page, and a new blank Chrome page at lower disk priority. Without Chrome, the file writes took 2–3 ms. With Chrome on the same volume they took 2–390 ms. Lowering the browser's disk priority still produced writes up to 249 ms, so the default priority stays unchanged. These small samples show contention on this machine. They do not identify a single cause for every slow edit.
+
+### Launch and resources
+
+Each cell gives median / p95. Launch starts before the daemon command. Initial check includes launch. The 200 ms sampler sums CPU and physical footprint across LivePage and its children, including Chrome. Peak is the largest simultaneous footprint per run. Disk counts use macOS per-process bytes, excluding the external writer and client. Short-lived processes and spikes can be missed. The rewrite row includes both later edits.
+
+| Case | URL ms | Initial check ms | CPU s | Peak MiB | Disk read KiB | Disk written KiB |
+|---|---:|---:|---:|---:|---:|---:|
+| Rewrite | 286 / 1,340 | 1,100 / 11,225 | 1.44 / 1.60 | 228 / 251 | 2,160 / 11,280 | 1,780 / 2,076 |
+| CSS first | 260 / 1,271 | 1,072 / 1,912 | 1.44 / 1.49 | 231 / 241 | 894 / 11,896 | 1,484 / 1,896 |
+| Import first | 309 / 1,107 | 1,094 / 10,450 | 1.44 / 1.51 | 230 / 243 | 868 / 11,244 | 1,484 / 1,908 |
+| Pool | 75 / 146 | 1,031 / 12,270 | 1.31 / 1.40 | 207 / 223 | 24 / 11,932 | 1,242 / 1,768 |
+
+### Codex Desktop replay
+
+One fixed-source replay ran via the LivePage skill in the ongoing Desktop chat using isolated app and browser data. The script took 16.27 s from launch through stop. It created a Markdown note, edited it and verified the rendered text after reload. I checked the desktop and mobile screenshots. All three lint checks passed. All 406 files in the 15,474,265-byte ZIP matched a fresh directory build byte for byte.
+
+| Operation | Time or count |
+|---|---:|
+| URL / launch through first DOM check | 146 / 1,013 ms |
+| Four-file writes / total through verified preview | 142 / 222 ms |
+| Create / edit / reload note | 68 / 37 / 136 ms |
+| Desktop / mobile screenshot | 129 / 74 ms |
+| Caption / CSS edit through verification | 54 / 33 ms |
+| Full / changed / final lint | 2,902 / 1,220 / 720 ms |
+| First / second build | 6,107 / 2,813 ms |
+| ZIP / separate build / byte comparison | 291 / 309 / 70 ms |
+| Sampled CPU / peak physical footprint | 15.44 s / 1,612 MiB |
+| CLI commands / browser checks / command retries | 18 / 9 / 0 |
+
+The scripted replay and screenshot retrieval used two Desktop tool calls. Session counters across those calls recorded 176,050 input tokens including 175,313 cached, and 149 output tokens. These counters include the long chat context and exclude script preparation and subsequent analysis. They cannot be compared with an independent coding turn.
+
+## Previous four-file Field Notes rewrite with fresh Chrome
 
 28 December 2026 · Miaoda React release/1217, React 18.3.1, Vite 8.3.8, Node 24.22.2. A four-file rewrite starts at the sample page. A separate first-edit test starts with the finished app. Both caches use the installed starter dependencies and **no** `livepage.imports` hints.
 

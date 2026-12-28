@@ -127,6 +127,8 @@ A plain preview uses the current session. Add a selector to inspect the first ma
 
 After a direct edit use `--after FILE` with the relative source path. LivePage hashes the current text and waits for that revision. Use `--mobile` for 390×844 or `--viewport 1440x900` to check responsive layouts. These options set the sandbox viewport. They leave the browser identity and input devices unchanged. Each call defaults to 1280×720. After actions, run `preview --reload --expect TEXT` within 30 seconds to check persistence. Switching workspaces or memory pressure can discard sandbox state earlier. Screenshots with `--json` include the path, byte count and inspection fields.
 
+On a prepared React page, write new helpers and plain CSS first. Write the component that imports them last, then run `preview --sandbox --after src/Page.tsx` with that component's path. The local watcher can group up to eight new JS, TS or CSS paths under `src/` for up to 200 ms. An existing file, component or matching `--after` ends the wait. The browser can check the page during the FULL sync. Check that `savedRevision` equals `revision` before relying on the save. For a guaranteed single revision, send one `changes` map to `POST /v2/editor/draft`.
+
 For quick feedback use `lint --changed` after a clean lint. A live worker can narrow Biome and ESLint to changed scripts under src. Full checks run on a cold worker, after errors, deletions or rule changes, and for large trees. TypeScript checks the project and reuses incremental state with installed tsgo. Project tools take precedence over nested Miaoda devkit tools. Run `lint` before release.
 
 ## Actions and project development

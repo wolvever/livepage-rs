@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex, Weak, mpsc},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tempfile::TempDir;
 
@@ -41,7 +41,7 @@ impl Hub {
         // workspace must not delay file notifications in every other workspace.
         let runtime = tokio::runtime::Handle::try_current()?;
         let base = root.path().to_path_buf();
-        let watcher = watch(root.path(), Duration::from_millis(2), move |paths| {
+        let watcher = watch(root.path(), None, move |paths| {
             let mut batches = BTreeMap::<PathBuf, Paths>::new();
             for path in paths {
                 if let Ok(tail) = path.strip_prefix(&base)
@@ -91,7 +91,7 @@ pub(super) fn local(app: &Shared, dir: &Path) -> Result<RecommendedWatcher> {
         .filter(|_| app.entry.starts_with("src/") && dir.ends_with("src"));
     let tasks = root.map(|base| base.join("tasks"));
     let mut task_watch = None;
-    let mut watcher = watch(dir, Duration::from_millis(1), move |mut paths| {
+    let mut watcher = watch(dir, Some(app), move |mut paths| {
         // Watch only src and tasks recursively. A shallow parent watch picks
         // up a new tasks folder without traversing the install.
         if let Some(folder) = &tasks
@@ -100,10 +100,7 @@ pub(super) fn local(app: &Shared, dir: &Path) -> Result<RecommendedWatcher> {
             drop(task_watch.take());
             if folder.is_dir() && !folder.is_symlink() {
                 let handle = weak.clone();
-                task_watch = watch(folder, Duration::from_millis(1), move |batch| {
-                    dispatch(&handle, batch)
-                })
-                .ok();
+                task_watch = watch(folder, None, move |batch| dispatch(&handle, batch)).ok();
             }
             // A rename can introduce a complete tree before the watcher starts.
             if let Some(app) = weak.upgrade()
@@ -150,12 +147,82 @@ fn collect_pages(root: &Path, paths: &mut Paths) {
     }
 }
 
+// New helpers often precede the component importing them. Hold only paths,
+// never the workspace lock. A page change or an explicit --after ends the wait.
+pub(super) enum Notice {
+    Paths(Vec<PathBuf>),
+    After(String),
+}
+
+fn helpers(app: &Weak<App>, paths: &Paths) -> bool {
+    if paths.len() > 8 {
+        return false;
+    }
+    let Some(app) = app.upgrade() else {
+        return false;
+    };
+    let Ok(w) = app.project.try_lock() else {
+        return false;
+    };
+    w.latest()
+        && w.project.prepared_page()
+        && w.project
+            .frame
+            .as_ref()
+            .and_then(|f| f.site.as_ref())
+            .is_some_and(|site| site.contains_key(crate::prepared::rewrite::INDEX))
+        && paths.iter().all(|path| {
+            path.strip_prefix(&w.project.root)
+                .ok()
+                .and_then(|p| p.to_str())
+                .is_some_and(|name| {
+                    name.starts_with("src/")
+                        && matches!(name.rsplit_once('.'), Some((_, "ts" | "js" | "css")))
+                        && !w.project.graph.draft.contains(name)
+                })
+        })
+}
+
+fn collect(rx: &mpsc::Receiver<Notice>, local: Option<&Weak<App>>, first: Vec<PathBuf>) -> Paths {
+    let start = Instant::now();
+    let mut paths = Paths::from_iter(first);
+    // Keep the short coalescing window for ordinary saves and atomic renames.
+    thread::sleep(Duration::from_millis(if local.is_some() { 1 } else { 2 }));
+    let mut flush = false;
+    loop {
+        for msg in rx.try_iter().take(256) {
+            match msg {
+                Notice::Paths(extra) => paths.extend(extra),
+                Notice::After(name) => flush |= paths.iter().any(|p| p.ends_with(&name)),
+            }
+        }
+        if flush || !local.is_some_and(|app| helpers(app, &paths)) {
+            break;
+        }
+        let Some(left) = Duration::from_millis(200).checked_sub(start.elapsed()) else {
+            break;
+        };
+        match rx.recv_timeout(left) {
+            Ok(Notice::Paths(extra)) => paths.extend(extra),
+            Ok(Notice::After(name)) => flush = paths.iter().any(|p| p.ends_with(&name)),
+            Err(_) => break,
+        }
+    }
+    paths
+}
+
 fn watch(
     dir: &Path,
-    debounce: Duration,
+    local: Option<&Shared>,
     mut handle: impl FnMut(Paths) + Send + 'static,
 ) -> Result<RecommendedWatcher> {
     let (tx, rx) = mpsc::channel();
+    if let Some(app) = local {
+        app.flush
+            .set(tx.clone())
+            .map_err(|_| anyhow!("watcher already registered"))?;
+    }
+    let weak = local.map(Arc::downgrade);
     let mut watcher =
         notify::recommended_watcher(move |result: notify::Result<notify::Event>| match result {
             Ok(mut event) if !event.kind.is_access() => {
@@ -169,7 +236,7 @@ fn watch(
                     });
                 }
                 if !event.paths.is_empty()
-                    && let Err(e) = tx.send(event.paths)
+                    && let Err(e) = tx.send(Notice::Paths(event.paths))
                 {
                     eprintln!("watch: {e}")
                 }
@@ -180,9 +247,107 @@ fn watch(
     watcher.watch(dir, RecursiveMode::Recursive)?;
     thread::spawn(move || {
         while let Ok(first) = rx.recv() {
-            thread::sleep(debounce);
-            handle(first.into_iter().chain(rx.try_iter().flatten()).collect());
+            if let Notice::Paths(paths) = first {
+                handle(collect(&rx, weak.as_ref(), paths));
+            }
         }
     });
     Ok(watcher)
+}
+
+// Open once, refuse symlinks through the entire path and read the handle
+// we checked. A transient error must never turn into a deletion.
+pub(super) enum Source {
+    Ignore,
+    Missing,
+    Text(String),
+}
+
+pub(super) fn read(path: &Path) -> Result<Source> {
+    use livepage_rs::MAX_BYTES;
+    use std::{
+        fs::File,
+        io::{ErrorKind, Read},
+    };
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let file = {
+        use rustix::{
+            fs::{Mode, OFlags},
+            io::Errno,
+        };
+        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK;
+        #[cfg(target_os = "macos")]
+        let opened = rustix::fs::open(path, flags | OFlags::NOFOLLOW_ANY, Mode::empty());
+        #[cfg(target_os = "linux")]
+        let opened = rustix::fs::openat2(
+            rustix::fs::CWD,
+            path,
+            flags,
+            Mode::empty(),
+            rustix::fs::ResolveFlags::NO_SYMLINKS,
+        );
+        match opened {
+            Ok(fd) => Some(File::from(fd)),
+            Err(Errno::NOENT) => return Ok(Source::Missing),
+            Err(Errno::LOOP | Errno::NXIO) => return Ok(Source::Ignore),
+            // Older kernels and container profiles may not provide openat2.
+            Err(Errno::NOSYS | Errno::INVAL | Errno::PERM) => None,
+            Err(e) => return Err(e.into()),
+        }
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let file: Option<File> = None;
+    let file = if let Some(f) = file {
+        f
+    } else {
+        match path.symlink_metadata() {
+            Ok(m) if m.is_symlink() => return Ok(Source::Ignore),
+            Ok(m) if !m.is_file() => return Ok(Source::Missing),
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Source::Missing),
+            Err(e) => return Err(e.into()),
+        }
+        if path.canonicalize()? != path {
+            return Ok(Source::Ignore);
+        }
+        File::open(path)?
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Ok(Source::Missing);
+    }
+    let limit = u64::try_from(MAX_BYTES)?;
+    if meta.len() > limit {
+        return Ok(Source::Ignore);
+    }
+    let mut text = String::with_capacity(usize::try_from(meta.len())?);
+    file.take(limit + 1).read_to_string(&mut text)?;
+    Ok(if text.len() > MAX_BYTES {
+        Source::Ignore
+    } else {
+        Source::Text(text)
+    })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    #[test]
+    fn checked_read_rejects_symlinks_and_tracks_real_deletions() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        std::fs::create_dir(root.join("src"))?;
+        let path = root.join("src/page.ts");
+        std::fs::write(&path, "hello")?;
+        symlink(&path, root.join("direct.ts"))?;
+        symlink(root.join("src"), root.join("alias"))?;
+        assert!(matches!(read(&path)?,Source::Text(ref t) if t=="hello"));
+        for name in ["direct.ts", "alias/page.ts"] {
+            assert!(matches!(read(&root.join(name))?, Source::Ignore));
+        }
+        std::fs::remove_file(&path)?;
+        assert!(matches!(read(&path)?, Source::Missing));
+        Ok(())
+    }
 }

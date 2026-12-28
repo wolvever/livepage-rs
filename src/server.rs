@@ -49,6 +49,8 @@ struct Status {
     clients: usize,
     #[serde(skip)]
     heading: Option<String>,
+    #[serde(skip)]
+    committing: Option<Arc<store::Files>>,
 }
 
 type Probe = (Value, tokio::sync::oneshot::Sender<Value>);
@@ -145,6 +147,7 @@ struct App {
     template: Option<Arc<Template>>,
     closed: watch::Sender<bool>,
     changed: Notify,
+    flush: std::sync::OnceLock<std::sync::mpsc::Sender<files::Notice>>,
 }
 
 type Shared = Arc<App>;
@@ -194,6 +197,7 @@ impl App {
             template,
             closed: watch::channel(false).0,
             changed: Notify::new(),
+            flush: Default::default(),
         }))
     }
 
@@ -230,15 +234,20 @@ impl App {
             // A local watcher has already read the new bytes from disk. Show
             // them while checkpointing. API and pool saves still commit first.
             if save == Some(Origin::Watcher) && !w.pool && !frame.incomplete {
+                let changes = Arc::new(w.diff());
                 {
                     let mut status = self.status();
                     status.waiting = false;
                     status.revision = frame.revision;
                     status.error = None;
+                    status.committing = Some(Arc::clone(&changes));
+                    self.latest.send_replace(Some(Arc::clone(frame)));
                 }
-                self.latest.send_replace(Some(Arc::clone(frame)));
-                let saved = w.save(Origin::Watcher);
+                // Let read-only sandbox queries start while the disk sync runs.
+                self.changed.notify_waiters();
+                let saved = w.commit(Origin::Watcher, &changes);
                 let mut status = self.status();
+                status.committing = None;
                 status.saved = w.saved;
                 if let Err(e) = saved {
                     status.error = Some(format!("checkpoint failed: {e}"));
@@ -525,6 +534,9 @@ impl App {
             .as_ref()
             .map_or(project.root.as_path(), |c| c.path());
         let mut changes = BTreeMap::new();
+        let mut outputs = crate::manifest::Manifest::default();
+        let mut sources = BTreeSet::new();
+        let mut timing = crate::profile::Startup::start();
         for path in paths {
             let Some(name) = path.strip_prefix(root).ok().and_then(|p| p.to_str()) else {
                 continue;
@@ -546,22 +558,24 @@ impl App {
                     .ancestors()
                     .skip(1)
                     .take_while(|dir| *dir != root)
-                    .any(|dir| crate::bundle::is_output(root, dir))
+                    .any(|dir| {
+                        if sources.contains(dir) {
+                            return false;
+                        }
+                        if outputs.is_output(root, dir) {
+                            return true;
+                        }
+                        sources.insert(dir);
+                        false
+                    })
             {
                 continue;
             }
-            // Reuse one metadata lookup. A transient storage error is not a deletion.
-            let meta = match path.symlink_metadata() {
-                Ok(meta) if meta.is_symlink() => continue,
-                Ok(meta) => Some(meta),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                Err(e) => return Err(e.into()),
-            };
-            if let Some(meta) = meta.filter(|m| m.is_file()) {
-                if meta.len() > u64::try_from(MAX_BYTES)? || path.canonicalize()? != *path {
-                    continue;
-                }
-                let text = fs::read_to_string(path)?;
+            let source = files::read(path)?;
+            if matches!(source, files::Source::Ignore) {
+                continue;
+            }
+            if let files::Source::Text(text) = source {
                 // Truncating an existing file and writing its replacement can
                 // arrive as two events. Recheck this batch once without holding
                 // the workspace lock. A deliberate empty save still commits.
@@ -594,6 +608,14 @@ impl App {
             }
         }
         if !changes.is_empty() {
+            timing.mark("watch-read");
+            if std::env::var_os("LIVEPAGE_PROFILE").as_deref() == Some("1".as_ref()) {
+                eprintln!(
+                    "livepage watch paths={} changes={}",
+                    paths.len(),
+                    changes.len()
+                );
+            }
             let edit = Edit {
                 base: draft.revision,
                 changes,

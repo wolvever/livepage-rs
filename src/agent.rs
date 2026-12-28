@@ -30,19 +30,21 @@ impl Client {
                 Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
                 Err(std::fs::TryLockError::WouldBlock) => {}
             }
-            // An empty project may announce its URL before registration.
-            for _ in 0..100 {
-                if file.is_file() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
         }
-        ensure!(
-            file.is_file(),
-            "no preview in {}. Run livepage dev",
-            root.display()
-        );
+        // A blank project may announce its URL before registration. Probe
+        // once on the normal path and retry only while the file is absent.
+        let attempts = if cfg!(unix) { 100 } else { 0 };
+        for i in 0..=attempts {
+            if file.is_file() {
+                break;
+            }
+            ensure!(
+                i < attempts,
+                "no preview in {}. Run livepage dev",
+                root.display()
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let data: Value = serde_json::from_slice(&std::fs::read(file)?)?;
         Self::connect(
             data["url"].as_str().context("missing URL")?,
