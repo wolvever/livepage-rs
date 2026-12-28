@@ -1,8 +1,9 @@
-// Run one prepared template at a time. Each sample owns a new workspace
+// Run one cached project at a time. Each sample owns a new workspace
 // and origin, one navigation and exactly one source change.
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
-import {readFileSync} from 'node:fs';
+import {readFileSync,mkdtempSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {createInterface} from 'node:readline';
 import {chromium} from 'playwright-core';
@@ -100,7 +101,7 @@ export async function measure({app,name,sha,mode,args=[],file,label,sourceRoot=a
     delete env.LIVEPAGE_TOKEN;
     delete env.LIVEPAGE_URL;
     const source=readFileSync(join(sourceRoot,file),'utf8');
-    const serve=['serve',launches?'--workspace':'--template',...args,'--json'];
+    const serve=['serve',launches?'--workspace':'--pool',...args,'--json'];
     if(launches&&editing)throw Error('startup workspace is a prepared preview');
     const start=now();
     child=spawn(bin,serve,{cwd:app,env,stdio:['ignore','pipe','pipe'],detached:true});
@@ -210,19 +211,49 @@ export async function measure({app,name,sha,mode,args=[],file,label,sourceRoot=a
     }
     if(launches){
       r.stage='restart';
-      r.launchMs=[];
+      // Each startup owns a new journal. Keep Chrome open and time all work
+      // from process launch. No preloaded frame or previously saved database.
+      r.restarts=[];
       for(let i=0;i<launches;i++){
+        if(freshContext)await openPage();
+        const parent=mkdtempSync(join(tmpdir(),'lp-journal-'));
+        const fresh={...env,LIVEPAGE_STORE:join(parent,'store')};
         const t=now();
-        const proc=spawn(bin,serve,{cwd:app,env,stdio:['ignore','pipe','ignore']});
+        const proc=spawn(bin,serve,{cwd:app,env:fresh,stdio:['ignore','pipe','pipe'],detached:true});
         const done=once(proc,'exit');
+        const io=[];
+        createInterface({input:proc.stderr}).on('line',line=>{
+          if(line.startsWith('livepage-io '))io.push(JSON.parse(line.slice(12)));
+        });
         try{
           const [line]=await Promise.race([once(createInterface({input:proc.stdout}),'line',{signal:AbortSignal.timeout(30000)}),
             done.then(()=>{throw Error('restart exited')})]);
-          if(!JSON.parse(line).workspace?.previewUrl)throw Error('restart failed');
-          r.launchMs.push(ms(t));
-        }finally{proc.kill();await done}
+          const w=JSON.parse(line).workspace;
+          if(!w?.previewUrl)throw Error('restart failed');
+          const row={launch:ms(t)};
+          await page.goto(w.previewUrl,{waitUntil:'domcontentloaded',timeout:20000});
+          await visible(page,label);
+          row.visible=ms(t);
+          const {changes,next}=change({file,label,name,source,logic,expression},count+i+1);
+          const edit=now();
+          const res=await request(w,'editor/draft',{base:0,changes});
+          if(!res.ok||(await res.json()).savedRevision!==1)throw Error('first save failed');
+          row.save=ms(edit);
+          await visible(page,next);
+          row.edit=ms(edit);
+          if(errors.length)throw Error(errors[0]);
+          if(storage.LIVEPAGE_NFS_ROOT&&(!io.some(x=>x.stage==='edit')||io.some(x=>x.serialNs!==0)))
+            throw Error('expected a cached startup and local save');
+          r.restarts.push(row);
+        }finally{
+          if(proc.exitCode===null&&proc.signalCode===null)process.kill(-proc.pid,'SIGTERM');
+          await done;
+          rmSync(parent,{recursive:true,force:true});
+          if(freshContext)await page.close();
+        }
       }
-      if(launches>=20)r.launchP95Ms=percentile(r.launchMs,.95);
+      if(launches>=20)for(const k of ['launch','visible','save','edit'])
+        r[k+'P95Ms']=percentile(r.restarts.map(s=>s[k]),.95);
     }
     r.status='ok';
     delete r.stage;

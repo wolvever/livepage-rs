@@ -90,22 +90,20 @@ Use `--vite` for a trusted local project with an installed Vite and `index.html`
 
 `--steps` runs in the sandbox. It accepts a unique CSS selector or an `@` reference from a recent sandbox inspection. If the reference expired, inspect again. Avoid repeating a click when checking the result of a previous action. Use `--expect` or `--route` on a read.
 
-### Prepared previews
+### Cached previews
 
-For the first preview, run `livepage serve ./shop --workspace`. Read `workspace.previewUrl` from the private startup record. This starts the same pool as `--template` and assigns the first workspace immediately. You can add `--snapshot FILE` to start from a prepared Vite snapshot.
-
-Use `livepage cache ./shop` for a reusable Vite snapshot. Add `--outDir /scratch/templates` to keep the cache outside the checkout. The command prints an absolute file path and a command to start a pool from that file. Use `--json` for `path`, `digest`, `bytes` and `hit`. For a snapshot already on a mount, [prefetch it before starting the pool](vite-workspaces.md#prefetch-before-the-first-workspace) with `livepage cache /app --snapshot /templates/shop.lp`.
-
-For an app with installed Vite, a root lockfile and index.html, preparation and pools select Vite when the project has a Vite config or a standard Vite dev script. Use `--vite` to select it explicitly. An explicit `--entry` disables automatic selection. Prepare once after installing dependencies. See [Vite workspaces](vite-workspaces.md) for remote filesystems and object storage.
+Run `livepage cache DIR` once. Then start one or more workspaces from the same directory.
 
 ```sh
-livepage serve ./shop --prepare
-livepage dev ./shop --vite
-# Or run a pool for many agents
-livepage serve ./shop --template
+livepage cache ./shop
+livepage serve ./shop --workspace
 ```
 
-Preparation builds a preview for the `/site/` prefix. The startup record reports `prepared`. A pool requires a valid prepared page. A local preview can start the development server on a miss. A second preparation can reuse the page. On Unix the source index checks file identity, size and both modification and change times before reusing bytes. The scan still detects new and deleted files. Keep the template immutable. Use `--refresh` if you replace an installation in place or change build inputs outside the captured tree, lockfile and public environment.
+The cache defaults to `.livepage/cache`. The cache command prints the path and a reuse command. JSON output includes `path` and `hit`. Vite also reports the file digest and byte count. Native builds report module and dependency reuse. An ordinary source folder can be a template. A workspace holds its own changes. Read `workspace.previewUrl` from the private startup record. For an unassigned pool, use `--pool`.
+
+LivePage detects Vite from the local installation, lockfile, index.html and a Vite configuration or standard dev script. Use `--vite` to force Vite or `--entry FILE` to choose a native entry. Repeat that choice on the serve command. The server checks the project for changes when it uses a cache directory. Use `cache DIR --refresh` after changing external inputs. The Vite preview uses the `/site/` prefix. Use a separate build for deployment.
+
+To store the cache elsewhere, use `cache DIR --outDir PATH`. To open one exact Vite revision without scanning the source, pass its `.lp` file to `serve DIR --cache FILE`. This opens a workspace by default. For a remote file use [local prefetch](vite-workspaces.md#prefetch-before-the-first-workspace). Use `dev DIR --vite` to work directly on a checkout.
 
 In a Vite pool, an empty create request serves the prepared page with no development server. For an agent, use `{"editing":true}` on the [workspace request](api.md). This starts the project's installed Vite, warms up to 32 modules from the HTML entries and loads the development page on the first navigation. Changes that Vite can hot-update stay in that frame. Config edits or changes without an accepting module can still reload the app.
 
@@ -119,11 +117,11 @@ A prepared React 18+ or Vue 3 page can update one marked text child in place. Fo
 
 A browser can retain many old documents when a tab visits different ports on the same site. The local pool alternates batches between `127.0.0.1` and `localhost` so Chrome can release the previous renderer. Use the returned URLs unchanged. Each workspace keeps the same host for its lifetime.
 
-Prepared projects can reuse a separate default relative-base production build across process restarts. This cache only applies to the initial disk revision. An edited workspace generates its own release. Preparation with `--refresh` clears the shared release. Keep `.livepage-cache` private. It can include source, assets, executable project code and build products.
+Prepared projects can reuse a separate default relative-base production build across process restarts. This cache only applies to the initial disk revision. An edited workspace generates its own release. Preparation with `--refresh` clears the shared release. Keep `.livepage/cache` private. It can include source, assets, executable project code and build products.
 
 `LIVEPAGE_MAX_FRAMEWORKS` limits live framework workers per process. The default is the smaller of four and the worker count. On cgroup v2, admission checks current free memory and concurrent reservations against the smaller finite memory limit. The default framework allowance is 512 MiB per worker. Change it with `LIVEPAGE_FRAMEWORK_MIB`. With a reservation of 512 MiB or less, pooled Vite processes favor smaller heaps and use 4 MiB V8 semi-spaces unless `NODE_OPTIONS` sets their size. A larger reservation keeps the Node defaults and can reduce latency. This setting does not cap RSS. `LIVEPAGE_BROWSER_MIB` sets the startup allowance for the inspector. The default is 96 MiB for Headless Shell and 224 MiB for full Chrome. A service that warms Chrome reserves 224 MiB by default for admission. Close unused workspaces to free slots. A parked browser closes after another 15 idle seconds. These controls cannot enforce a per-process maximum.
 
-For a local Vite preview in a sandbox, add `--layer /templates/shop` to preparation. Use a new path outside the source tree. Mount that directory read-only as the lower layer of a fresh writable overlay. Set `LIVEPAGE_VITE_MOUNT` to its private merged directory for one `dev --vite` run. Livepage checks the file index and writes only changes. The sandbox must create and remove the mount. A second worker cannot claim the same view. Without the mount, Livepage uses a temporary snapshot. Pool workers always use private snapshots.
+For a local Vite preview in a sandbox, add `--layer /templates/shop` to `livepage cache ./shop`. Use a new path outside the source tree. Mount that directory read-only as the lower layer of a fresh writable overlay. Set `LIVEPAGE_VITE_MOUNT` to its private merged directory for one `dev --vite` run. Livepage checks the file index and writes only changes. The sandbox must create and remove the mount. A second worker cannot claim the same view. Without the mount, Livepage uses a temporary copy. Pool workers use private working directories.
 
 ### Project scripts
 
@@ -163,7 +161,7 @@ ZIP      livepage build --dist /work/shop/dist --zip /work/shop/dist.zip
 
 The CLI suggests a ZIP command only if the destination does not exist. An archive build prints the archive path. Outputs without a root `index.html` report the output directory when known. Use the project's own server for SSR.
 
-When `serve --prepare` writes a template with `--layer DIR` or `--snapshot FILE`, it prints the absolute path before the cache statistics.
+Use `cache DIR --layer PATH` to also create a read-only source layer for a Vite worker.
 
 Use `build --dist DIR --zip FILE` to package an existing deployment directory from any tool. LivePage streams files into a temporary ZIP and replaces the destination only after the archive is complete. Store the archive outside the input tree. All regular files are included, so use a dedicated output directory. Relative links within the output are preserved. External links and special files stop the export. Files use the ZIP store method to reduce CPU cost. Run this after the build finishes. Edits to source require fresh output.
 

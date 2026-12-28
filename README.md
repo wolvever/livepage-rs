@@ -54,41 +54,27 @@ printf '%s\n' '<h1>Welcome</h1>' > demo/index.html
 
 See [CLI examples, preview timings and Vite support](docs/cli.md) and [file editing and page inspection](docs/inspection.md).
 
-## Cache a Vite app for reuse
+## Cache a project once
+
+Install dependencies from the project lockfile. Use the same source folder for both commands.
 
 ```sh
-"$bin" cache ./shop --outDir /scratch/templates
+livepage cache ./shop
+livepage serve ./shop --workspace
 ```
 
-Run once on a checkout with installed dependencies and a lockfile. Use the printed serve command to share the cached revision across agent workspaces. Repeat after source changes to create a new revision. To [prefetch a snapshot from NFS or stdin](docs/vite-workspaces.md#create-a-reusable-cache), use `livepage cache /app --snapshot /templates/shop.lp`.
+- **Project** is the source folder. A starter template is an ordinary project.
+- **Cache** is the reusable output in `.livepage/cache/`. Add `.livepage/` to the project's Git ignore file. Run `livepage cache ./shop` again after a source change. Use `--refresh` when replacing installed dependencies in place.
+- **Workspace** is an editable view. The startup JSON contains `workspace.previewUrl` and private credentials. The workspace journal holds completed edits separately. Clearing the cache leaves saved changes intact.
+- **Pool** is the process that shares one cached revision between workspaces. Use `--pool` to start it without assigning a workspace.
 
-## Start from an existing React or Vue template
+LivePage detects standard Vite apps. Use `--vite` for other Vite setups, or use `--entry src/main.tsx` on both commands for a native entry. The native cache holds transformed modules, dependency output and CSS. HTML projects reuse the source index. A Vite cache also contains the compiled first page and source in one portable `.lp` file. The app needs a matching dependency installation. See [cache placement and remote storage](docs/vite-workspaces.md#create-a-reusable-cache).
 
-Install the template dependencies from its lockfile. Warm the same entry you will serve or build. For example, run these commands on a React app.
+Use `--outDir /scratch/shop` to keep the cache outside the project. The printed serve command uses that cache. With `--json`, read `path` and `hit`. Keep caches private because they can contain source code and public build settings.
 
-```sh
-"$bin" serve /path/to/starter --entry src/main.tsx --prepare --json
-"$bin" serve /path/to/starter --entry src/main.tsx
-```
+## Share a cache across agent workspaces
 
-Use the Vue component path, such as `src/App.vue`, for a Vue starter. The first successful `dev`, `serve` or `build` also warms the cache. Run `serve --prepare --json` again to see the reuse counts. A React template with 200 components, an entry and a stylesheet can report
-
-```json
-{"compiled":0,"reused":202,"vendor":"hit","tailwind":"hit"}
-```
-
-Use `serve --template` below to share one template across workspaces. For a separate standalone installation, include the hidden `.livepage-cache/` directory in the trusted template archive. A normal Git clone omits it. Keep the same relative source paths, tool versions, dependency manifests and lockfile. The cache contains executable project and dependency code. Keep it private to the project. Do not accept snapshots from untrusted sources.
-
-- Each entry has one snapshot of its reachable modules. Native disk builds and warmup read the entry and follow its imports. They check file contents and resolve imports again. Unrelated source files stay on disk. HTML and editable sessions still scan their source tree. Changed files compile individually. New imports load on demand. Counts include stylesheets.
-- Reuse of the npm bundle requires the same imported symbols and a frozen install. Without a lockfile, only source transforms persist. After editing installed packages or linked dependencies outside the lockfile, delete `.livepage-cache/` and restart.
-- Tailwind 4 projects with a plain CSS import can use the installed compiler and scanner. The helper reuses the compiler as candidates are added and starts a fresh set after a removal. A Tailwind 3 template includes CSS and a rule index from the installed compiler. JSX text edits reuse CSS. Common utilities and supported pixel lengths can update in Rust. Other changes use Tailwind. See [what the cache covers](docs/inspection.md#prepare-the-template).
-- The cache stores the initial disk revision. The server saves completed edits separately. A restart checks saved files. A failed compile leaves the previous snapshot intact. On a missing or damaged snapshot the next successful build replaces it atomically. Normal previews and builds can run without a writable cache. Explicit `serve --prepare` reports write errors. Snapshots are limited to 32 MiB per entry.
-
-## Share a template across agent workspaces
-
-Use `livepage serve ./shop --workspace` when the first agent is waiting. The first JSON line contains the pool credentials and a separate `workspace` object with its own `previewUrl`, ID and credentials. This saves the first HTTP request. It also works with `--snapshot FILE`. Use `--template` alone to start an unassigned pool.
-
-Start `livepage serve /path/to/starter --template --entry src/main.tsx`. Read the first JSON line privately. Use its `url` and `token` as `ADMIN_URL` and `ADMIN_TOKEN`. Create an independent workspace for each agent.
+Start `livepage serve /path/to/starter --pool --entry src/main.tsx`. Read the first JSON line privately. Use its `url` and `token` as `ADMIN_URL` and `ADMIN_TOKEN`. Create an independent workspace for each agent.
 
 ```sh
 curl -fsS -H "Authorization: Bearer $ADMIN_TOKEN" \
@@ -104,12 +90,12 @@ curl -fsS -X DELETE -H "Authorization: Bearer $ADMIN_TOKEN" "${ADMIN_URL}v2/work
 
 Use the same ID to reopen saved content with fresh credentials. An already open ID returns 409.
 
-The default database is in `.livepage-workspaces` beside the template directory. Set `LIVEPAGE_STORE` to a writable directory if the parent is also read-only. Keep the path, entry and template source fixed to reopen the same history. Changes to the template source select a different database. See [workspace storage and recovery](docs/workspaces.md).
+The default database is in `.livepage-workspaces` beside the project directory. Set `LIVEPAGE_STORE` to a writable directory if the parent is also read-only. Keep the path, entry and project source fixed to reopen the same history. Changes to the project source select a different database. See [workspace storage and recovery](docs/workspaces.md).
 
-- The pool reads sources and validates the snapshot once at startup. It builds missing output once in memory. It never writes the cache. Each new workspace starts at revision zero and shares the initial sources, compiled modules, npm bundle, CSS and first preview frame. Edits and deletions stay in that workspace. New imports can compile additional files.
+- The pool reads sources and validates the cache once at startup. Native projects can build missing output once in memory. For a stale Vite cache, run `livepage cache DIR` again. Each new workspace starts at revision zero and shares the initial sources, compiled modules, npm bundle, CSS and first preview frame. Edits and deletions stay in that workspace. New imports can compile additional files.
 - Each pool uses one embedded SQLite database with WAL and FULL synchronization. See [why SQLite](docs/workspaces.md#why-sqlite).
-- By default a workspace needs no private directory. Supply `files` at creation or use `PUT /v2/editor/files` to edit selected files directly. One watcher serves all these directories. All workspaces share the same public `VITE_*` values and one on-demand Node helper. Restart the pool to change the template. Restarting drops unsaved drafts.
-- Startup checks the Tailwind config, lockfile, source and stylesheet inputs. This applies to pools, local previews and exports. If the config reads other files or environment values, run `serve ROOT --entry ENTRY --prepare --refresh` when they change. Restart the server after refreshing.
+- By default a workspace needs no private directory. Supply `files` at creation or use `PUT /v2/editor/files` to edit selected files directly. One watcher serves all these directories. All workspaces share the same public `VITE_*` values and one on-demand Node helper. Restart the pool to load a new revision. Restarting drops unsaved drafts.
+- Startup checks the Tailwind config, lockfile, source and stylesheet inputs. This applies to pools, local previews and exports. If the config reads other files or environment values, run `cache ROOT --entry ENTRY --refresh` when they change. Restart the server after refreshing.
 - Each workspace uses a loopback port so browser routes can start at `/`. Allow enough file descriptors for one listener per workspace plus live connections. The preview URL and assets are readable by local clients. Tokens protect administration and agent operations. Use one trust boundary per pool.
 
 ## Preview and download

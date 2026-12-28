@@ -68,7 +68,7 @@ impl Objects {
             return Ok(Self::default());
         }
         let dir = env::var_os("LIVEPAGE_OBJECTS")
-            .context("snapshot requires LIVEPAGE_OBJECTS")?
+            .context("cache requires LIVEPAGE_OBJECTS")?
             .into();
         let mut total = 0u64;
         let mut cache = BTreeMap::new();

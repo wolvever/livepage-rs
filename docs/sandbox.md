@@ -4,12 +4,12 @@ See [the latest web benchmark](web-preview.md#measured-costs) for the new idle p
 
 ## Startup
 
-Run one Livepage service per sandbox. Install dependencies and prepare the shared template once when building the image. Keep the project and `.livepage-cache` directory together.
+Run one Livepage service per sandbox. Install dependencies and build the cache once when building the image. Keep the project and `.livepage/cache` directory together.
 
 ```sh
-livepage serve "$APP" --entry src/main.tsx --prepare --json
+livepage cache "$APP" --entry src/main.tsx --json
 LIVEPAGE_WORKERS=2 LIVEPAGE_MAX_WORKSPACES=1000 \
-  livepage serve "$APP" --entry src/main.tsx --template
+  livepage serve "$APP" --entry src/main.tsx --pool
 ```
 
 Create [workspaces](api.md) after the service returns its private connection details. Creation and browser startup overlap. `dev` and single-project `serve` also start the browser. No external supervisor is needed.
@@ -25,7 +25,7 @@ The native inspector requires Unix and a supported Chrome installation. macOS pr
 
 ## Where the work goes
 
-The [Bun transpiler cache](https://bun.com/docs/runtime/environment-variables#runtime-transpiler-caching) reuses transformed files across starts. [esbuild rebuilds](https://esbuild.github.io/api/#rebuild) reuse state in a long-running process. Livepage uses both approaches. It reads a file snapshot with compiled modules, CSS and npm code at startup and then shares a read-only template. The Rust binary includes the built-in tool inputs and computes their fingerprint once per process. Project inputs still need validation. Rebuild the binary when changing the built-in tools. Use `--prepare --refresh` when untracked config inputs change.
+The [Bun transpiler cache](https://bun.com/docs/runtime/environment-variables#runtime-transpiler-caching) reuses transformed files across starts. [esbuild rebuilds](https://esbuild.github.io/api/#rebuild) reuse state in a long-running process. Livepage uses both approaches. It reads compiled modules, CSS and npm code from the cache at startup and shares them across workspaces. The Rust binary includes the built-in tool inputs and computes their fingerprint once per process. Project inputs still need validation. Rebuild the binary when changing the built-in tools. Use `livepage cache "$APP" --refresh` when untracked config inputs change.
 
 The component inspection path requires no Node process after preparation, including PNG capture. The first npm and Tailwind builds, unsupported CSS changes, selected lint tools and Vite builds can still run project tools. The benchmark driver runs separately.
 
@@ -115,7 +115,7 @@ Use a disposable app checkout with dependencies installed. Set `APP` to the dire
 
 ```sh
 bin="${CARGO_TARGET_DIR:-target}/release/livepage"
-"$bin" serve "$APP" --entry src/main.tsx --prepare --json
+"$bin" cache "$APP" --entry src/main.tsx --json
 for browser in shell chrome; do
   LIVEPAGE_BROWSER="$browser" node scripts/bench-inspect.mjs \
     "$APP" src/main.tsx "$HEADING" 20 --pool --edit src/pages/HomePage.tsx

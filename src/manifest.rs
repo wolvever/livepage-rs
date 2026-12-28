@@ -2,7 +2,7 @@
 // identity and timestamps match can skip open/read. A miss is local to one file.
 use crate::volume as fs;
 use crate::{cache::Usage, project::Site};
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
@@ -33,12 +33,11 @@ pub struct Manifest {
 }
 
 impl Manifest {
-    pub fn open(root: &Path, usage: Option<&Usage>) -> Self {
-        fn read(root: &Path) -> Option<Manifest> {
-            let dir = root.join(".livepage-cache");
+    pub fn open(dir: &Path, usage: Option<&Usage>) -> Self {
+        fn read(dir: &Path) -> Option<Manifest> {
             let path = dir.join(".sources");
             let meta = fs::symlink_metadata(&path).ok()?;
-            if fs::is_symlink(&dir) || !meta.is_file() || meta.len() > 80 << 20 {
+            if !meta.is_file() || meta.len() > 80 << 20 {
                 return None;
             }
             let bytes = fs::read(path).ok()?;
@@ -51,7 +50,7 @@ impl Manifest {
         let mut cache = if usage == Some(&Usage::Refresh) {
             None
         } else {
-            read(root)
+            read(dir)
         }
         .unwrap_or_default();
         cache.learning = usage.is_some();
@@ -133,19 +132,14 @@ impl Manifest {
         Ok(Arc::new(load()?))
     }
 
-    pub fn save(mut self, root: &Path, files: &Site) -> Result<()> {
-        if !self.learning {
-            return Ok(());
-        }
+    pub fn save(mut self, dir: &Path, files: &Site) -> Result<bool> {
         let old = self.stamps.len();
         self.stamps.retain(|key, _| files.contains_key(key));
         if !self.changed && old == self.stamps.len() {
-            return Ok(());
+            return Ok(old > 0);
         }
         self.contents.retain(|key, _| self.stamps.contains_key(key));
-        let dir = root.join(".livepage-cache");
-        ensure!(!fs::is_symlink(&dir), "symlinked template cache");
-        fs::create_dir_all(&dir)?;
+        fs::create_dir_all(dir)?;
         let bytes = serde_json::to_vec(&self)?;
         if bytes.len() <= 80 << 20 {
             fs::publish(
@@ -154,7 +148,7 @@ impl Manifest {
                 fs::Publish::Cache,
             )?;
         }
-        Ok(())
+        Ok(false)
     }
 }
 

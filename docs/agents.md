@@ -171,7 +171,7 @@ Each column is one run with the test suite paused. Another editor run concurrent
 Reproduce with a fresh directory at `$APP`. From the repository root, copy `examples/react/App.tsx`, `examples/react/style.css`, `package.json` and `package-lock.json` into it and link its `node_modules` to the repository install.
 
 ```sh
-livepage serve "$APP" --entry App.tsx --prepare --json
+livepage cache "$APP" --entry App.tsx --json
 LIVEPAGE_BROWSER=chrome node scripts/bench-pool.mjs "$APP" App.tsx App.tsx 'React preview' 1000
 LIVEPAGE_BROWSER=chrome node scripts/bench-pool.mjs "$APP" App.tsx App.tsx 'React preview' 1000 --files
 ```

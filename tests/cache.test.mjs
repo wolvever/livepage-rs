@@ -22,7 +22,10 @@ async function project(t) {
 
 function warm(root, entry, env = process.env) {
   try {
-    return JSON.parse(execFileSync(bin, ['serve',root,'--prepare','--entry',entry,'--json'], {env, encoding: 'utf8', stdio: 'pipe'}));
+    const {path,hit,...stats}=JSON.parse(execFileSync(bin, ['cache',root,'--entry',entry,'--json'], {env, encoding: 'utf8', stdio: 'pipe'}));
+    assert.equal(path,join(root,'.livepage/cache'));
+    assert.equal(typeof hit,'boolean');
+    return stats;
   } catch (err) {
     if (err.stdout) throw Error(JSON.parse(err.stdout).error);
     throw err;
@@ -105,7 +108,7 @@ test('corruption is a miss and cache write failures do not block a normal build'
   const {root, dir} = await project(t);
   const entry = 'src/main.ts';
   await writeFile(join(root, entry), 'export default () => "starter";');
-  const cache = join(root, '.livepage-cache');
+  const cache = join(root, '.livepage/cache');
   warm(root, entry);
   const file = (await readdir(cache)).find((s) => !s.startsWith('.'));
   const path = join(cache, file);
@@ -155,7 +158,7 @@ test('a cached preview keeps agent drafts and public environment values out of t
 });
 
 async function pool(t, root, entry, env = process.env) {
-  const child = spawn(bin, ['serve',root,'--template','--entry',entry], {env, stdio: ['ignore', 'pipe', 'inherit']});
+  const child = spawn(bin, ['serve',root,'--pool','--entry',entry], {env, stdio: ['ignore', 'pipe', 'inherit']});
   t.after(() => child.kill());
   const [line] = await Promise.race([
     once(child.stdout, 'data'),
@@ -164,13 +167,13 @@ async function pool(t, root, entry, env = process.env) {
   return JSON.parse(line.toString());
 }
 
-test('one read-only Vue snapshot serves independent workspaces without Node', async (t) => {
+test('one read-only Vue cache serves independent workspaces without Node', async (t) => {
   const {root} = await project(t);
   const entry = 'src/App.vue';
   await writeFile(join(root, entry), '<script setup>import {x} from "./x"</script><template>{{x}}</template>');
   await writeFile(join(root, 'src/x.ts'), 'export const x="starter";');
   warm(root, entry);
-  const cache = join(root, '.livepage-cache');
+  const cache = join(root, '.livepage/cache');
   const file = join(cache, (await readdir(cache)).find(name => !name.startsWith('.')));
   const before = await readFile(file);
   // Force a partial miss. A writable cache would normally replace the snapshot.
@@ -211,7 +214,7 @@ test('pooled React edits keep Tailwind candidates private and leave no cache on 
     assert.match(css, new RegExp(size + 'px'));
     if (size === 41) assert.doesNotMatch(css, /37px/);
   }
-  assert(!(await readdir(root)).includes('.livepage-cache'));
+  await assert.rejects(readdir(join(root,'.livepage/cache')),{code:'ENOENT'});
 });
 
 test('an explicit warm freezes custom Tailwind CSS for the pool and checks config changes', async (t) => {
@@ -292,4 +295,18 @@ test('disk builds read only reachable sources and refresh import resolution',asy
   await writeFile(join(dir,'else.ts'),'export const value="external"');
   await symlink(join(dir,'else.ts'),join(root,'src/part.ts'));
   assert.throws(()=>warm(root,entry,noNode),/symlink|cannot resolve/);
+});
+
+test('HTML caches use the selected directory and recheck the source',async t=>{
+  const {dir,root}=await project(t);
+  const out=join(dir,'shared');
+  const cache=()=>JSON.parse(execFileSync(bin,['cache',root,'--outDir',out,'--json']));
+  const file=join(root,'index.html');
+  await writeFile(file,'<h1>Before</h1>');
+  assert.equal(cache().path,out);
+  assert((await readdir(out)).includes('.sources'));
+  assert.equal(cache().hit,true);
+  await writeFile(file,'<h1>Altered</h1>');
+  assert.equal(cache().hit,false);
+  assert(!(await readdir(root)).includes('.livepage'));
 });

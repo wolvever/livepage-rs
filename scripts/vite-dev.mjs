@@ -175,6 +175,10 @@ async function main(){
           console.error('livepage vite-'+(reset?'reset':'sync')+' '+(performance.now()-t).toFixed(2)+' ms');
         reply({output:String(port)});
       }
+    }catch(error){
+      // A failed reset retires this worker. Release the caller before Vite
+      // runs shutdown hooks that may never finish.
+      fail(error);
     }finally{
       server.close();
       await vite?.close();
@@ -184,6 +188,9 @@ async function main(){
 }
 // On a rejected reset or failed startup the worker cannot accept another
 // request. Flush the error and release its slot even if project timers remain.
-main().catch(e=>{
-  if(!closed)respond({error:e.message},()=>process.exit(1));
-});
+function fail(error){
+  if(closed)return;
+  closed=true;
+  respond({error:error.message},()=>process.exit(1));
+}
+main().catch(fail);

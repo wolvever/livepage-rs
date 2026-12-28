@@ -23,11 +23,12 @@ use std::{
 const HELP: &str = "livepage dev [DIR...] [-d]    Watch and warm projects. -d runs in background
     --vite                    Use local Vite development and hot updates
     --project [-- BIN ARGS]   Run the dev script or a local frontend tool
-  cache [DIR] [--outDir DIR]  Save a reusable Vite template and exit
-    --snapshot FILE           Prefetch a snapshot from FILE or stdin (-)
-  serve [DIR] --workspace     Start a pool with its first workspace ready
-  serve --prepare [--vite]    Cache a native template or Vite first page
-    --snapshot FILE           Pack Vite for --template --snapshot FILE or -
+  cache [DIR]                 Build or reuse .livepage/cache
+    --outDir DIR              Store the cache elsewhere
+    --from FILE               Import a Vite cache file or stdin (-)
+  serve [DIR] --workspace     Open the first workspace immediately
+    --pool                    Start without assigning a workspace
+    --cache PATH              Use a cache file or directory
   preview [CSS]               URL and revision, or inspect matching elements
     --expect TEXT             Wait for rendered text
     --sandbox                 Check the page inside the service
@@ -48,7 +49,7 @@ const HELP: &str = "livepage dev [DIR...] [-d]    Watch and warm projects. -d ru
   stop [DIR]                  Stop this preview
 
 -C DIR selects a project. --json prints structured results.
-Integrations: mcp [--source]  |  serve [DIR] [--template] [--entry FILE]";
+Integrations: mcp [--source]  |  serve [DIR] [--pool] [--entry FILE]";
 
 fn flag(args: &mut Vec<String>, name: &str) -> bool {
     if let Some(i) = args.iter().position(|x| x == name) {
@@ -385,109 +386,106 @@ pub fn run(mut args: Vec<String>) -> Result<bool> {
             return Ok(true);
         }
         "cache" => {
-            let snapshot = option(&mut args, "--snapshot")?;
+            let import = option(&mut args, "--from")?;
             let out = option(&mut args, "--outDir")?;
+            let layer = option(&mut args, "--layer")?;
+            let entry = option(&mut args, "--entry")?;
+            let refresh = flag(&mut args, "--refresh");
+            let vite = flag(&mut args, "--vite");
             let app = root(&args)?;
-            let dir = match out
+            let external = out
                 .map(Into::into)
-                .or_else(|| env::var_os("LIVEPAGE_SNAPSHOT_CACHE"))
-            {
-                Some(dir) if !dir.is_empty() => std::path::absolute(dir)?,
-                _ => app.join(".livepage-cache"),
+                .or_else(|| env::var_os("LIVEPAGE_CACHE_DIR"))
+                .filter(|dir| !dir.is_empty());
+            let dir = match &external {
+                Some(path) => std::path::absolute(path)?,
+                None => crate::cache::directory(&app)?,
             };
-            ensure!(!crate::volume::is_symlink(&dir), "symlinked snapshot cache");
-            let value = match snapshot {
-                Some(file) => Project::cache_snapshot(app.clone(), &dir, &file)?,
-                None => Project::cache_checkout(app.clone(), &dir)?,
+            ensure!(
+                !crate::volume::is_symlink(&dir),
+                "symlinked cache directory"
+            );
+            let usage = if refresh {
+                crate::cache::Usage::Refresh
+            } else {
+                crate::cache::Usage::Reuse
             };
-            return output::cache(&app, &value, machine);
+            let value = if let Some(file) = import {
+                ensure!(
+                    !refresh && layer.is_none() && entry.is_none() && !vite,
+                    "use --from with a cache file"
+                );
+                Project::import_cache(app.clone(), &dir, &file)?
+            } else if vite || layer.is_some() || entry.is_none() && Project::auto_vite(&app) {
+                let project = if external.is_some() {
+                    Project::discover(app.clone(), entry.clone())?
+                } else {
+                    Project::prepare_checkout(app.clone(), entry.clone(), &dir, &usage)?
+                };
+                project.cache_checkout(&dir, usage, layer.as_deref().map(Path::new))?
+            } else {
+                Project::cache_native(app.clone(), entry.clone(), &dir, usage)?
+            };
+            return output::cache(&app, &value, machine, entry.as_deref());
         }
         "serve" => {
             let workspace = flag(&mut args, "--workspace");
-            let template = flag(&mut args, "--template") || workspace;
-            let start = if workspace {
-                server::Start::Workspace
-            } else {
+            let pool = flag(&mut args, "--pool");
+            let cache = option(&mut args, "--cache")?;
+            let shared = workspace || pool || cache.is_some();
+            let start = if pool {
                 server::Start::Pool
+            } else {
+                server::Start::Workspace
             };
+            ensure!(!(workspace && pool), "choose --pool or --workspace");
             let entry = option(&mut args, "--entry")?;
-            let prepare = flag(&mut args, "--prepare");
-            let layer = option(&mut args, "--layer")?;
-            let snapshot = option(&mut args, "--snapshot")?;
             let vite = flag(&mut args, "--vite");
-            ensure!(layer.is_none() || prepare, "--layer needs --prepare");
             ensure!(
-                !vite || prepare || template,
-                "use --vite with --prepare, --template or dev"
+                !vite || shared,
+                "use --vite with --workspace, --pool or dev"
             );
-            let refresh = flag(&mut args, "--refresh");
             let path = root(&args)?;
-            if let Some(file) = snapshot {
-                ensure!(
-                    prepare != template && layer.is_none() && !refresh,
-                    "use --snapshot with --prepare or --template"
-                );
-                if prepare {
-                    ensure!(file != "-", "choose a new snapshot file");
-                    let project = Project::discover(path, entry)?;
-                    return output::prepared(
-                        &project.pack(Path::new(&file))?,
-                        machine,
-                        Some(&file),
-                    );
-                }
-                ensure!(entry.is_none(), "snapshot already includes the entry");
-                crate::limits::monitor();
-                server::pool(Project::unpack(path, &file)?, start)?;
+            crate::limits::monitor();
+            if let Some(file) = cache
+                .as_deref()
+                .filter(|p| *p == "-" || p.ends_with(".lp") || Path::new(p).is_file())
+            {
+                ensure!(entry.is_none(), "cache file already includes the entry");
+                server::pool(Project::unpack(path, file)?, start)?;
                 return Ok(true);
             }
-            let vite = vite
-                || layer.is_some()
-                || (prepare || template) && entry.is_none() && Project::auto_vite(&path);
-            if prepare {
-                ensure!(!template, "prepare a checkout before serving a template");
-                let usage = if refresh {
-                    crate::cache::Usage::Refresh
-                } else {
-                    crate::cache::Usage::Reuse
-                };
-                if vite {
-                    let project = Project::prepare_checkout(path, entry, &usage)?;
-                    let (compiled, reused) =
-                        crate::prepared::prepare(&project, layer.as_deref().map(Path::new), usage)?;
-                    return output::prepared(
-                        &json!({"compiled":compiled,"reused":reused,"vendor":"vite","tailwind":"vite"}),
-                        machine,
-                        layer.as_deref(),
-                    );
-                }
-                return output::show(
-                    "prepare",
-                    &serde_json::to_value(Project::for_build(path, entry)?.warm(usage)?)?,
-                    machine,
-                );
-            }
-            ensure!(!refresh, "use --prepare with --refresh");
+            #[cfg(unix)]
+            crate::inspector::warm();
+            let vite = vite || shared && entry.is_none() && Project::auto_vite(&path);
             let storage = if entry.is_some() {
                 crate::store::Storage::Local
             } else {
                 crate::store::Storage::Auto
             };
-            crate::limits::monitor();
-            #[cfg(unix)]
-            crate::inspector::warm();
-            let project = Project::discover(path, entry)?;
-            if template {
+            if shared {
+                let dir = match cache {
+                    Some(dir) => PathBuf::from(dir),
+                    None => match env::var_os("LIVEPAGE_CACHE_DIR").filter(|v| !v.is_empty()) {
+                        Some(dir) => PathBuf::from(dir),
+                        None => crate::cache::directory(&path)?,
+                    },
+                };
+                ensure!(
+                    !crate::volume::is_symlink(&dir),
+                    "symlinked cache directory"
+                );
+                let project = Project::discover_in(path, entry, Some(&dir))?;
                 server::pool(
                     if vite {
-                        project.vite_template()?
+                        project.vite_from_cache(&dir)?
                     } else {
-                        project.template()?
+                        project.template(&dir)?
                     },
                     start,
                 )?;
             } else {
-                server::serve(project, storage)?;
+                server::serve(Project::discover(path, entry)?, storage)?;
             }
             return Ok(true);
         }

@@ -19,7 +19,7 @@ const ms=t=>+(now()-t).toFixed(2);
 for(let i=0;i<Number(runs);i++){
   const store=await mkdtemp(join(tmpdir(),'livepage-inspector-'));
   const start=now();
-  const child=spawn(bin,['serve',root,'--template','--entry',entry],{
+  const child=spawn(bin,['serve',root,'--pool','--entry',entry],{
     stdio:['ignore','pipe','inherit'],env:{...process.env,LIVEPAGE_STORE:store,PATH:store}});
   try{
     const admin=JSON.parse((await once(child.stdout,'data',{signal:AbortSignal.timeout(30000)}))[0]);

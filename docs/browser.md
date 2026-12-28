@@ -94,7 +94,7 @@ Install the app dependencies first. Set `APP` to the source directory and `HEADI
 
 ```sh
 bin="${CARGO_TARGET_DIR:-target}/release/livepage"
-"$bin" serve "$APP" --entry src/main.tsx --prepare --json
+"$bin" cache "$APP" --entry src/main.tsx --json
 LIVEPAGE_BROWSER=chrome node scripts/bench-pool.mjs "$APP" src/main.tsx src/pages/HomePage.tsx "$HEADING" 1000 --paired
 LIVEPAGE_BROWSER=chrome node scripts/bench-pool.mjs "$APP" src/main.tsx src/pages/HomePage.tsx "$HEADING" 1000 --paired --files
 

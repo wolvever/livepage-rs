@@ -16,10 +16,7 @@ impl Cache {
         if pin.is_empty() || !matches!(target, "expo-web" | "taro-h5" | "web" | "game") {
             return None;
         }
-        let dir = root.join(".livepage-cache");
-        if dir.is_symlink() {
-            return None;
-        }
+        let dir = crate::cache::directory(root).ok()?;
         let mut hash = blake3::Hasher::new();
         hash.update(&serde_json::to_vec(&(pin, target, out, crate::project::environment())).ok()?);
         let dest = root.join(out);
@@ -38,7 +35,7 @@ impl Cache {
                         item.file_name().to_str()?,
                         "node_modules"
                             | ".git"
-                            | ".livepage-cache"
+                            | ".livepage"
                             | ".expo"
                             | ".metro-cache"
                             | ".native-wind-cache"

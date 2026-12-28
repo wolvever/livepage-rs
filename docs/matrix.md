@@ -52,7 +52,7 @@ The separate 20-edit comparison used the very same Vitesse Lite checkout and ins
 
 In this run, config resolution took 1,881 ms inside 2,063 ms of server creation. Snapshot setup took 416 ms. Both costs varied under disk contention. A separate CLI preparation took 3,173 ms. Twenty exact repeats with Node unavailable on `PATH` reused all six outputs in 22.0 ms median and 40.9 ms p95. This measures preparation only. The 20-edit p95 excludes the slowest edit by definition. The first edit and the median of the other 19 edits (100 ms for prepared Vite) show the difference.
 
-Livepage keeps the project's Vite config. It can serve a prepared production page while the development worker starts. This moves config work off the first page request. A first edit that arrives early still waits for the worker, then reloads the document. Subsequent edits reuse the worker. A read-only workspace in a prepared pool never starts a separate Vite process. Its first mutation needs a private worker. See [prepared previews and the mount contract](cli.md#prepared-previews).
+Livepage keeps the project's Vite config. It can serve a prepared production page while the development worker starts. This moves config work off the first page request. A first edit that arrives early still waits for the worker, then reloads the document. Subsequent edits reuse the worker. A read-only workspace in a prepared pool never starts a separate Vite process. Its first mutation needs a private worker. See [prepared previews and the mount contract](cli.md#cached-previews).
 
 ## Coverage limits
 

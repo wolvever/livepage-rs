@@ -25,18 +25,18 @@ export async function stage(source,dest,temp){
 
 // The Vite path has a native content-addressed cache. Charge the transfer
 // once and keep the same mock active through all subsequent workspace edits.
-export function prefetch(bin,app,snapshot,cache){
-  const env={LIVEPAGE_NFS_MODE:'delay',LIVEPAGE_NFS_ROOT:dirname(snapshot.path),
-    LIVEPAGE_SNAPSHOT_CACHE:cache,LIVEPAGE_SNAPSHOT_DIGEST:snapshot.digest};
+export function prefetch(bin,app,artifact,cache){
+  const env={LIVEPAGE_NFS_MODE:'delay',LIVEPAGE_NFS_ROOT:dirname(artifact.path),
+    LIVEPAGE_CACHE_DIR:cache,LIVEPAGE_CACHE_DIGEST:artifact.digest};
   const t=performance.now();
-  const run=spawnSync(bin,['cache',app,'--snapshot',snapshot.path,'--json'],{
+  const run=spawnSync(bin,['cache',app,'--from',artifact.path,'--json'],{
     env:{...process.env,...env},encoding:'utf8',timeout:120000});
   const transferMs=+(performance.now()-t).toFixed(1);
   if(run.status!==0)throw Error(run.error?.message||run.stdout||run.stderr);
   const line=run.stderr.split('\n').find(s=>s.startsWith('livepage-io '));
   if(!line)throw Error('Build livepage with --features bench-nfs');
   const io=JSON.parse(line.slice(12));
-  if(!io.delay||io.metadata!==1||io.readBytes!==snapshot.bytes||JSON.parse(run.stdout).hit)
-    throw Error('expected one uncached snapshot transfer');
+  if(!io.delay||io.metadata!==1||io.readBytes!==artifact.bytes||JSON.parse(run.stdout).hit)
+    throw Error('expected one initial cache transfer');
   return {env,io:{...io,transferMs}};
 }

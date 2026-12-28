@@ -23,8 +23,9 @@ if(!dir||!values.deps||!Number.isInteger(+values.edits)||+values.edits<0
   ||!Number.isSafeInteger(+values.navigations)||+values.navigations<1
   ||!['all','build','browser','cold','cached','pool','latency','evaluation','stock','release'].includes(values.mode)
   ||(values.engine&&!['native','vite','project','single'].includes(values.engine)))throw Error('matrix.mjs CORPUS [owner/repo ...] --deps DIR');
-if(values.nfs&&(!['cold','latency'].includes(values.mode)||values.editing||values.preload||values['fresh-context']||values.zip))
-  throw Error('use --nfs with --mode cold or --mode latency for direct previews');
+if(values.nfs&&(!['cold','latency'].includes(values.mode)||values.editing||values.zip
+  ||values.mode==='cold'&&(values.preload||values['fresh-context'])))
+  throw Error('use --nfs with --mode cold or --mode latency, without --editing or --zip');
 const bin=process.env.LIVEPAGE_BIN??resolve(process.env.CARGO_TARGET_DIR??'target','release/livepage');
 const now=()=>performance.now();
 const elapsed=t=>+(now()-t).toFixed(1);
@@ -157,7 +158,7 @@ async function browserTrial(app,args,path,label,edits,pool=false,release,project
     r.chromeMs=elapsed(started);
     r.stage='start';
     const start=now();
-    worker=command(app,pool?['serve','--template',...args]:[release?'preview':'dev',...args],r.stages);
+    worker=command(app,pool?['serve','--pool',...args]:[release?'preview':'dev',...args],r.stages);
     // Keep a live process sample even if the framework exits before listening.
     const pending=setTimeout(()=>{
       if(worker.exitCode===null)try{r.pending=account(worker.pid,chrome.process().pid)}catch{}
@@ -346,8 +347,8 @@ async function evaluate(p){
         if(lock)cpSync(lock,join(temp,name));
       }
     }
-    const snapshot=values.nfs&&engine==='vite'&&values.mode==='latency';
-    if(values.nfs&&!snapshot){
+    const cachedVite=values.nfs&&engine==='vite'&&values.mode==='latency';
+    if(values.nfs&&!cachedVite){
       if(engine==='single'){
         const selected=join(temp,'selected');
         cpSync(join(from,file),join(selected,file),{recursive:true});
@@ -407,8 +408,8 @@ async function evaluate(p){
       if(values.mode==='build')return r;
     }
     populate(app);
-    if(snapshot){
-      const pack=JSON.parse(execFileSync(bin,['cache',app,'--outDir',join(temp,'mount'),'--json'],{env,encoding:'utf8'}));
+    if(cachedVite){
+      const pack=JSON.parse(execFileSync(bin,['cache',app,'--vite','--outDir',join(temp,'mount'),'--json'],{env,encoding:'utf8'}));
       const pod=join(temp,'pod');
       mkdirSync(pod);
       symlinkSync(resolve(values.deps,p.repo,'node_modules'),join(pod,'node_modules'),'junction');
@@ -417,10 +418,10 @@ async function evaluate(p){
       }
       const cached=prefetch(bin,pod,pack,join(temp,'cache'));
       r.io={...inventory(from,false),...cached.io};
-      r.latency=await measure({app:pod,sourceRoot:from,name:p.repo,sha:p.sha,mode:engine,file,label,args:['--snapshot',pack.path],
-        storage:cached.env,launches:20,logic:values.logic,expression:values.logic||values.expressions},+values.edits);
+      r.latency=await measure({app:pod,sourceRoot:from,name:p.repo,sha:p.sha,mode:engine,file,label,args:['--cache',pack.path],
+        storage:cached.env,preload:values.preload,freshContext:values['fresh-context'],launches:values.preload?0:20,logic:values.logic,expression:values.logic||values.expressions},+values.edits);
       if(r.latency.status==='ok'&&(!r.latency.io?.length||r.latency.io.some(x=>x.serialNs!==0)))
-        throw Error('expected a local snapshot hit and local edits');
+        throw Error('expected a local cache hit and local edits');
       return r;
     }
     if(values.mode==='release'){
@@ -444,13 +445,13 @@ async function evaluate(p){
     }
     if((values.mode==='evaluation'&&engine==='project')||!['evaluation','latency','cached','pool'].includes(values.mode))r.cold=await browserTrial(app,preview,join(app,file),label,+values.edits,false,null,p.repo);
     if(engine!=='project'&&values.mode!=='cold'){
-      r.prepare=await run(app,['serve','--prepare',...args]);
+      r.prepare=await run(app,['cache',...args]);
       if(r.prepare.status!=='ok'&&values.mode==='evaluation'){
         r.cold=await browserTrial(app,preview,join(app,file),label,1);
       }
       if(r.prepare.status==='ok'){
         if(['latency','evaluation'].includes(values.mode)){
-          r.latency=await measure({app,launches:values.nfs?20:0,zip:values.zip,preload:values.preload,freshContext:values['fresh-context'],name:p.repo,sha:p.sha,mode:engine,args,file,label,editing:values.editing,logic:values.logic,expression:Boolean(values.editing||values.expressions||values.logic)&&/\.(vue|[jt]sx?)$/.test(file)},+values.edits);
+          r.latency=await measure({app,launches:values.nfs&&!values.preload?20:0,zip:values.zip,preload:values.preload,freshContext:values['fresh-context'],name:p.repo,sha:p.sha,mode:engine,args,file,label,editing:values.editing,logic:values.logic,expression:Boolean(values.editing||values.expressions||values.logic)&&/\.(vue|[jt]sx?)$/.test(file)},+values.edits);
           return r;
         }
         if(values.mode!=='pool')r.prepared=await browserTrial(app,args,join(app,file),label,+values.edits);

@@ -123,7 +123,7 @@ fn register(project: &Path, out: &Path) -> Result<()> {
     ensure!(
         !relative.as_os_str().is_empty()
             && relative != Path::new("src")
-            && !["public", "node_modules", ".livepage", ".livepage-cache"]
+            && !["public", "node_modules", ".livepage"]
                 .iter()
                 .any(|p| relative.starts_with(p)),
         "choose a separate output directory"

@@ -16,7 +16,7 @@ async function service(t,env={}){
     localStorage.seen='yes';
     setTimeout(()=>{root.querySelector('h1').textContent='live'},500);
   }`);
-  const child=spawn(bin,['serve',dir,'--template','--entry','main.ts'],{
+  const child=spawn(bin,['serve',dir,'--pool','--entry','main.ts'],{
     stdio:['ignore','pipe','inherit'],
     env:{...process.env,TMPDIR:dir,PATH:dir,LIVEPAGE_STORE:join(dir,'store'),LIVEPAGE_MAX_WORKSPACES:'2',...env}
   });

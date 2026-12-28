@@ -1,4 +1,4 @@
-// One journal per template. No SQL writes or private file trees at workspace creation.
+// One journal per pool. Workspace creation needs no private file tree.
 use crate::project::Project;
 use anyhow::{Context, Result, ensure};
 use livepage_rs::{Change, Draft, Edit, valid_name};
@@ -61,7 +61,7 @@ pub fn open(project: &Project, storage: Storage) -> Result<Database> {
         } else {
             project.graph.entry.as_bytes()
         });
-    if let Some(id) = project.snapshot_id {
+    if let Some(id) = project.cache_digest {
         hash.update(&id);
     } else if pool {
         for name in project.graph.draft.names() {
@@ -207,7 +207,7 @@ impl<'a> Stored<'a> {
         match self {
             Self::Full(text) => Ok(text.into_owned()),
             Self::Span(start, end, text) => {
-                let old = original.context("missing template source")?;
+                let old = original.context("missing original source")?;
                 ensure!(
                     start <= end && old.is_char_boundary(start) && old.is_char_boundary(end),
                     "invalid stored range"
