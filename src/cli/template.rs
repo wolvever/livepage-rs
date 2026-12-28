@@ -29,7 +29,7 @@ fn sources(root: &Path, dest: &Path) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn packages(root: &Path, dest: &Path) -> Result<()> {
+pub(super) fn packages(root: &Path, dest: &Path) -> Result<()> {
     fs::create_dir(dest)?;
     for item in fs::read_dir(root)? {
         let item = item?;

@@ -63,6 +63,14 @@ pub(super) fn cache(
         println!("{value}");
     } else {
         let path = text(&value["path"]);
+        if let Some(deps) = value.get("dependencies") {
+            let action = if deps["hit"] == true {
+                "Reused"
+            } else {
+                "Installed"
+            };
+            println!("{action}  {} dependencies", text(&deps["manager"]));
+        }
         println!("{path}");
         if let Some(bytes) = value["bytes"].as_u64() {
             let status = if value["hit"] == true {

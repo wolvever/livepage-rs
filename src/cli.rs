@@ -1,3 +1,5 @@
+#[cfg(unix)]
+mod dependencies;
 mod framework;
 mod output;
 mod platform;
@@ -27,6 +29,7 @@ const HELP: &str = "livepage dev [DIR...] [-d]    Watch and warm projects. -d ru
     --vite                    Use local Vite development and hot updates
     --project [-- BIN ARGS]   Run the dev script or a local frontend tool
   cache [DIR]                 Build or reuse .livepage/cache
+    --deps DIR                Install or reuse locked npm or pnpm packages
     --outDir DIR              Store the cache elsewhere
     --from FILE               Import a Vite cache from a file, s3://, bos:// or stdin (-)
   serve [DIR] --workspace     Open a workspace from the default cache
@@ -474,6 +477,7 @@ pub fn run(mut args: Vec<String>) -> Result<bool> {
             return Ok(true);
         }
         "cache" => {
+            let deps = option(&mut args, "--deps")?;
             let import = option(&mut args, "--from")?;
             let out = option(&mut args, "--outDir")?;
             let layer = option(&mut args, "--layer")?;
@@ -481,6 +485,15 @@ pub fn run(mut args: Vec<String>) -> Result<bool> {
             let refresh = flag(&mut args, "--refresh");
             let vite = flag(&mut args, "--vite");
             let app = root(&args)?;
+            let installed = if let Some(store) = deps {
+                ensure!(import.is_none(), "use --deps without --from");
+                #[cfg(not(unix))]
+                bail!("shared packages require Unix");
+                #[cfg(unix)]
+                Some(dependencies::prepare(&app, Path::new(&store))?)
+            } else {
+                None
+            };
             let external = out
                 .map(Into::into)
                 .or_else(|| env::var_os("LIVEPAGE_CACHE_DIR"))
@@ -498,7 +511,7 @@ pub fn run(mut args: Vec<String>) -> Result<bool> {
             } else {
                 crate::cache::Usage::Reuse
             };
-            let value = if let Some(file) = import {
+            let mut value = if let Some(file) = import {
                 ensure!(
                     !refresh && layer.is_none() && entry.is_none() && !vite,
                     "use --from with a cache file"
@@ -514,6 +527,9 @@ pub fn run(mut args: Vec<String>) -> Result<bool> {
             } else {
                 Project::cache_native(app.clone(), entry.clone(), &dir, usage)?
             };
+            if let Some(deps) = installed {
+                value["dependencies"] = deps;
+            }
             return output::cache(&app, &value, machine, entry.as_deref());
         }
         "serve" => {

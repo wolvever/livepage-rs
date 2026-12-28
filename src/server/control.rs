@@ -242,14 +242,15 @@ async fn lint(Extension(app): Extension<Shared>, Json(input): Json<Value>) -> Re
     examine(app, json!(q), None).await
 }
 async fn examine(app: Shared, mut query: Value, summary: Option<Value>) -> Response {
-    let (revision, saved, error) = {
+    let (mut revision, mut saved, error) = {
         let status = app.status();
         if status.waiting {
             return Json(json!({"ok":false,"error":"waiting for index.html, App.tsx or App.vue","revision":status.revision})).into_response();
         }
         (status.revision, status.saved, status.error.clone())
     };
-    if let Some(base) = query["base"].as_u64()
+    let pinned = query["base"].as_u64();
+    if let Some(base) = pinned
         && base != revision
     {
         return stale(&app, base);
@@ -283,26 +284,35 @@ async fn examine(app: Shared, mut query: Value, summary: Option<Value>) -> Respo
         }
     } else {
         let handle = Arc::clone(&app);
-        tokio::task::spawn_blocking(move || {
-            let (root, overlay) = {
+        let checked = tokio::task::spawn_blocking(move || {
+            let (root, overlay, current) = {
                 let w = handle
                     .project
                     .lock()
                     .map_err(|_| anyhow!("project unavailable"))?;
                 anyhow::ensure!(
-                    w.latest() && w.saved == revision,
+                    w.latest() && pinned.is_none_or(|base| w.saved == base),
                     "save a complete revision before linting"
                 );
                 (
                     w.project.root.to_owned(),
                     (w.pool && w.saved != 0).then(|| w.project.clone()),
+                    w.saved,
                 )
             };
-            crate::diagnostics::check(&root, overlay.as_ref(), &query)
+            // A file watcher can finish saving between the status read and
+            // the lock. Bind an unpinned lint to the saved input it checks.
+            query["base"] = json!(current);
+            crate::diagnostics::check(&root, overlay.as_ref(), &query).map(|value| (current, value))
         })
         .await
         .map_err(anyhow::Error::from)
-        .and_then(|r| r)
+        .and_then(|r| r);
+        checked.map(|(current, value)| {
+            revision = current;
+            saved = current;
+            value
+        })
     };
     match result {
         Ok(mut value)

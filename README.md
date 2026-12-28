@@ -56,6 +56,8 @@ See [CLI examples, preview timings and Vite support](docs/cli.md) and [file edit
 
 ## Cache a project once
 
+For trusted Unix checkouts without `node_modules`, use `livepage cache ./shop --deps /data/livepage/deps --vite` to [share an npm or pnpm install](docs/cli.md#reuse-dependencies-across-separate-checkouts). List common [React imports](docs/cli.md#prepare-imports-for-future-react-edits) before preparation to use them on the first edit without starting Vite.
+
 For local files, run `livepage dev ./shop`. To start with a published Vite cache, use one of these commands. Mount NFS first. Configure `aws` for S3 or `bcecmd` for BOS.
 
 ```sh

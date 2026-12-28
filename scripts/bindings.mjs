@@ -16,7 +16,8 @@ const runtime={
         const load=globalThis.__lpComponents?.[key];
         if(load&&load!==version){
           const deps=imports();
-          current=load(id=>id==='react'?React:id==='react/jsx-runtime'?jsx:deps[id]);
+          current=load(id=>id==='react'?React:id==='react/jsx-runtime'?jsx:
+            Object.hasOwn(prepared,id)?{__esModule:true,...prepared[id],...deps[id]}:deps[id]);
           version=load;
         }
         return current;
@@ -37,6 +38,26 @@ const runtime={
     addEventListener('lp:value',()=>{values.value=globalThis.__lpValues});
     export function liveText(id,value){return values.value?.[id]??value}`
 };
+
+// Keep the requested named exports in the preview's own Vite graph. Vite
+// resolves and tree-shakes these imports. No extra requests on a hot edit.
+function prepareImports(files){
+  const entries=JSON.parse(files['package.json']??'{}').livepage?.imports??{};
+  const imports=[],registry=[];
+  for(const [id,names] of Object.entries(entries)){
+    if(!/^(?:@[\w.-]+\/)?[\w.-]+(?:\/[\w.-]+)*$/.test(id)||id.split('/').some(p=>p.startsWith('.'))||
+        !Array.isArray(names)||names.some(n=>typeof n!=='string'||!/^[$A-Z_a-z][$\w]*$/.test(n)))
+      throw Error('Use package names and arrays of exported names in livepage.imports');
+    const fields=[],source=JSON.stringify(id);
+    for(const name of new Set(names)){
+      const alias='binding'+imports.length;
+      imports.push('import {'+name+' as '+alias+'} from '+source+';');
+      fields.push('['+JSON.stringify(name)+']:'+alias);
+    }
+    registry.push('['+source+']:{'+fields.join(',')+'}');
+  }
+  return imports.join('\n')+'\nconst prepared={'+registry.join(',')+'};\n';
+}
 
 function reactLeaves(node,add,used){
   if(!node||typeof node.type!=='string')return;
@@ -150,7 +171,8 @@ export function bindings(root,files,project){
     },
     resolveId(id){if(id==='livepage:react'||id==='livepage:vue')return '\0'+id},
     load(id){
-      if(id.startsWith('\0livepage:'))return runtime[id.slice(10)];
+      if(id==='\0livepage:react')return prepareImports(files)+runtime.react;
+      if(id==='\0livepage:vue')return runtime.vue;
       // A project's React compiler may also run in the first transform
       // phase. Match immutable snapshot bytes before it rewrites the JSX.
       if(!/\.(vue|[jt]sx?)$/.test(id))return;

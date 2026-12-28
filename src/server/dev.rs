@@ -210,6 +210,11 @@ pub fn run(
                 let listener = tokio::net::TcpListener::from_std(socket)?;
                 let router = preview(Router::new().route("/v2/session", delete(stop)))
                     .layer(Extension(Arc::clone(&app)));
+                // Warm the first project during launch. Other paths only pay
+                // for a journal when opened in a browser or edited.
+                if index == 0 {
+                    app.warm_journal();
+                }
                 app.prime();
                 servers.spawn(async move {
                     let _resources = (watcher, session);

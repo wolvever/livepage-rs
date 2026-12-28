@@ -938,7 +938,12 @@ impl Project {
             && frame.revision + 1 == self.graph.draft.revision
             && !self.graph.draft.is_open()
             && let Some(page) = frame.site.as_deref()
-            && let Some(next) = pending.patch(&self.tools, page, &self.graph.draft)
+            && let Some(next) = pending.patch(
+                &self.tools,
+                page,
+                &self.graph.draft,
+                self.inputs.get("package.json").map(|s| s.as_str()),
+            )
         {
             let frame = self.site(Backend::Prepared(Arc::new(next)))?;
             self.pending = Some(pending);

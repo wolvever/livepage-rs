@@ -42,7 +42,7 @@ Use `livepage -C DIR COMMAND --json` to select a checkout and get structured out
 | `lint [FILE or DIR]` | Check saved files. See [rule filters](inspection.md#check-source-code) |
 | `build [DIR]` | Write `dist/`, `--outDir DIR` or `--zip FILE`. See [build options](cli.md#files-zips-and-vite) |
 | `stop [DIR]` | Close one dev session |
-| `cache [DIR] [--outDir DIR] [--refresh]` | [Build the project cache](vite-workspaces.md#create-a-reusable-cache). Import a Vite cache with `--from FILE`, `--from s3://bucket/key`, `--from bos://bucket/key` or `--from -`. |
+| `cache [DIR] [--deps DIR] [--vite] [--outDir DIR] [--refresh]` | [Build the project cache](vite-workspaces.md#create-a-reusable-cache). Use `--deps` to [share locked installs](cli.md#reuse-dependencies-across-separate-checkouts). Import a Vite cache with `--from FILE`, `--from s3://bucket/key`, `--from bos://bucket/key` or `--from -`. |
 | `serve [DIR] [--entry FILE]` | Serve the checkout. Use `--workspace` for the first workspace, `--pool` for an unassigned pool or `--cache PATH` to select a cache and open the first workspace. |
 | `mcp [--source]` | Stdio tools. Optional remote source access |
 
