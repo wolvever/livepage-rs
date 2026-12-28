@@ -3,7 +3,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {execFileSync, spawn} from 'node:child_process';
 import {once} from 'node:events';
-import {copyFile, cp, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile} from 'node:fs/promises';
+import {copyFile, cp, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
 
@@ -31,6 +31,29 @@ function warm(root, entry, env = process.env) {
     throw err;
   }
 }
+
+test('unchanged glob and Wasm outputs keep the same native cache file',async t=>{
+  const {root}=await project(t);
+  const entry='src/main.ts', dir=join(root,'.livepage/cache');
+  await writeFile(join(root,entry),`import init from './codec.wasm?init';
+    export const files=import.meta.glob('./*.ts'); export {init};`);
+  const wasm=join(root,'src/codec.wasm');
+  const module=Buffer.from([0,97,115,109,1,0,0,0]);
+  await writeFile(wasm,module);
+  await writeFile(join(root,'src/item1.ts'),'export default 1');
+  warm(root,entry,noNode);
+  const file=join(dir,(await readdir(dir)).find(name=>/^[a-f0-9]{64}$/.test(name)));
+  const initial=await stat(file);
+  warm(root,entry,noNode);
+  assert.equal((await stat(file)).ino,initial.ino);
+  await writeFile(join(root,'src/item2.ts'),'export default 2');
+  warm(root,entry,noNode);
+  assert.match((await readFile(file)).subarray(32).toString(),/item2\.ts/);
+  const updated=Buffer.concat([module,Buffer.from([0,2,1,97])]);
+  await writeFile(wasm,updated);
+  warm(root,entry,noNode);
+  assert.ok((await readFile(file)).includes(updated.toString('base64')));
+});
 
 test('a copied Vue template can start without Node and compile only one edited module', async (t) => {
   const {dir, root} = await project(t);
@@ -257,6 +280,21 @@ test('prepared styles handle fresh sizes and static utilities after Node exits',
     if(base>0)assert.doesNotMatch(css,/43px/);
     if(base===2)assert.match(css,/font-size: 1.25rem/);
   }
+});
+
+test('numeric attributes and logic reuse prepared Tailwind without a compiler', async t=>{
+  const {root}=await project(t);
+  const entry='src/App.tsx';
+  const code=n=>'import "./index.css";export default ()=><main data-count="'+n+'"><h1 className="pl-4">{2+'+n+'}</h1></main>';
+  await writeFile(join(root,entry),code(0));
+  await writeFile(join(root,'src/index.css'),'@tailwind utilities;');
+  warm(root,entry);
+  const w=await rpc(await pool(t,root,entry,noNode),'workspaces',{});
+  const result=await rpc(w,'editor/draft',{base:0,changes:{[entry]:code(42)}});
+  assert.equal(result.error,null);
+  assert.equal(result.savedRevision,1);
+  const css=await asset(await rpc(w,'build',{base:1}),'style.css');
+  assert.match(css,/padding-left: 1rem/);
 });
 
 test('importing a new local component does not start Tailwind',async t=>{

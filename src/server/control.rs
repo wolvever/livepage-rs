@@ -142,10 +142,6 @@ async fn preview(Extension(app): Extension<Shared>, Json(input): Json<Value>) ->
         {
             return bad("after requires a source path and SHA-256");
         }
-        if let Some(tx) = app.flush.get() {
-            // The watcher can be shutting down. The hash check still applies.
-            drop(tx.send(files::Notice::After(after.path.clone())));
-        }
         // Subscribe before reading. Recheck only on a new revision, even with many viewers.
         let mut seen = None;
         loop {
@@ -163,6 +159,8 @@ async fn preview(Extension(app): Extension<Shared>, Json(input): Json<Value>) ->
             if seen != Some(rev) {
                 let handle = Arc::clone(&app);
                 let path = after.path.clone();
+                let reconcile =
+                    (seen.is_none() && app.flush.get().is_some()).then(|| after.sha256.clone());
                 // A dispatch can be holding the project lock for rendering
                 // when the query arrives. Wake on publication, before FULL sync.
                 let early = sandbox
@@ -176,6 +174,18 @@ async fn preview(Extension(app): Extension<Shared>, Json(input): Json<Value>) ->
                     }
                     let w = handle.project.lock().ok()?;
                     let d = &w.project.graph.draft;
+                    // A watcher can lag or lose events. Route a hash-pinned
+                    // hint through the same batch as any pending helpers.
+                    if let Some(hash) = reconcile
+                        && w.latest()
+                        && !w.pool
+                        && !d
+                            .sha256(&path)
+                            .is_some_and(|h| h.eq_ignore_ascii_case(&hash))
+                        && let Some(tx) = handle.flush.get()
+                    {
+                        drop(tx.send(files::Notice::After(w.project.root.join(&path), hash)));
+                    }
                     Some((d.revision, d.sha256(&path)?.to_owned()))
                 });
                 let result = tokio::select! {
@@ -674,6 +684,49 @@ async fn source_archive(Extension(app): Extension<Shared>) -> Response {
 mod tests {
     use super::*;
     #[tokio::test(flavor = "current_thread")]
+    async fn missed_event_requires_matching_disk_bytes() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = root.path().canonicalize()?;
+        let path = dir.join("index.html");
+        fs::write(&path, "<h1>Before</h1>")?;
+        let project = Project::open(dir, "index.html".into())?;
+        let (workspace, error) = local(project, Storage::Local, None)?;
+        let app = App::new(workspace, "127.0.0.1:1234".into(), "test", None, error)?;
+        files::without_notifications(&app);
+        let next = "<h1>After</h1>";
+        fs::write(&path, next)?;
+        let read = |text: &str, wait: u64| {
+            preview(
+                Extension(Arc::clone(&app)),
+                Json(
+                    json!({"after":{"path":"index.html","sha256":crate::project::sha256(text)},"waitMs":wait}),
+                ),
+            )
+        };
+        assert_eq!(read("stale", 10).await.status(), StatusCode::CONFLICT);
+        assert_eq!(app.status().revision, 0);
+        assert_eq!(read(next, 1000).await.status(), StatusCode::OK);
+        assert_eq!(app.status().saved, 1);
+        app.refresh(
+            &files::Batch {
+                paths: BTreeSet::from([path]),
+                ..Default::default()
+            },
+            None,
+        )?;
+        assert_eq!(app.status().revision, 1);
+
+        let (request, mode) = edit::Request::parse(json!({
+            "path":"index.html", "old":"After", "new":"Draft", "draft":true
+        }))?;
+        app.edit_file(request, mode)?;
+        assert_eq!(read(next, 10).await.status(), StatusCode::CONFLICT);
+        assert_eq!(app.status().revision, 2);
+        assert_eq!(app.status().saved, 1);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn watcher_receipts_wait_for_sqlite_and_report_commit_failure() -> Result<()> {
         let root = tempfile::tempdir()?;
         let dir = root.path().canonicalize()?;
@@ -700,7 +753,15 @@ mod tests {
         fs::write(&path, "<h1>Updated</h1>")?;
         let writer = Arc::clone(&app);
         let mut frame = app.latest.subscribe();
-        let commit = spawn_blocking(move || writer.refresh(&BTreeSet::from([path]), None));
+        let commit = spawn_blocking(move || {
+            writer.refresh(
+                &files::Batch {
+                    paths: BTreeSet::from([path]),
+                    ..Default::default()
+                },
+                None,
+            )
+        });
         tokio::time::timeout(Duration::from_secs(3), frame.changed()).await??;
         assert_eq!(app.status().revision, 1);
         assert_eq!(app.status().saved, 0);

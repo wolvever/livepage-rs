@@ -77,7 +77,7 @@ async function visit(app,url,state,phase,edit,window,opened){
     await page.goto(url,{waitUntil:'domcontentloaded',timeout:20000});
     for(const revision of edit?[0,1]:[1]){
       const start=performance.now();
-      if(revision&&edit)await edit();
+      if(revision&&edit)await edit(start);
       const check=revision&&edit?'edit':phase;
       await page.waitForFunction(([label,version])=>{
         const doc=document.querySelector('iframe[data-livepage]')?.contentDocument??document;
@@ -134,7 +134,15 @@ async function run(app,engine,window){
     const change=()=>writeFile(join(root,app.file),app.next);
     const stock=engine==='stock';
     const args=engine==='rust'?['--entry',app.entry]:['--vite'];
-    let updated=false;
+    let updated=false,confirmation;
+    const edit=async start=>{
+      await change();
+      updated=true;
+      // Pin the receipt to the written bytes. Start the CLI check in parallel
+      // with Chrome and timestamp its completion before any interaction.
+      if(local)confirmation=cli(root,'preview','--after',app.file,'--wait','5000')
+        .then(status=>({status,ms:elapsed(start)}),error=>({error}));
+    };
     try{
       for(const cold of timing?[true,false]:[false]){
         const context=timing?await chrome.newContext(app.context):null;
@@ -171,7 +179,7 @@ async function run(app,engine,window){
           }
         };
         if(!timing)await ready();
-        await visit(app,url,result,cold?'cold':'dev',async()=>{await change();updated=true},null,
+        await visit(app,url,result,cold?'cold':'dev',edit,null,
           timing?{context,page,start,ready}:null);
         if(cold){
           if(local){await cli(root,'stop');local=false}
@@ -181,13 +189,16 @@ async function run(app,engine,window){
     }catch(e){result.error=clean(e)}
     finally{await server?.close();server=null}
     if(local){
-      // The watcher publishes the frame before the FULL commit. Pin the
-      // receipt to the edited bytes instead of sampling an in-flight save.
-      const status=await cli(root,'preview',...(updated?['--after',app.file,'--wait','5000']:[]));
+      const receipt=await confirmation;
+      if(receipt?.error)throw receipt.error;
+      const status=receipt?.status??await cli(root,'preview');
       result.end=status.engine;
       if(status.error)result.status=clean(status.error);
       if(result.edit&&(!status.revision||status.error||status.savedRevision!==status.revision)){
         result.edit=false;result.error='Edit did not persist';
+      }else if(timing&&result.edit){
+        result.receiptMs=receipt.ms;
+        result.durableMs=Math.max(result.editMs,receipt.ms);
       }
     }
     if(!updated){
@@ -257,7 +268,9 @@ async function consume(window){
   }
 }
 if(!queue.length||engines.some(e=>!['stock','rust','optimized'].includes(e)))throw Error('Invalid selection');
-const chrome=await chromium.launch({channel:'chrome'});
+// Apply the same sandbox memory settings to every engine, including stock Vite.
+const args=(await readFile(new URL('../../scripts/chrome.args',import.meta.url),'utf8')).trim().split(/\s+/);
+const chrome=await chromium.launch({channel:'chrome',args});
 try{
   if(timing){
     const cdp=await chrome.newBrowserCDPSession();

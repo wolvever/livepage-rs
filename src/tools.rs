@@ -21,7 +21,16 @@ struct Job {
 }
 
 #[derive(Clone)]
-pub struct Tools(SyncSender<Job>);
+pub struct Tools(Arc<Worker>);
+
+// Cached pages often need no compiler. Share one worker across workspace
+// clones and allocate the thread only when an actual job arrives.
+struct Worker {
+    dir: std::path::PathBuf,
+    script: &'static str,
+    layers: Option<Arc<Layers>>,
+    sender: std::sync::OnceLock<SyncSender<Job>>,
+}
 
 #[derive(Deserialize)]
 struct Reply {
@@ -41,8 +50,19 @@ impl Tools {
     }
 
     fn with_layers(root: &Path, script: &'static str, layers: Option<Arc<Layers>>) -> Self {
+        Self(Arc::new(Worker {
+            dir: root.to_owned(),
+            script,
+            layers,
+            sender: Default::default(),
+        }))
+    }
+
+    fn start(&self) -> SyncSender<Job> {
         let (tx, rx) = mpsc::sync_channel::<Job>(0);
-        let dir = root.to_owned();
+        let dir = self.0.dir.to_owned();
+        let script = self.0.script;
+        let layers = self.0.layers.as_ref().map(Arc::clone);
         thread::spawn(move || {
             let mut pending = None;
             'worker: while let Some(mut first) = pending.take().or_else(|| rx.recv().ok()) {
@@ -66,12 +86,14 @@ impl Tools {
                 }
             }
         });
-        Self(tx)
+        tx
     }
 
     pub fn run(&self, input: Value) -> Result<String> {
         let (reply, result) = mpsc::sync_channel(1);
         self.0
+            .sender
+            .get_or_init(|| self.start())
             .send(Job { input, reply })
             .map_err(|_| anyhow!("tool worker stopped"))?;
         result.recv().context("tool stopped before replying")?

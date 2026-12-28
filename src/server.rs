@@ -313,8 +313,9 @@ impl App {
     fn warm_journal(&self) {
         if self.template.is_none()
             && let Ok(w) = self.project.try_lock()
-            && w.project.dev.is_some()
-            && w.project.prepared_page()
+            && (w.project.dev.is_some() && w.project.prepared_page()
+                || self.flush.get().is_some()
+                    && w.project.frame.as_ref().is_some_and(|f| f.site.is_none()))
         {
             store::warm(&w.db);
         }
@@ -518,11 +519,7 @@ impl App {
         w.materialize(paths)
     }
 
-    fn refresh(
-        &self,
-        paths: &BTreeSet<std::path::PathBuf>,
-        settle: Option<Duration>,
-    ) -> Result<()> {
+    fn refresh(&self, batch: &files::Batch, settle: Option<Duration>) -> Result<()> {
         let mut workspace = self
             .project
             .lock()
@@ -537,7 +534,7 @@ impl App {
         let mut outputs = crate::manifest::Manifest::default();
         let mut sources = BTreeSet::new();
         let mut timing = crate::profile::Startup::start();
-        for path in paths {
+        for path in &batch.paths {
             let Some(name) = path.strip_prefix(root).ok().and_then(|p| p.to_str()) else {
                 continue;
             };
@@ -571,7 +568,16 @@ impl App {
             {
                 continue;
             }
+            let expected = batch.expected.get(path);
+            if expected.is_some() && (workspace.pool || !workspace.latest()) {
+                continue;
+            }
             let source = files::read(path)?;
+            if let Some(hash) = expected
+                && !matches!(&source, files::Source::Text(text) if crate::project::sha256(text).eq_ignore_ascii_case(hash))
+            {
+                continue;
+            }
             if matches!(source, files::Source::Ignore) {
                 continue;
             }
@@ -585,7 +591,7 @@ impl App {
                 {
                     drop(workspace);
                     std::thread::sleep(delay);
-                    return self.refresh(paths, None);
+                    return self.refresh(batch, None);
                 }
                 // A slow editor can yield between creating its first entry
                 // and writing the bytes. Wait for the write notification.
@@ -612,7 +618,7 @@ impl App {
             if std::env::var_os("LIVEPAGE_PROFILE").as_deref() == Some("1".as_ref()) {
                 eprintln!(
                     "livepage watch paths={} changes={}",
-                    paths.len(),
+                    batch.paths.len(),
                     changes.len()
                 );
             }
@@ -945,7 +951,9 @@ fn inline_document(frame: &Frame) -> Option<Bytes> {
     }
     // A large dependency bundle need not block delivery of the app graph
     // until after the WebSocket handshake and a second template request.
-    let external = app + frame.vendor.len() > INLINE_LIMIT;
+    // Large runtime scripts can stream from the existing Arc. Avoid three
+    // copies through JSON, HTML and the browser's inline script text.
+    let external = frame.vendor.len() > 48 * 1024 || app + frame.vendor.len() > INLINE_LIMIT;
     let runtime = (!external).then_some(frame.vendor.as_str());
     let payload = update(&frame.entry, frame, None, runtime);
     if payload.len() > INLINE_LIMIT {

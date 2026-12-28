@@ -73,6 +73,7 @@ pub enum Usage {
 pub struct Cache {
     file: PathBuf,
     stamp: blake3::Hasher,
+    previous: Option<blake3::Hash>,
     installed: Option<blake3::Hasher>,
     image: Image,
     dirty: bool,
@@ -109,17 +110,18 @@ fn stamp() -> blake3::Hasher {
         .clone()
 }
 
-fn read(file: &Path, stamp: &blake3::Hasher) -> Option<Image> {
+fn read(file: &Path, stamp: &blake3::Hasher) -> Option<(Image, blake3::Hash)> {
     let meta = fs::symlink_metadata(file).ok()?;
     if !meta.is_file() || meta.len() > u64::try_from(LIMIT).ok()? {
         return None;
     }
     let bytes = fs::read(file).ok()?;
     let (checksum, payload) = bytes.split_at_checked(32)?;
-    if checksum != stamp.clone().update(payload).finalize().as_bytes() {
+    let digest = stamp.clone().update(payload).finalize();
+    if checksum != digest.as_bytes() {
         return None;
     }
-    serde_json::from_slice(payload).ok()
+    Some((serde_json::from_slice(payload).ok()?, digest))
 }
 
 // Package output assumes a frozen install. Without a lock, keep only source transforms.
@@ -181,10 +183,12 @@ impl Cache {
         let file = dir.join(digest(graph.entry.as_bytes()));
         let mut stamp = stamp();
         stamp.update(graph.config_key.as_bytes());
-        let mut image = if usage == Usage::Refresh {
-            Image::default()
+        let (mut image, previous) = if usage == Usage::Refresh {
+            (Image::default(), None)
         } else {
-            read(&file, &stamp).unwrap_or_default()
+            read(&file, &stamp)
+                .map(|(image, hash)| (image, Some(hash)))
+                .unwrap_or_default()
         };
         if let Some(index) = image.rules.as_mut().and_then(Arc::get_mut)
             && let Some(asset) = image.tailwind.as_ref().and_then(|a| a.output.as_ref())
@@ -207,6 +211,7 @@ impl Cache {
         let cache = Self {
             file,
             stamp,
+            previous,
             installed,
             image,
             dirty: false,
@@ -355,6 +360,12 @@ impl Cache {
             }
             let payload = serde_json::to_vec(&self.image)?;
             ensure!(payload.len() + 32 <= LIMIT, "native cache exceeds 32 MiB");
+            // Glob membership and asset queries need fresh resolution. A new
+            // Arc can still produce a byte-identical cache. Avoid replacing it.
+            let digest = self.stamp.update(&payload).finalize();
+            if self.previous == Some(digest) {
+                return Ok(self.stats);
+            }
             let dir = self.file.parent().context("invalid cache path")?;
             if !dir.exists() {
                 fs::create_dir_all(dir)?;
@@ -365,7 +376,7 @@ impl Cache {
                 }
             }
             let mut temp = NamedTempFile::new_in(dir)?;
-            temp.write_all(self.stamp.update(&payload).finalize().as_bytes())?;
+            temp.write_all(digest.as_bytes())?;
             temp.write_all(&payload)?;
             temp.persist(&self.file)?;
         }

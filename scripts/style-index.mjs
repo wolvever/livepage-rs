@@ -38,5 +38,9 @@ export async function prepareStyles(postcss,tailwind,config,source,content) {
     return name.includes('987654')&&text.split('987654').length>=3&&
       lookup.get(name.replace('987654','987655'))===text.replaceAll('987654','987655');
   });
-  return JSON.stringify({css,rules:supported});
+  // Stock utilities always have a name. Custom rules or extractors can
+  // give a bare number a meaning, so only skip it on the standard path.
+  const numbers=!config.plugins?.length&&!config.presets?.length&&!config.content?.extract&&
+    !config.content?.transform&&!config.separator&&!config.corePlugins;
+  return JSON.stringify({css,rules:supported,numbers});
 }
