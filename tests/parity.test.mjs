@@ -252,16 +252,26 @@ test('preview and release select native or project Vite for each feature',async 
     ['dynamic import',lazy,'Lazy',{}],
     ['glob',app('const label=Object.keys(import.meta.glob("./*.ts")).join(",");'),'./lazy.ts',{}],
     ['define',app('const label=__TITLE__;'),'From config',{'vite.config.js':'export default {define:{__TITLE__:JSON.stringify("From config")}}'}],
+    ['Vite alias',app('import label from "~card";'),'Lazy',{
+      'vite.config.mjs':"export default {resolve:{alias:{'~card':new URL('./src/lazy.ts',import.meta.url).pathname}}}"}],
+    ['CSS import',app('import "./main.css";const label="Imported";'),'Imported',{
+      'src/main.css':'@import "./tone.css";','src/tone.css':'h1{color:rgb(10,20,30)}'}],
+    ['PostCSS',app('import "./main.css";const label="Processed";'),'Processed',{
+      'src/main.css':'h1{color:red}',
+      'postcss.config.mjs':"export default {plugins:[{postcssPlugin:'tone',Declaration(d){if(d.value==='red')d.value='rgb(10,20,30)'}}]}"}],
+    ['Vue CSS modules',"import {createApp} from 'vue';import Card from './Card.vue';createApp(Card).mount('#root');",'Styled',{
+      'vite.config.mjs':"import vue from '@vitejs/plugin-vue';export default {plugins:[vue()]}",
+      'src/Card.vue':'<template><h1 :class="$style.label">Styled</h1></template><style module>.label{color:rgb(10,20,30)}</style>'}],
     ['module CSS',app('import classes from "./title.module.css";const label="Color";').replace('<h1>','<h1 className={classes.title}>'),'Color',{'src/title.module.css':'.title{color:rgb(10,20,30)}'}],
   ]){
     await t.test(feature,async sub=>{
       const {w}=await fixture(sub,{[entry]:source,...extra});
-      const native=feature==='module CSS'||feature==='dynamic import';
+      const native=['module CSS','dynamic import','glob','CSS import'].includes(feature);
       assert.equal((await rpc(w,'preview',{})).engine,native?'rust':'vite');
       await page.goto(w.previewUrl);
       const inspect=async heading=>{
         assert.equal(await heading.innerText({timeout:6000}),expected);
-        if(feature==='module CSS')assert.equal(await heading.evaluate(el=>el.ownerDocument.defaultView.getComputedStyle(el).color),'rgb(10, 20, 30)');
+        if(feature.includes('CSS'))assert.equal(await heading.evaluate(el=>el.ownerDocument.defaultView.getComputedStyle(el).color),'rgb(10, 20, 30)');
       };
       await inspect(native?page.locator('h1'):page.frameLocator('iframe[data-livepage]').locator('h1'));
       await page.goto((await rpc(w,'build',{})).reviewUrl);

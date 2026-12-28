@@ -538,3 +538,14 @@ test('the active sandbox retains edits across an agent pause and a reload',async
   assert.match(refreshed.text,/Add/);
   assert.doesNotMatch(refreshed.text,/Edited/);
 });
+
+test('a local stop releases the session before immediate restart',async t=>{
+  const {app}=await setup(t);
+  await writeFile(join(app,'index.html'),'<h1>Restart</h1>');
+  for(let i=0;i<4;i++){
+    const [session]=raw(app,'dev','-d');
+    assert.ok(session.pid);
+    assert.equal(raw(app,'stop').stopped,true);
+    await assert.rejects(stat(join(app,'.livepage/session.json')),{code:'ENOENT'});
+  }
+});

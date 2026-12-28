@@ -42,6 +42,10 @@ pub struct Unit {
     pub code: String,
     pub imports: Imports,
     pub css: String,
+    #[serde(default)]
+    pub(crate) styles: Vec<String>,
+    #[serde(default)]
+    pub(crate) contextual: bool,
     pub candidates: u64,
     pub tokens: std::sync::Arc<String>,
     pub shape: String,
@@ -120,6 +124,10 @@ impl Visit for Tokens {
 }
 
 pub fn compile(name: &str, source: &str) -> Result<Unit> {
+    compile_for(name, source, None)
+}
+
+pub(crate) fn compile_for(name: &str, source: &str, draft: Option<&crate::Draft>) -> Result<Unit> {
     ensure!(!source.trim().is_empty(), "{name}: empty source");
     let cm: Lrc<SourceMap> = Default::default();
     let file = cm.new_source_file(FileName::Custom(name.into()).into(), source.to_owned());
@@ -142,6 +150,16 @@ pub fn compile(name: &str, source: &str) -> Result<Unit> {
         .map_err(diagnostic)?;
     if let Some(error) = errors.into_iter().next() {
         return Err(diagnostic(error));
+    }
+    if let Some(draft) = draft
+        && source.contains("import")
+        && let Some(expanded) = crate::meta::expand(&module, name, source, draft)
+    {
+        let mut unit = compile(name, &expanded)?;
+        // A new file can change glob membership without editing the importer.
+        unit.contextual = true;
+        unit.text.clear();
+        return Ok(unit);
     }
     let mut unit = Unit::default();
     let mut tokens = Tokens::default();

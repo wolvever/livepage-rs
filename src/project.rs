@@ -87,7 +87,7 @@ pub struct Project {
     pub assets: Arc<Site>,
     pub objects: Arc<objects::Objects>,
     inputs: Arc<Site>,
-    configured: bool,
+    transforms: crate::inputs::Transforms,
     pub tools: Tools,
     pub dev: Option<Arc<crate::tools::DevServer>>,
     pub graph: Graph,
@@ -112,7 +112,8 @@ pub fn source_root(root: &Path, entry: &str) -> PathBuf {
 }
 
 fn load_import(root: &Path, graph: &mut Graph, name: &str) -> Result<bool> {
-    if !valid_name(name)
+    let media = crate::assets::mime(name);
+    if (!valid_name(name) && !(media.is_some() && livepage_rs::valid_path(name)))
         || name.ends_with(".d.ts")
         || graph.entry.starts_with("src/") && !name.starts_with("src/")
         || name
@@ -135,6 +136,15 @@ fn load_import(root: &Path, graph: &mut Graph, name: &str) -> Result<bool> {
         path.metadata()?.len() <= u64::try_from(MAX_BYTES)?,
         "source limit exceeded"
     );
+    if let Some(mime) = media {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        graph.add_media(
+            name.to_owned(),
+            mime,
+            Arc::new(STANDARD.encode(fs::read(path)?)),
+        );
+        return Ok(true);
+    }
     graph.draft.apply(&Edit {
         base: 0,
         changes: BTreeMap::from([(
@@ -385,6 +395,7 @@ impl Project {
             &mut Manifest::default(),
         )?;
         project.imports_only = true;
+        project.graph.imports_only();
         let tasks = project.root.join("tasks");
         if fs::is_dir(&tasks) && !fs::is_symlink(&tasks) {
             let mut edit = Edit {
@@ -504,7 +515,14 @@ impl Project {
     }
 
     fn from_parts(root: PathBuf, mut graph: Graph, inputs: Arc<Site>, assets: Arc<Site>) -> Self {
-        let configured = crate::inputs::configured(&inputs);
+        let transforms = crate::inputs::transforms(&inputs);
+        for (name, data) in inputs.iter() {
+            if name.starts_with("src/")
+                && let Some(mime) = crate::assets::mime(name)
+            {
+                graph.add_media(name.clone(), mime, Arc::clone(data));
+            }
+        }
         graph.configure(crate::inputs::aliases(&inputs), assets.keys().cloned());
         Self {
             cache_digest: None,
@@ -518,7 +536,7 @@ impl Project {
             pending: None,
             imports_only: false,
             inputs,
-            configured,
+            transforms,
             assets,
             tools: Tools::new(&root),
             dev: None,
@@ -847,7 +865,7 @@ impl Project {
 
     fn vite_document(&self) -> bool {
         let html = self.graph.draft.text(&self.graph.entry).unwrap_or_default();
-        self.configured
+        self.transforms.project
             || html.contains("<script")
                 && [".tsx", ".jsx", ".vue", ".ts\"", ".ts'"]
                     .iter()
@@ -856,7 +874,7 @@ impl Project {
 
     // Only local dev may keep a server. Pools and builds must pin exact revisions.
     pub fn prefers_vite_dev(&self) -> bool {
-        if !(self.configured || self.graph.entry == "index.html" && self.vite_document()) {
+        if !(self.transforms.project || self.graph.entry == "index.html" && self.vite_document()) {
             return false;
         }
         Self::vite_script(self.inputs.get("package.json").map(|s| s.as_str()))
@@ -938,6 +956,7 @@ impl Project {
             && frame.revision + 1 == self.graph.draft.revision
             && !self.graph.draft.is_open()
             && let Some(page) = frame.site.as_deref()
+            && !self.transforms.scripts
             && let Some(next) = pending.patch(
                 &self.tools,
                 page,
@@ -995,7 +1014,7 @@ impl Project {
     }
 
     fn render_inner(&mut self, mut cache: Option<&mut Cache>) -> Result<Arc<Frame>> {
-        if self.configured {
+        if self.transforms.project {
             return self.site(Backend::Vite);
         }
         let tools = &self.tools;
@@ -1025,7 +1044,10 @@ impl Project {
         let mut view = match render {
             Ok(view) => view,
             Err(error)
-                if error.to_string().contains("cannot resolve")
+                if (error.to_string().contains("cannot resolve")
+                    || error
+                        .to_string()
+                        .contains("Use an inline template and plain CSS for preview"))
                     && self.root.join("index.html").is_file()
                     && self.root.join("node_modules/vite").is_dir() =>
             {
@@ -1033,6 +1055,30 @@ impl Project {
             }
             Err(error) => return Err(error),
         };
+        // Native styles are inlined, so a relative @import would otherwise
+        // resolve against the page URL and skip project PostCSS transforms.
+        if !view.css.is_empty()
+            && (view.css.contains("@import") || self.transforms.postcss)
+            && self.root.join("index.html").is_file()
+            && self.root.join("node_modules/vite").is_dir()
+        {
+            return self.site(Backend::Vite);
+        }
+        // A disk-only build usually loads just the import graph. A glob
+        // needs the directory membership, including files with no other edges.
+        if self.imports_only
+            && view.modules.iter().any(|(name, unit)| {
+                unit.vite
+                    && self
+                        .graph
+                        .draft
+                        .text(name)
+                        .is_some_and(|text| text.contains("glob"))
+            })
+        {
+            *self = Self::open(self.root.clone(), self.graph.entry.clone())?;
+            return self.render_inner(cache);
+        }
         if view.modules.values().any(|unit| unit.vite) {
             ensure!(
                 self.root.join("node_modules/vite").is_dir(),

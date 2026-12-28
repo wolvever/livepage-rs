@@ -98,6 +98,8 @@ for(const [entry,source] of [
   const page=await browser.newPage();
   await page.goto(app.previewUrl);
   await page.getByText('B',{exact:true}).waitFor({timeout:5000});
+  // The cached DOM can paint before the viewer socket connects.
+  await until(async()=> (await rpc(app,'preview')).viewers.length===1);
   const selector='main button:nth-child(2)';
   const located=await rpc(app,'editor/actions',{base:0,action:'locate',selector});
   assert.equal(located.error,undefined);
@@ -149,6 +151,7 @@ test('HTML directory, nested text and linked scripts',async t=>{
   assert.match(await document.text(),/<iframe data-livepage[^>]+src="\/site\/index.html"/);
   const frame=page.frameLocator('iframe');
   await frame.getByText('A',{exact:true}).waitFor({timeout:5000});
+  await until(async()=> (await rpc(app,'preview')).viewers.length===1);
   const selector='main button:nth-child(2)';
   const {target,error}=await rpc(app,'editor/actions',{base:0,action:'locate',selector});
   assert.equal(error,undefined);
@@ -351,7 +354,7 @@ async function until(fn) {
     if(await fn())return;
     await new Promise(resolve=>setTimeout(resolve,40));
   }
-  assert.fail('timed out waiting for a filesystem revision');
+  assert.fail('timed out waiting for the workspace to update');
 }
 for(const mode of ['pool','serve'])test(mode+' watches direct writes, recovers from partial input, and mirrors API saves',async t=>{
   const {root,start,path}=await fixture(t);
@@ -397,6 +400,7 @@ test('page reports asynchronous errors and inspects the active viewer without lo
   page.on('request',r=>requests.push(new URL(r.url()).pathname));
   await page.goto(w.previewUrl);
   await page.getByText('Viewer',{exact:true}).waitFor();
+  await until(async()=> (await rpc(w,'preview')).viewers.length===1);
   assert(!requests.includes('/template.json'));
   const view=await rpc(w,'preview',{selector:'body',base:0,waitMs:60});
   assert.equal(view.controls[0].label,'Increment');

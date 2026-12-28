@@ -85,6 +85,7 @@ export async function buildSite(files,base='./',preset=false,binary=[],preview=f
   const output=await snapshot(files,binary,async root=>{
     mark('snapshot');
     const input=Object.keys(files).filter(name=>!name.includes('/')&&name.endsWith('.html'));
+    const previewTools=preview&&!preset?await import('./bindings.mjs'):null;
     const config={
       root,base,logLevel:'silent',
       ...(preset?{configFile:false,resolve:{alias:{'@':resolve('src')}}}:{}),
@@ -94,7 +95,7 @@ export async function buildSite(files,base='./',preset=false,binary=[],preview=f
         // A large optional image should not delay parsing the entry script.
         write:false,copyPublicDir:false,...(preview?{}:{assetsInlineLimit:()=>true})
       },
-      plugins:preset?webPreset(project,files):preview?[(await import('./bindings.mjs')).bindings(root,files,project)]:[],
+      plugins:preset?webPreset(project,files):previewTools?[previewTools.bindings(root,files,project),previewTools.vueComponents(root,files)]:[],
     };
     if(!context){
       try{return collect(await build(config),mark)}

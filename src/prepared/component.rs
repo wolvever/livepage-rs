@@ -215,7 +215,9 @@ impl Pending {
             return None;
         }
         if name.ends_with(".vue") {
-            return self.vue(site, draft, &new);
+            return self
+                .vue(site, draft, &new)
+                .or_else(|| self.vue_component(tools, site, &new));
         }
         let hash = sha256(&format!("{name}\0{old}"));
         let key = format!("lp-module-{}", &hash[..32]);
@@ -336,6 +338,69 @@ return exports.default}}}};"#
             "(()=>{{const exports={{}};{}\nreturn exports}})()",
             helper.code
         ))
+    }
+
+    // Recompile a plain SFC against imports captured by the prepared Vite build.
+    // Never apply a partial update if another module already owns the script.
+    fn vue_component(&self, tools: &crate::tools::Tools, site: &Site, new: &str) -> Option<Site> {
+        if !self.added.is_empty()
+            || !crate::vue::available()
+            || [
+                "<style",
+                "defineProps",
+                "defineExpose",
+                "defineEmits",
+                "defineModel",
+                "defineOptions",
+                "defineSlots",
+                "import.meta",
+                "import(",
+                "require(",
+            ]
+            .iter()
+            .any(|needle| new.contains(needle))
+        {
+            return None;
+        }
+        let name = &self.name;
+        let hash = sha256(&format!("{name}\0{}", self.old));
+        let key = format!("lp-vue-{}", &hash[..32]);
+        let prefix = format!(r#"globalThis.__lpVue={{"{key}":"#);
+        if site
+            .get(binding::SCRIPT)
+            .is_some_and(|previous| !previous.starts_with(&prefix))
+            || !site
+                .iter()
+                .any(|(path, chunk)| path.ends_with(".js") && chunk.contains(&key))
+        {
+            return None;
+        }
+        let build = |source: &str| {
+            let sfc: livepage_rs::Sfc = serde_json::from_str(
+                &tools
+                    .run(serde_json::json!({"vue":name,"source":source}))
+                    .ok()?,
+            )
+            .ok()?;
+            let mut unit = compile(name, &sfc.code).ok()?;
+            unit.imports.remove("vue");
+            (!unit.vite && sfc.css.is_empty()).then_some(unit)
+        };
+        let after = build(new)?;
+        let before = build(&self.old)?;
+        if before.imports != after.imports
+            || after.imports.values().any(|names| names.contains("*"))
+        {
+            return None;
+        }
+        let code = after.code;
+        binding::apply(
+            site,
+            format!(
+                r#"{prefix}require=>{{const exports={{}};{code}
+return exports.default}}}};"#
+            ),
+        )
     }
 
     // An independent setup import and a closed interpolation do not need

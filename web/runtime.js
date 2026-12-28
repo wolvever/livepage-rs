@@ -53,7 +53,8 @@ function createPreview(entry, env, live = true) {
         const record = {render:exports.default, listeners};
         const subscribe = fn => { listeners.add(fn); return () => listeners.delete(fn); };
         const read = () => record.render;
-        const Live = props => packages.react.useSyncExternalStore(subscribe, read)(props);
+        const initial = () => exports.default;
+        const Live = props => packages.react.useSyncExternalStore(subscribe, read, initial)(props);
         components.set(path, record);
         const wrapped = {__esModule:true, default:Live};
         cache.set(path, wrapped);
