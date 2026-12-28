@@ -18,30 +18,43 @@ function sandboxControls(){
     }
     return id;
   }
-  function target(key){
+  function target(key,waiting){
     let node;
     if(key.startsWith('@')){
       node=refs.get(key)?.deref();
       if(revision!==mounted||!node?.isConnected||node.ownerDocument!==doc())throw Error('Stale reference. Inspect again');
     }else{
       const nodes=appMatches(doc(),key);
+      if(!nodes.length&&waiting)return;
       if(nodes.length!==1)throw Error(nodes.length+' matches. Use a unique selector or control ref');
       node=nodes[0];
     }
-    if(!rendered(node)||node.matches(':disabled,[aria-disabled=true]'))throw Error('Control hidden or disabled');
+    if(!rendered(node)||node.matches(':disabled,[aria-disabled=true]')){
+      if(waiting)return;
+      throw Error('Control hidden or disabled');
+    }
     node.scrollIntoView({block:'nearest',inline:'nearest',behavior:'instant'});
     const rect=node.getBoundingClientRect();
     const hit=node.ownerDocument.elementFromPoint(rect.x+rect.width/2,rect.y+rect.height/2);
-    if(!hit||!node.contains(hit))throw Error('Control covered or outside viewport. Inspect the current layout');
+    if(!hit||!node.contains(hit)){
+      if(waiting)return;
+      throw Error('Control covered or outside viewport. Inspect the current layout');
+    }
     return node;
   }
-  async function run(steps){
+  async function run(steps,deadline){
     const base=mounted;
     let completed=0,started=false;
     try{
       for(const step of steps){
-        if(attempted!==base||mounted!==base)throw Error('Page changed during actions');
-        const el=target(step.click??step.fill);
+        // Wait only before dispatch. Neither completed steps nor event delivery
+        // are retried. Invalid selectors, stale refs and ambiguity fail at once.
+        let el;
+        while(!el){
+          if(attempted!==base||mounted!==base)throw Error('Page changed during actions');
+          el=target(step.click??step.fill,performance.now()<deadline);
+          if(!el)await new Promise(resolve=>setTimeout(resolve,16));
+        }
         if(step.click){
           if(el.matches('input[type=file]'))throw Error('File input is unavailable');
           started=true;

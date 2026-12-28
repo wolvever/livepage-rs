@@ -301,6 +301,16 @@ impl App {
         })
     }
 
+    fn warm_journal(&self) {
+        if self.template.is_none()
+            && let Ok(w) = self.project.try_lock()
+            && w.project.dev.is_some()
+            && w.project.prepared_page()
+        {
+            store::warm(&w.db);
+        }
+    }
+
     fn prime(&self) {
         #[cfg(unix)]
         crate::inspector::prime(|| self.page());
@@ -971,6 +981,7 @@ fn preview(router: Router) -> Router {
                         )
                         .await;
                     }
+                    app.warm_journal();
                     let document = if uri.query() == Some("sandbox=1") {
                         Html(Bytes::from_static(HTML.as_bytes()))
                     } else {
@@ -1447,12 +1458,7 @@ pub fn pool(template: Project, start: Start) -> Result<()> {
                 let first = pool.anonymous()?;
                 // Open the journal while the first page loads. A concurrent save
                 // joins the same OnceCell and still waits for its FULL commit.
-                let journal = Arc::clone(&pool.db);
-                tokio::task::spawn_blocking(move || {
-                    if let Err(error) = store::lock(&journal) {
-                        eprintln!("journal warmup: {error}");
-                    }
-                });
+                store::warm(&pool.db);
                 credentials["workspace"] = pool
                     .assign(first, permit, Value::Null)
                     .map_err(|_| anyhow!("cannot register workspace"))?

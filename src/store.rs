@@ -98,8 +98,14 @@ pub fn open(project: &Project, storage: Storage) -> Result<Database> {
 const APPEND: &str = "INSERT INTO versions(id,rev,patch,prior)
     SELECT ?1,?2,?3,?4 WHERE ?5=(SELECT coalesce(max(rev),0) FROM versions WHERE id=?1)";
 
+enum FirstAccess {
+    Open,
+    Append,
+}
+
 fn connect(
     journal: &Journal,
+    access: FirstAccess,
     initialize: impl FnOnce(&Connection) -> Result<()>,
 ) -> Result<Mutex<Connection>> {
     let path = &journal.path;
@@ -113,10 +119,11 @@ fn connect(
     if !pool {
         db.execute_batch("PRAGMA locking_mode=EXCLUSIVE;")?;
     }
-    // A new local database needs no WAL conversion or shared-memory file.
+    // A first write to an unprepared local project can share the schema commit.
+    // A preopened connection uses WAL for a single FULL sync per edit.
     // Keep the rollback journal open across saves. Never change an existing
     // WAL before SQLite has recovered it.
-    if !pool && path.metadata()?.len() == 0 {
+    if !pool && matches!(access, FirstAccess::Append) && path.metadata()?.len() == 0 {
         db.execute_batch("PRAGMA journal_mode=PERSIST;")?;
     } else {
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=8192;")?;
@@ -137,9 +144,22 @@ fn connect(
     Ok(Mutex::new(db))
 }
 
+// Overlap schema setup with the first load. A racing write joins the same
+// OnceCell and must still complete its FULL commit before returning.
+pub fn warm(db: &Database) {
+    if db.connection.get().is_none() {
+        let journal = Arc::clone(db);
+        tokio::task::spawn_blocking(move || {
+            if let Err(error) = lock(&journal) {
+                eprintln!("journal warmup: {error}");
+            }
+        });
+    }
+}
+
 pub fn lock(db: &Database) -> Result<std::sync::MutexGuard<'_, Connection>> {
     db.connection
-        .get_or_try_init(|| connect(db, |_| Ok(())))?
+        .get_or_try_init(|| connect(db, FirstAccess::Open, |_| Ok(())))?
         .lock()
         .map_err(|_| anyhow::anyhow!("store unavailable"))
 }
@@ -151,7 +171,7 @@ fn transaction(db: &Database, apply: impl Fn(&Connection) -> Result<()>) -> Resu
         let mut initialized = false;
         db.connection.get_or_try_init(|| {
             initialized = true;
-            connect(db, &apply)
+            connect(db, FirstAccess::Append, &apply)
         })?;
         if initialized {
             return Ok(());

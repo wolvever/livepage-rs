@@ -16,6 +16,37 @@ Use a new folder outside the starter. For a short name such as `miaoda-react`, s
 
 On Unix, package links point to the starter's installed packages. Treat the starter as read-only. To change dependencies, stop the preview, move the generated node_modules aside, install privately with the project's package manager, then restart. Other platforms need a private install. Local Vite reads the starter's default prepared page only if the inputs and Vite path still match. Prepare a new version after dependency changes.
 
+### Reuse dependencies across separate checkouts
+
+On Unix, start from a trusted, single-package checkout with a lockfile and no `node_modules`. Keep the cache outside the project.
+
+```sh
+livepage cache ./starter --deps /data/livepage/deps --vite
+livepage cache ./another-checkout --deps /data/livepage/deps --vite
+livepage dev --template ./starter ./shop --vite -d
+```
+
+Only `cache --deps` can install packages. An npm lockfile selects `npm ci`. A pnpm lockfile selects `pnpm install --frozen-lockfile`. Both use `--prefer-offline` and can run package install scripts. The store must be private to trusted projects with the same registry and system configuration. Choose a different store after changing system libraries or user-level package manager settings. Use a private install for monorepos, local packages, patches and root install scripts.
+
+Each key includes the manifest, lockfile, project npmrc and pnpm settings, Node and package manager versions, platform, architecture, NODE_ENV and npm/pnpm configuration environment variables. Same-key installers serialize. Only a successful install publishes a dependency tree. Package links and the bin directory are local. Treat the shared targets as read-only. Keep the store mounted while links exist. An existing private install or mismatched links cause an error. Move them aside before retrying. JSON reports `dependencies.manager`, `dependencies.key` and `dependencies.hit` separately from the page cache.
+
+### Prepare imports for future React edits
+
+If agents often add the same named imports, list them in the starter's `package.json` before running `cache --vite`.
+
+```json
+{
+  "livepage": {
+    "imports": {
+      "date-fns": ["format"],
+      "lucide-react": ["CalendarDays", "FileText"]
+    }
+  }
+}
+```
+
+Choose installed, side-effect-free exports. Vite resolves them during the prepared preview build. They add to the initial page, so keep the list short. An eligible default React component can then add these imports and change its logic in one edit. Missing exports fail preparation. Unplanned imports, new CSS and changes outside the supported boundary use normal Vite development. Production builds use the actual app imports. Vue and plain HTML retain their existing preview behavior.
+
 ## One process, several projects
 
 ```sh
@@ -104,9 +135,9 @@ livepage -C ./shop preview --screenshot result.png
 livepage -C ./shop build --zip site.zip
 ```
 
-Use `--vite` for a trusted local project with an installed Vite and `index.html`. This starts the project development server. The [engine table](web-preview.md) explains how the automatic choice works. Stop the running session before switching to Vite development.
+Use `--vite` for a trusted local project with an installed Vite and `index.html`. LivePage uses the prepared page when available and starts the development server for unsupported changes. The [engine table](web-preview.md) explains how the automatic choice works. Stop the running session before switching to Vite development.
 
-`--steps` runs in the sandbox. It accepts a unique CSS selector, a visible role such as `role:button=Save` or an `@` reference from a recent sandbox inspection. If the reference expired, inspect again. Avoid repeating a click when checking the result of a previous action. Use `--expect` or `--route` on a read.
+`--steps` runs in the sandbox. It accepts a unique CSS selector, a visible role such as `role:button=Save` or an `@` reference from a recent sandbox inspection. For Markdown, try `role:strong` or `role:emphasis`. LivePage waits for missing, disabled, hidden or covered controls before acting. Use `--wait MS` for the entire sequence, including the final expectation. If the reference expired, inspect again. Avoid repeating a click when checking the result of a previous action. Use `--expect` or `--route` on a read.
 
 Inspect `started` and `completed` even on `stale_revision`. A click may have run before a later edit arrived. Null means the outcome is unknown. Check the current page before retrying. Role matching covers common HTML controls, headings, strong text and explicit roles in the app document. It does not implement the full accessibility tree.
 

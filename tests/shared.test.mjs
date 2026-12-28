@@ -1,0 +1,142 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {execFile,execFileSync,spawnSync} from 'node:child_process';
+import {promisify} from 'node:util';
+import {cp,mkdir,mkdtemp,readFile,readdir,realpath,rm,writeFile,symlink} from 'node:fs/promises';
+import {join,resolve} from 'node:path';
+import {tmpdir} from 'node:os';
+import {setTimeout as delay} from 'node:timers/promises';
+
+const bin=resolve(process.env.CARGO_TARGET_DIR??'target','release/livepage');
+async function fixture(t){
+  const dir=await mkdtemp(join(tmpdir(),'lp-shared-'));
+  const env={...process.env,LIVEPAGE_VITE_WARM:'0',LIVEPAGE_BROWSER_WARM:'0',PATH:dir+':'+process.env.PATH};
+  delete env.LIVEPAGE_STORE;
+  const options={cwd:dir,env,encoding:'utf8',stdio:'pipe',timeout:30000};
+  const run=(...args)=>JSON.parse(execFileSync(bin,[...args,'--json'],options));
+  t.after(async()=>{
+    spawnSync(bin,['stop','app'],options);
+    spawnSync(bin,['stop','other'],options);
+    await rm(dir,{recursive:true,force:true,maxRetries:5});
+  });
+  return {dir,run,options};
+}
+
+for(const manager of ['npm','pnpm'])test(manager+' caches an install once for concurrent checkouts and rejects stale input',async t=>{
+  const {dir,run,options}=await fixture(t);
+  const lock=manager==='npm'?'package-lock.json':'pnpm-lock.yaml';
+  await writeFile(join(dir,manager),`#!/bin/sh
+if [ "$1" = "--version" ]; then echo 1.0.0; exit; fi
+echo "$@" >> "${dir}/installs"
+mkdir -p node_modules/a
+echo 'shared' > node_modules/a/index.js
+`,{mode:0o755});
+  for(const name of ['x','y','z']){
+    const root=join(dir,name);
+    await mkdir(root);
+    await writeFile(join(root,'package.json'),'{"dependencies":{"a":"1.0.0"}}');
+    await writeFile(join(root,lock),name==='z'?'next':'first');
+    await writeFile(join(root,'index.html'),'<h1>Ready</h1>');
+  }
+  const cache=async name=>JSON.parse((await promisify(execFile)(bin,['cache',name,'--deps','shared','--json'],options)).stdout);
+  const pair=await Promise.all(['x','y'].map(cache));
+  assert.deepEqual(pair.map(r=>r.dependencies.hit).sort(),[false,true]);
+  const target=name=>realpath(join(dir,name,'node_modules/a'));
+  assert.equal(await target('x'),await target('y'));
+  assert.equal((await cache('x')).dependencies.hit,true);
+  assert.equal((await cache('z')).dependencies.hit,false);
+  assert.notEqual(await target('x'),await target('z'));
+  const calls=(await readFile(join(dir,'installs'),'utf8')).trim().split('\n');
+  assert.equal(calls.length,2);
+  assert.match(calls[0],manager==='npm'?/^ci /:/--frozen-lockfile/);
+  await writeFile(join(dir,'x',lock),'next');
+  assert.throws(()=>run('cache','x','--deps','shared'));
+  assert.equal(await target('x'),await target('y'));
+});
+
+test('wait once per browser action without replaying earlier events',async t=>{
+  const {dir,run}=await fixture(t);
+  await mkdir(join(dir,'app'));
+  await writeFile(join(dir,'app/index.html'),`<button onclick="this.textContent=++count;setTimeout(ready,120)">Open</button>
+    <section></section><script>let count=0;function ready(){document.querySelector('section').innerHTML='<input aria-label="Name"><button onclick="document.querySelector(\\'output\\').textContent=count">Save</button><output></output>'}</script>`);
+  run('dev','app','-d');
+  const steps=[{click:'role:button=Open'},{fill:'role:textbox=Name',value:'New'},{click:'role:button=Save'}];
+  const result=run('-C','app','preview','output','--steps',JSON.stringify(steps),'--expect','1','--wait','1500');
+  assert.equal(result.completed,3);
+  assert.equal(result.text,'1');
+});
+
+test('prepared React runs a new precompiled package import without a Vite server',async t=>{
+  const {dir,run}=await fixture(t);
+  const app=join(dir,'app');
+  await mkdir(join(app,'src'),{recursive:true});
+  await symlink(resolve('node_modules'),join(app,'node_modules'));
+  const manifest={type:'module',livepage:{imports:{'react-dom':['flushSync']}}};
+  await writeFile(join(app,'package.json'),JSON.stringify(manifest));
+  await writeFile(join(app,'package-lock.json'),'{}');
+  await writeFile(join(app,'index.html'),'<div id="root"></div><script type="module" src="/src/main.tsx"></script>');
+  await writeFile(join(app,'src/main.tsx'),"import {createRoot} from 'react-dom/client';import Page from './Page';createRoot(document.getElementById('root')).render(<Page/>);");
+  const file=join(app,'src/Page.tsx');
+  await writeFile(file,"export default function Page(){return <h1>Initial</h1>}");
+  run('cache','app','--vite');
+  const other=join(dir,'other');
+  await cp(app,other,{recursive:true,verbatimSymlinks:true});
+  run('cache','other','--vite');
+  const sessions=run('dev','app','other','--vite','-d');
+  assert.ok(sessions.every(s=>s.prepared));
+  const check=(...args)=>run('-C','app','preview','h1','--sandbox',...args,'--wait','3000');
+  assert.equal(check('--expect','Initial').engine,'vite');
+  const journal=async root=>(await readdir(join(root,'.livepage'))).some(f=>f.endsWith('.sqlite-wal'));
+  async function opened(root){
+    for(let i=0;i<100;i++){
+      if(await journal(root))return;
+      await delay(20);
+    }
+    assert.fail('journal did not open for '+root);
+  }
+  await opened(app);
+  assert.equal(await journal(other),false);
+  await writeFile(file,"import {flushSync} from 'react-dom';export default function Page(){return <h1>{typeof flushSync}</h1>}");
+  const first=check('--after','src/Page.tsx','--expect','function');
+  assert.equal(first.engine,'vite');
+  assert.equal(first.savedRevision,first.revision);
+  assert.equal(check('--reload','--expect','function').text,'function');
+  await writeFile(file,"import {flushSync as flush} from 'react-dom';export default function Page(){return <h1><em>{typeof flush} changed</em></h1>}");
+  const updated=run('-C','app','preview','--sandbox','--role','emphasis','--after','src/Page.tsx','--expect','function changed');
+  assert.equal(updated.engine,'vite');
+  assert.equal(updated.text,'function changed');
+  run('-C','other','preview','h1','--sandbox','--expect','Initial');
+  await opened(other);
+  await writeFile(file,"import {createPortal} from 'react-dom';export default function Page(){return <h1>{typeof createPortal} loaded</h1>}");
+  assert.equal(check('--after','src/Page.tsx','--expect','function loaded').engine,'vite-dev');
+});
+
+test('failed installs stay private and do not replace a user install',async t=>{
+  const {dir,options,run}=await fixture(t);
+  const app=join(dir,'app');
+  await mkdir(app);
+  await writeFile(join(app,'package.json'),'{}');
+  await writeFile(join(app,'package-lock.json'),'{}');
+  await writeFile(join(app,'index.html'),'<h1>Ready</h1>');
+  await writeFile(join(app,'.npmrc'),'audit=false');
+  await writeFile(join(dir,'npm'),`#!/bin/sh
+if [ "$1" = "--version" ]; then echo 10; exit; fi
+mkdir -p node_modules/demo
+test -f "${dir}/success"
+`,{mode:0o755});
+  const args=['cache','app','--deps','shared'];
+  assert.equal(spawnSync(bin,args,options).status,1);
+  await assert.rejects(realpath(join(app,'node_modules')));
+  assert.ok((await readdir(join(dir,'shared'))).every(n=>n.endsWith('.lock')));
+  await writeFile(join(dir,'success'),'');
+  const {dependencies}=run(...args);
+  assert.equal(dependencies.hit,false);
+  assert.deepEqual(await readdir(join(dir,'shared',dependencies.key)),['node_modules']);
+  await writeFile(join(app,'.npmrc'),'audit=true');
+  assert.throws(()=>run(...args));
+  await rm(join(app,'node_modules'),{recursive:true});
+  await mkdir(join(app,'node_modules'));
+  await writeFile(join(app,'node_modules','local'),'keep');
+  assert.throws(()=>run(...args));
+  assert.equal(await readFile(join(app,'node_modules','local'),'utf8'),'keep');
+});

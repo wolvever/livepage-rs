@@ -2,7 +2,99 @@
 
 28 December 2026 · Apple M1, 16 GiB, external T7, Chrome 159.0.8154.113. Seven Miaoda projects and [30 pinned public projects](bench/projects.json).
 
-## Miaoda Field Notes in Codex Desktop
+## Field Notes first edit and shared installs
+
+28 December 2026 · Miaoda React release/1217, React 18.3.1, Vite 8.3.8, Node 24.22.2. The app uses Tailwind, Streamdown and local note storage. The tests used separate projects and browser storage. No private app source is included.
+
+### First edit to a checked, saved result
+
+**Shared Chrome met the 100 ms p95 goal.** All 40 first edits took 58.2 ms or less. For a sandbox that hosts several checkouts, run one `livepage dev DIR1 DIR2 … --vite -d` and switch projects with `-C DIR`.
+
+| First edit | Runs | Median | p95 | Max | Under 100 ms | Source write p95 |
+|---|---:|---:|---:|---:|---:|---:|
+| Shared Chrome, import | 20 | 51.9 ms | 55.4 ms | 58.2 ms | 20/20 | 0.6 ms |
+| Shared Chrome, text | 20 | 39.1 ms | 50.6 ms | 53.4 ms | 20/20 | 0.6 ms |
+| Shared Chrome, both | 40 | 47.8 ms | 55.1 ms | 58.2 ms | 40/40 | 0.6 ms |
+| Fresh Chrome, import | 20 | 58.4 ms | 163.3 ms | 174.0 ms | 15/20 | 57.8 ms |
+| Fresh Chrome, text | 20 | 59.1 ms | 113.4 ms | 172.9 ms | 14/20 | 43.2 ms |
+| Fresh Chrome, both | 40 | 58.6 ms | 163.3 ms | 174.0 ms | 29/40 | 57.8 ms |
+
+All 80 checks passed on the prepared page. Each shared run opened ten fresh projects in one daemon and visited them in turn. Each fresh run created a project with `dev --template`, a daemon and a Chrome profile. The write followed the first caption check immediately in both cases. No sleep or excluded slow sample.
+
+| Process tree | Runs | Median command to URLs | Median initial check | Median CPU per run | Median peak | Highest peak |
+|---|---:|---:|---:|---:|---:|---:|
+| Shared Chrome | 4 | 1,771 ms | 307 ms | 6.27 s | 404 MiB | 414 MiB |
+| Fresh Chrome | 40 | 226 ms | 1,066 ms | 1.28 s | 194 MiB | 230 MiB |
+
+For the shared daemon, the initial check measures a project switch and caption verification after the batch returned its URLs. CPU and memory cover all ten projects per run. For fresh Chrome, the initial check includes project creation, launch and loading the app. CPU and memory cover one project per run.
+
+**Fresh Chrome missed the target.** First-edit p95 was 163.3 ms, including a source write that alone reached 57.8 ms p95. Initial content took 1.07 s at the median, 10.74 s at p95 and 13.89 s at worst. These startup times are outside the edit timer. The machine was busy. No Rust builds or test suites ran during these samples. This run does not isolate the cause of the startup outliers.
+
+**Why defer journals?** An earlier build opened all ten SQLite journals at launch. On the same four batches of ten projects, the first edit in each batch took 117–312 ms. The other 36 edits stayed under 100 ms. Combined p95 was 121.8 ms. The final version initializes the first project's journal at launch and the rest when viewed or edited. That cut the observed p95 to 55.1 ms. Median sampled CPU per batch went from 7.30 to 6.27 s. Median peak footprint stayed close to 404 MiB. Run order and other machine load can also affect these differences. The first project in every batch received the import edit.
+
+The fixed replay used the existing Field Notes app. The new prepared version listed `"livepage":{"imports":{"date-fns":["format"]}}` in package.json. This grew the page cache from 6,218,541 to 6,226,566 bytes. Vite processed the named import once during preparation. The local SQLite journal uses WAL and FULL sync when preopened. A local watcher can send an update to viewers during the commit. The measurement required a saved revision.
+
+The clock starts before writing `src/pages/SamplePage.tsx` and stops when `preview --sandbox .brand-caption --after src/pages/SamplePage.tsx --expect … --wait 5000 --json` returns. The check requires the expected DOM text and matching saved and visible revisions. This includes the CLI, file watcher and Chrome query. It does not measure display scanout. The text case replaces “Personal notebook” with “Private notebook”. The import case adds `import { format } from 'date-fns'` and renders `Notebook {format(new Date(2026, 0, 2), "yyyy")}`. Each project gets exactly one edit after checking the original caption. Vite background warming was off. Chrome warming was on. Two workers, V8 old space 512 MiB, semi-space 4 MiB. Percentiles use nearest rank.
+
+| Other first edits, one run each | Time | Sampled CPU | Peak footprint | Engine |
+|---|---:|---:|---:|---|
+| [Previous main](https://github.com/wolvever/livepage-rs/tree/f318af8807a5f7f4aeeafca96cc32837c22e25e3), text | 41.4 ms | 1.31 s | 184 MiB | Prepared |
+| Previous main, new import | 10,516 ms | 10.21 s | 1,284 MiB | Vite dev |
+| New shared pnpm install, starter to full app | 9,819 ms | 11.39 s | 1,245 MiB | Vite dev |
+
+**The four-file rewrite still takes seconds.** It replaced the placeholder page and added two TypeScript files, a stylesheet, new imports and new class names. LivePage used Vite for that graph. A shared install removes package installation work. Prepared React updates cover eligible components and known exports. Keep the import list short because those modules load with the preview. The [CLI guide](docs/cli.md#prepare-imports-for-future-react-edits) gives the setup.
+
+### Codex Desktop check
+
+One fresh Desktop chat edited the existing app. It ran after import and browser changes, before journal warmup, with other work on the machine. This measures an editing session. The earlier sessions below generated a new app.
+
+| Step | Result |
+|---|---:|
+| Turn elapsed | 89.03 s |
+| Launch / original caption check | 152 / 141 ms |
+| First import edit / second caption edit | 523 / 40 ms |
+| Create / edit / reload note | 322 / 45 / 109 ms |
+| Full / changed-file lint | 1,490 / 1,219 ms |
+| First / second directory build | 6,261 / 3,631 ms |
+| Current-revision ZIP | 300 ms |
+| Sampled service CPU / peak footprint | 19.26 s / 1,822 MiB |
+| Shell calls / image views | 9 / 2 |
+| Completed browser actions / action retries | 7 / 0 |
+| Input tokens, including cached | 269,379 |
+| Cached / uncached input | 249,428 / 19,951 |
+| Output / total tokens | 2,299 / 271,678 |
+
+Markdown survived reload. The agent checked desktop and mobile images. The first archive comparison failed because a reused output directory retained 74 old assets. All 406 ZIP entries matched a fresh export byte for byte. Use a fresh directory to verify a release. Browser steps now wait for the next target within one deadline. They never replay a dispatched click or fill. A delayed-control test checks that a click increments a counter only once.
+
+The macOS sampler recorded the LivePage process and children, including Chrome and Vite, every 200 ms after launch. CPU sums the last observed user and system times per PID. Peak footprint is the largest simultaneous sum of process physical footprints. Both can miss short-lived work. These figures exclude Codex itself and separate CLI processes.
+
+### Scripted replay on the final binary
+
+One additional run repeated the Desktop edits, seven browser actions, reload, screenshots and exports without model calls. All actions completed on the first attempt. The two captions and the saved note were correct. The ZIP matched all 406 files in a fresh directory.
+
+| Operation | Result |
+|---|---:|
+| Launch / initial caption check | 875 / 444 ms |
+| Import edit / second caption edit | 86.4 / 111.8 ms |
+| Create / edit / reload note | 48 / 20 / 91 ms |
+| Desktop / mobile screenshot | 104 / 73 ms |
+| Full / changed-file / final lint | 2,462 / 1,341 / 829 ms |
+| First / incremental build | 6,118 / 2,835 ms |
+| Current-revision ZIP / fresh directory verification export | 251 / 135 ms |
+| Sampled CPU / peak footprint | 16.60 s / 1,616 MiB |
+
+### Dependency cache
+
+Each run used `livepage cache DIR --deps STORE --json` in a separate checkout with the real manifest and lockfile plus minimal HTML to isolate installation. First use populated an empty LivePage store. Two more checkouts linked the same packages. Package manager download caches could already have content. First installs overlapped other work. The two projects have different dependency graphs.
+
+| Project and manager | First use | Reuse 1 | Reuse 2 | CPU seconds, same order |
+|---|---:|---:|---:|---:|
+| Miaoda React, pnpm 11.28.9 | 36.77 s | 760 ms | 730 ms | 23.75 / 0.68 / 0.67 |
+| TodoMVC ES6 webpack, npm 11.19.1 | 16.82 s | 260 ms | 230 ms | 9.07 / 0.21 / 0.18 |
+
+CPU here is user plus system time from macOS `time -lp`. Both sequences returned miss, hit, hit. A complete Miaoda starter also reused the pnpm store for `cache --vite`. The linked checkouts ran Vite and resolved React and webpack. The store is opt-in for trusted single-package Unix checkouts. Each checkout has local links and its own writable tool caches. Treat package targets as read-only.
+
+## Earlier Miaoda Field Notes runs in Codex Desktop
 
 28 December 2026 · Same Mac and T7. Two measurements answer different questions. The Desktop sessions include writing and testing an app. The fixed replay uses the same source bytes in both versions. Each value below comes from one run per configuration. These are not p95 estimates.
 

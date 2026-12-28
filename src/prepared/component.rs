@@ -156,7 +156,9 @@ impl Pending {
     pub fn new(draft: &Draft, edit: &Edit, previous: Option<&Self>) -> Option<Self> {
         // Recompile against the original Vite boundary. A later write may
         // change any subset of the helpers, or introduce another helper.
-        let mut pending = previous.filter(|p| !p.added.is_empty()).cloned();
+        let mut pending = previous
+            .filter(|p| !p.added.is_empty() || edit.changes.contains_key(&p.name))
+            .cloned();
         let mut added = BTreeSet::new();
         for (key, value) in &edit.changes {
             value.as_ref()?;
@@ -181,7 +183,13 @@ impl Pending {
         Some(pending)
     }
 
-    pub fn patch(&self, tools: &crate::tools::Tools, site: &Site, draft: &Draft) -> Option<Site> {
+    pub fn patch(
+        &self,
+        tools: &crate::tools::Tools,
+        site: &Site,
+        draft: &Draft,
+        manifest: Option<&str>,
+    ) -> Option<Site> {
         let name = &self.name;
         let old = &self.old;
         let new = draft.text(name)?;
@@ -233,14 +241,22 @@ impl Pending {
         {
             return None;
         }
+        let config = manifest.and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
         let mut deps = String::new();
         let mut loaded = 0;
         for (id, names) in &after.imports {
             if matches!(id.as_str(), "react" | "react/jsx-runtime") {
                 continue;
             }
-            if let Some(previous) = before.imports.get(id) {
-                if !names.is_subset(previous) {
+            let previous = before.imports.get(id);
+            let prepared = config
+                .as_ref()
+                .and_then(|v| v["livepage"]["imports"][id].as_array());
+            if previous.is_some() || prepared.is_some() && !names.is_empty() {
+                if names.iter().any(|name| {
+                    !previous.is_some_and(|s| s.contains(name))
+                        && !prepared.is_some_and(|s| s.iter().any(|item| item == name))
+                }) {
                     return None;
                 }
                 continue;

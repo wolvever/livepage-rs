@@ -73,6 +73,9 @@ async function display(frame){
     download.href = '/download/' + encodeURIComponent(viewer) + '/' + frame.revision;
   }
   if(!error)mounted=frame.revision;
+  // Give post-mount errors one frame to arrive. Repeated inspections of
+  // an already settled page do not need a new delay.
+  if(sandbox)settleUntil=performance.now()+16;
   if(!error&&frame.vite&&!frame.hmr&&parent!==window&&frame.revision===0)
     parent.postMessage('livepage:ready','*');
   publish();
@@ -80,7 +83,7 @@ async function display(frame){
 }
 
 // The write credential stays outside the page. Only an explicit preview opens this channel.
-let mounted, mappedRevision, selected, attempted;
+let mounted, mappedRevision, selected, attempted, settleUntil=0;
 const issues=[],network=[];
 let publish=()=>{};
 let fullVersion;
@@ -140,7 +143,7 @@ function appMatches(root,key){
   if(!key.startsWith('role:'))return root.querySelectorAll(key);
   const [,role,label]=/^role:([a-z-]+)(?:=([\s\S]*))?$/.exec(key)??[];
   if(!role)throw Error('Use role:ROLE or role:ROLE=LABEL');
-  const native={heading:'h1,h2,h3,h4,h5,h6',button:'button,input[type=submit]',textbox:'input:not([type]),input[type=text],textarea',
+  const native={emphasis:'em,[data-streamdown=em]',heading:'h1,h2,h3,h4,h5,h6',button:'button,input[type=submit]',textbox:'input:not([type]),input[type=text],textarea',
     searchbox:'input[type=search]',link:'a[href]',checkbox:'input[type=checkbox]',strong:'strong,[data-streamdown=strong]'};
   const selectors=['[role="'+role+'"]',Object.hasOwn(native,role)&&native[role]].filter(Boolean);
   return Array.from(root.querySelectorAll(selectors.join(','))).filter(n=>rendered(n)&&(!n.hasAttribute('role')||n.getAttribute('role')===role)&&(label==null||controlName(n)===label));
@@ -421,11 +424,12 @@ if(sandbox)globalThis.livepageCheck=async (q,patch)=>{
   const deadline=performance.now()+10000;
   while(attempted==null&&performance.now()<deadline)await pause(10);
   if(q.steps&&q.base!==attempted)return {...livepageInspect(),started:false,completed:0,ok:false,error:'Revision changed before actions'};
-  const actions=q.steps?await controls.run(q.steps):null;
+  const stop=performance.now()+(q.waitMs??(q.steps?750:0));
+  const actions=q.steps?await controls.run(q.steps,stop):null;
   if(actions?.error)return {...livepageInspect(),...actions};
-  if(q.waitMs && q.expect==null)await pause(q.waitMs);
-  if(q.expect!=null && q.waitMs)await pause(Math.min(16,q.waitMs));
-  const stop=performance.now()+(q.waitMs??0);
+  if(q.waitMs && q.expect==null && !q.steps)await pause(q.waitMs);
+  const settle=Math.min(stop,settleUntil)-performance.now();
+  if(q.expect!=null&&settle>0)await pause(Math.ceil(settle));
   let result=livepageInspect(q);
   while(q.expect!=null&&result.error&&performance.now()<stop){
     await pause(16);
