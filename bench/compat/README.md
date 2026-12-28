@@ -8,29 +8,29 @@ Measured on an Apple M1 with Node 24.22.2, Chrome 159.0.8154.113, Electron 40.0.
 
 | Round | Stock Vite | LivePage Rust entry | LivePage optimized Vite | Rust preview | Prepared after edit |
 |---|---:|---:|---:|---:|---:|
-| Vite transforms | 20/20 | 20/20 | 20/20 | 13 | 11 |
+| Vite transforms | 20/20 | 20/20 | 20/20 | 20 | 20 |
 | Application libraries | 20/20 | 20/20 | 20/20 | 20 | 20 |
 | Node services | 20/20 | 20/20 | 20/20 | 20 | 20 |
 | Mobile web | 20/20 | 20/20 | 20/20 | 20 | 20 |
-| Desktop web | 20/20 | 20/20 | 20/20 | 18 | 17 |
-| **Total** | **100/100** | **100/100** | **100/100** | **91** | **88** |
+| Desktop web | 20/20 | 20/20 | 20/20 | 20 | 20 |
+| **Total** | **100/100** | **100/100** | **100/100** | **100** | **100** |
 
-All 100 optimized previews started from the prepared cache. After an edit, 12 used the project dev server. Of the 100 explicit Rust entries, nine used project Vite. All 60 desktop builds passed the additional Electron check. The Rust column describes the preview engine. It can use JavaScript tooling to bundle dependencies and the embedded Vue compiler. See [PERF.md](../../PERF.md) for measurements and reruns.
+All 100 explicit entries stayed on Rust. All 100 optimized Vite sessions stayed on the prepared build during the first edit. Both the runner and CSV report fail on an engine change. All 60 desktop builds passed the additional Electron check. The Rust column describes the preview engine. It can use JavaScript tooling to bundle dependencies and the embedded Vue compiler. See [PERF.md](../../PERF.md) for measurements and methodology.
 
 ### Differences found and corrected
 
 - Rust resolves JSON exports, raw text, inline CSS, SVG and binary URL imports, WebAssembly initialization, simple CSS imports, self-contained workers and static relative glob patterns. New glob matches are resolved on each graph change. Dynamic patterns and worker dependencies go to Vite.
-- LivePage uses project Vite for Vite aliases, custom transforms, PostCSS and unsupported SFC styles. It also checks imported integrations and object hooks. This is conservative detection. Use `--vite` for computed configuration.
-- A plain Vue setup component can reuse Vue and its prepared imports after a logic edit. New imports, a different dependency graph or unsupported component options still require the project's compiler.
+- Rust supports local URL aliases, primitive defines, literal virtual modules, filename-based string replacement and Vue CSS modules. Cold style processing can use installed Sass, Less and PostCSS packages. The cache checks project configuration and processor dependencies. Use `--vite` for computed settings and complex transforms.
+- React and Vue components reuse Vite references for unchanged dynamic imports, globs, workers and asset URLs. The Vue adapter runs after the SFC compiler and before Vite processes URLs and globs. It keeps compiled CSS module names and scoped styles on a logic edit. A new import or changed style can require the development server.
 - A local stop now waits for the workspace lock before returning success on Unix. An immediate restart previously raced with graceful shutdown.
-- A prepared React edit could lose a Vite constant or a custom transform. LivePage now sends these edits through the project toolchain.
+- A prepared React edit could lose a Vite constant or a custom transform. LivePage applies supported static rules when it recompiles the component. Unrecognized hooks stay with the project compiler.
 - React could replace server-rendered controls during hydration. The live component and text wrappers now supply the original value to React during hydration. A regression test checks the identity of the original button.
 
-The results include retests after fixes. The stock server runs in its own Node process with the app as its working directory, so relative Tailwind paths and Less workers use the same environment as a normal Vite project. The browser can display a new revision while storage is still synchronizing. The harness waits for the final receipt before judging persistence.
+The stock server runs in its own Node process with the app as its working directory, so relative Tailwind paths and Less workers use the same environment as a normal Vite project. The browser can display a new revision while storage is still synchronizing. The harness waits for the final receipt before judging persistence.
 
 ## Repeat the comparison
 
-Use Node 24, Rust, Chrome and a Unix checkout. For the macOS timing run, export `PERF=1` before the loop. Python 3 with libproc is required for process sampling. Timed runs use one worker, rotate engine order, and stop and restart the server before editing. The CSV includes cold start, cached start (`devMs`), edit, build, CPU and sampled peak memory for each path. Without this flag the suite runs only compatibility checks with up to two workers. From the repository root, install the pinned app dependencies separately from LivePage. Set `TMPDIR` to a writable local directory. Set `ELECTRON_BIN` to the absolute path of an Electron executable for the extra desktop checks in round five. If it is unset, those columns stay empty.
+Use Node 24, Rust, Chrome and a Unix checkout. For the macOS timing run, export `PERF=1` before the loop. Python 3 with libproc is required for process sampling. Timed runs use one worker, rotate engine order, and stop and restart the server before editing. The CSV includes cold start, cached server launch (`launchMs`), full cached startup through a usable page (`devMs`), edit, build, CPU and sampled peak memory for each path. `chromeMiB` covers Chrome and its child processes. `peakMiB` covers the whole workload including Chrome. Each peak is sampled separately. Without this flag the suite runs only compatibility checks with up to two workers. From the repository root, install the pinned app dependencies separately from LivePage. Set `TMPDIR` to a writable local directory. Set `ELECTRON_BIN` to the absolute path of an Electron executable for the extra desktop checks in round five. If it is unset, those columns stay empty.
 
 ```sh
 npm ci
@@ -52,7 +52,7 @@ Use `node bench/compat/run.mjs 3 1 2` for just the two Express cases. Set `ENGIN
 3. Edit the mounted component on disk. Change its calculation and version, wait for the existing page to update, then repeat the interaction with the new expected answer. A framework reload is allowed. LivePage must also return the saved revision for the edited file via `preview --after`.
 4. Build the edited app and serve the files with the same static preview server. Run the interaction in a new Chrome context. In round five, also load this HTTP URL in an Electron BrowserWindow with context isolation and no Node access in the renderer.
 
-The stock path runs unmodified Vite in the app's directory. The Rust path starts `livepage dev --entry src/main.tsx` or the corresponding JSX or Vue bootstrap and uses the default build. The optimized path prepares `livepage cache --vite`, starts `livepage dev --vite` and exports with `livepage build --vite`. Each LivePage case checks the running engine before and after editing. A Rust entry can switch to the project's Vite. A prepared page can stay on its cached output with a patch or start Vite's dev server for hot updates.
+The stock path runs unmodified Vite in the app's directory. The Rust path starts `livepage dev --entry src/main.tsx` or the corresponding JSX or Vue bootstrap and uses the default build. The optimized path prepares `livepage cache --vite`, starts `livepage dev --vite` and exports with `livepage build --vite`. Each LivePage case checks the running engine before and after editing. A Rust entry must report `rust` both times. The optimized session must start prepared and report `vite` before and after the edit. `vite-dev` indicates a development server. Leave `LIVEPAGE_VITE_WARM` unset to test the default behavior.
 
 ## Coverage
 
@@ -67,6 +67,8 @@ The stock path runs unmodified Vite in the app's directory. The Rust path starts
 The generated apps use the same pinned dependencies. The Express cases hydrate fragments. The additional checks below run separately from the 100 applications.
 
 ## Additional host checks
+
+These checks came from the previous run. The latest comparison repeats the 60 Electron browser checks described above.
 
 - The packaged macOS Electron 40 app loaded case 081 from an ASAR archive with renderer Node access disabled. The keyboard shortcut and server save returned `Saved 8!`. A Tauri 2.13.1 macOS host loaded case 082 from embedded release files. Its native branch displayed `Tauri panels` and saved zero. These checks used local test builds without installer distribution or signing for release.
 - Capacitor 7.6.11 created an Android project for case 062 and synchronized every web release file byte for byte. This checks project generation and asset sync. There was no Android SDK or full Xcode for a native binary or device run.

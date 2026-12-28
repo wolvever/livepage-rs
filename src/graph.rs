@@ -65,6 +65,9 @@ pub struct Graph {
     cache: BTreeMap<String, Arc<Unit>>,
     single: Option<String>,
     aliases: Arc<BTreeMap<String, String>>,
+    pub rules: Arc<crate::Rules>,
+    pub config_key: String,
+    pub postcss: bool,
     partial: bool,
     media: Arc<BTreeMap<String, (&'static str, Arc<String>)>>,
     public: Arc<std::collections::BTreeSet<String>>,
@@ -98,6 +101,9 @@ impl Graph {
             cache: BTreeMap::new(),
             single: None,
             aliases: Arc::default(),
+            rules: Arc::default(),
+            config_key: String::new(),
+            postcss: false,
             partial: false,
             media: Arc::default(),
             public: Arc::default(),
@@ -274,6 +280,7 @@ impl Graph {
                         code,
                         (code.contains("import.meta") && !(self.partial && code.contains("glob")))
                             .then_some(&self.draft),
+                        &self.rules,
                     )
                 };
                 let mut unit = if path.ends_with(".json") {
@@ -282,6 +289,7 @@ impl Graph {
                     let Sfc { code, css } = sfc(path, &text)?;
                     Unit {
                         css,
+                        style_source: text.find("<style lang=").map(|i| text[i..].to_owned()),
                         ..compile(path, &code)?
                     }
                 } else if path.ends_with(".svg") {
@@ -294,14 +302,27 @@ impl Graph {
                         ..Unit::default()
                     }
                 } else if path.ends_with(".module.css") {
-                    crate::css_module::compile(path, &text).unwrap_or_else(|| Unit {
+                    let processed;
+                    let css = if self.postcss {
+                        processed = sfc(path, &text)?.css;
+                        processed.as_str()
+                    } else {
+                        &text
+                    };
+                    crate::css_module::compile(path, css).unwrap_or_else(|| Unit {
                         vite: true,
                         ..Unit::default()
                     })
+                } else if path.ends_with(".less")
+                    || path.ends_with(".scss")
+                    || self.postcss && path.ends_with(".css")
+                {
+                    resources::stylesheet(&sfc(path, &text)?.css)
                 } else if path.ends_with(".css") {
                     resources::stylesheet(&text)
                 } else if let Some(unit) = self.shared.get(path)
                     && let Some(original) = self.draft.template_text(path)
+                    && !self.rules.replaces_source(path)
                     && let Some(updated) = unit.relabel(original, &text)
                 {
                     updated
@@ -377,7 +398,18 @@ impl Graph {
             }
             for (spec, names) in &unit.imports {
                 let alias = self.alias(spec);
-                if let Some(asset) = spec.strip_prefix('/')
+                if let Some(source) = self.rules.modules.get(spec) {
+                    if !modules.contains_key(spec) {
+                        modules.insert(
+                            spec.clone(),
+                            Arc::new(crate::compile("virtual.js", source)?),
+                        );
+                    }
+                    links
+                        .entry(path.clone())
+                        .or_default()
+                        .insert(spec.clone(), spec.clone());
+                } else if let Some(asset) = spec.strip_prefix('/')
                     && self.public.contains(asset)
                 {
                     let url = serde_json::to_string(spec)?;

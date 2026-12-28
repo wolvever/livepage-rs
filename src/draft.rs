@@ -63,7 +63,10 @@ pub fn valid_name(path: &str) -> bool {
             path.rsplit('.').next(),
             Some("tsx" | "jsx" | "js" | "ts" | "css" | "vue" | "html" | "htm" | "svg" | "mjs")
         ) || path.starts_with("src/")
-            && matches!(path.rsplit('.').next(), Some("json" | "md" | "txt" | "csv")))
+            && matches!(
+                path.rsplit('.').next(),
+                Some("json" | "md" | "txt" | "csv" | "less" | "scss")
+            ))
 }
 
 fn check_size(bytes: usize, count: usize) -> Result<()> {

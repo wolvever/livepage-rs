@@ -130,7 +130,7 @@ function createPreview(entry, env, live = true) {
           root.render(value);
         };
         cleanup = () => { active = false; root?.unmount(); };
-      } else if (element !== undefined || entry.endsWith('x')) {
+      } else if (element !== undefined || (!cleanup && entry.endsWith('x'))) {
         const tree = element ?? packages.react.createElement(component);
         const root = hydrate ? client.hydrateRoot(next, tree) : client.createRoot(next);
         cleanup = () => root.unmount();

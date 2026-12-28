@@ -515,7 +515,32 @@ impl Project {
     }
 
     fn from_parts(root: PathBuf, mut graph: Graph, inputs: Arc<Site>, assets: Arc<Site>) -> Self {
-        let transforms = crate::inputs::transforms(&inputs);
+        let mut transforms = crate::inputs::transforms(&inputs);
+        let mut aliases = crate::inputs::aliases(&inputs);
+        let mut configs = inputs
+            .iter()
+            .filter(|(k, _)| k.starts_with("vite.config.") && !k.contains(".dev."));
+        if transforms.project
+            && let Some((_, text)) = configs.next()
+            && configs.next().is_none()
+            && let Some(plan) = livepage_rs::Rules::parse(text)
+        {
+            aliases.extend(plan.aliases.clone());
+            graph.rules = Arc::new(plan);
+            transforms.scripts = false;
+            transforms.project = false;
+        }
+        graph.postcss = transforms.postcss;
+        let mut key = blake3::Hasher::new();
+        for (name, text) in inputs.iter().filter(|(name, _)| {
+            name.starts_with("vite.config.") || name.starts_with("postcss.config.")
+        }) {
+            key.update(name.as_bytes())
+                .update(&[0])
+                .update(text.as_bytes())
+                .update(&[0]);
+        }
+        graph.config_key = key.finalize().to_hex().to_string();
         for (name, data) in inputs.iter() {
             if name.starts_with("src/")
                 && let Some(mime) = crate::assets::mime(name)
@@ -523,7 +548,7 @@ impl Project {
                 graph.add_media(name.clone(), mime, Arc::clone(data));
             }
         }
-        graph.configure(crate::inputs::aliases(&inputs), assets.keys().cloned());
+        graph.configure(aliases, assets.keys().cloned());
         Self {
             cache_digest: None,
             objects: Arc::default(),
@@ -643,7 +668,7 @@ impl Project {
             self.graph.freeze()?;
             return Ok(self);
         }
-        let mut cache = Cache::open_in(dir, &mut self.graph, Usage::Reuse)?;
+        let mut cache = Cache::open_in(&self.root, dir, &mut self.graph, Usage::Reuse)?;
         self.render_inner(Some(&mut cache))?;
         self.graph.freeze()?;
         Ok(self)
@@ -654,7 +679,7 @@ impl Project {
             self.render()?;
             return Ok(Stats::default());
         }
-        let mut cache = Cache::open_in(dir, &mut self.graph, usage)?;
+        let mut cache = Cache::open_in(&self.root, dir, &mut self.graph, usage)?;
         let frame = self.render_inner(Some(&mut cache))?;
         if frame.site.is_some() {
             return Ok(Stats::default());
@@ -961,6 +986,7 @@ impl Project {
                 &self.tools,
                 page,
                 &self.graph.draft,
+                &self.graph.rules,
                 self.inputs.get("package.json").map(|s| s.as_str()),
             )
         {
@@ -1024,9 +1050,14 @@ impl Project {
             .filter(|f| f.entry == self.graph.entry && f.site.is_none())
             .map(|f| (&f.view, f.revision));
         let compile_vue = |path: &str, text: &str| {
-            Ok(serde_json::from_str(
-                &tools.run(json!({"vue":path,"source":text}))?,
-            )?)
+            crate::stylesheet::compile(
+                tools,
+                prior
+                    .and_then(|(view, _)| view.modules.get(path))
+                    .map(Arc::as_ref),
+                path,
+                text,
+            )
         };
         let render = if self.imports_only {
             self.graph.render_from(compile_vue, |graph, name| {
@@ -1058,7 +1089,12 @@ impl Project {
         // Native styles are inlined, so a relative @import would otherwise
         // resolve against the page URL and skip project PostCSS transforms.
         if !view.css.is_empty()
-            && (view.css.contains("@import") || self.transforms.postcss)
+            && (view.css.contains("@import")
+                || self.transforms.postcss
+                    && view
+                        .modules
+                        .iter()
+                        .any(|(path, unit)| !unit.css.is_empty() && !path.ends_with(".css")))
             && self.root.join("index.html").is_file()
             && self.root.join("node_modules/vite").is_dir()
         {

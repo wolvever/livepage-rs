@@ -8,7 +8,7 @@ Start with `livepage dev -d .`. Run `livepage preview --json` to see the active 
 | --- | --- | --- |
 | `rust` | React or DOM entry, Vue entry, local literal imports, basic CSS modules and public asset URLs | Reuse unchanged modules, prepared styles and npm code. Send changed modules to the page. |
 | `html` | Full HTML, named `.htm` pages and nested index pages | Patch text and attributes when the structure permits. Reload changed scripts. |
-| `vite` | Computed imports, `import.meta.glob`, CSS modules, typed HTML entries and recognized Vite config | Build a snapshot with project Vite. Reuse the output for a matching revision and relative base. |
+| `vite` | Computed imports, complex globs, advanced CSS modules, typed HTML entries and project configuration | Build a snapshot with project Vite. Reuse the output for a matching revision and relative base. |
 | `vite-dev` | `livepage dev --vite .` or [automatic dev selection](startup.md) with installed project Vite and `index.html` | Keep one project server for the local checkout. Send changed files and deletions after the initial sync. Use the project's hot updates. Production export is a separate build. |
 | `project` | A trusted installed project with its own dev or build scripts | Runs in the checkout. The framework owns the page and the file watcher. |
 
@@ -52,7 +52,13 @@ The design takes short references from [agent-browser](https://github.com/vercel
 
 The [100-app comparison](../bench/compat/README.md) checks 50 React and 50 Vue applications against stock Vite. Each application reads and writes data through a Node service. See [results by app](../bench/compat/results.csv) for the actual engines before and after each edit.
 
-A successful Rust entry can include a fallback to project Vite. LivePage checks the project configuration when it opens the workspace. It uses Vite for aliases declared in Vite configuration, inline transform hooks, Vite constants, and styles that need project processing. The Rust engine resolves basic relative CSS imports, JSON, raw text, local media, self-contained workers and simple glob imports directly. A prepared page can open immediately in these projects. If the edit needs a script transform, LivePage starts project Vite to preserve its behavior. Use `dev --vite` for custom tooling that automatic detection cannot identify.
+A successful Rust entry can include a fallback to project Vite. Check `livepage preview --json` for the active engine. The native graph resolves literal imports, relative globs, basic CSS modules, local media and self-contained workers. It supports a limited set of static Vite configuration rules.
+
+- A primitive `define` value can replace a free identifier. A relative `new URL(..., import.meta.url).pathname` alias can point to a local file or directory.
+- A pair of literal `resolveId` and `load` hooks can supply a self-contained virtual module. A transform can match a filename suffix and replace one literal string in JSX or TSX.
+- The native graph uses installed processors on a cache miss for supported standalone Less, SCSS and PostCSS styles. Reusing an unchanged style block avoids that work on the next script edit. Plain Vue CSS modules use the native CSS parser.
+
+Computed settings, complex hooks, external style dependencies and new imports may still require Vite. Use `dev --vite` for projects that rely on arbitrary project code.
 
 ## Browser comparison
 

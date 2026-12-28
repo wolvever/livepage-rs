@@ -13,8 +13,8 @@ use swc_core::{
     },
     ecma::{
         ast::{
-            Expr, Ident, ImportDecl, ImportSpecifier, JSXText, MemberProp, MetaPropKind,
-            ModuleDecl, ModuleItem, Program, Str, TplElement,
+            Expr, Ident, ImportDecl, ImportSpecifier, JSXText, KeyValueProp, MemberProp,
+            MetaPropKind, ModuleDecl, ModuleItem, Program, Prop, PropName, Str, TplElement,
         },
         codegen::{Config, Emitter, Node, text_writer::JsWriter},
         parser::{Syntax, TsSyntax, parse_file_as_module},
@@ -42,6 +42,8 @@ pub struct Unit {
     pub code: String,
     pub imports: Imports,
     pub css: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style_source: Option<String>,
     #[serde(default)]
     pub(crate) styles: Vec<String>,
     #[serde(default)]
@@ -124,10 +126,32 @@ impl Visit for Tokens {
 }
 
 pub fn compile(name: &str, source: &str) -> Result<Unit> {
-    compile_for(name, source, None)
+    compile_for(name, source, None, &crate::Rules::default())
 }
 
-pub(crate) fn compile_for(name: &str, source: &str, draft: Option<&crate::Draft>) -> Result<Unit> {
+impl crate::Rules {
+    pub fn compile(&self, name: &str, source: &str) -> Result<Unit> {
+        compile_for(name, source, None, self)
+    }
+}
+
+pub(crate) fn compile_for(
+    name: &str,
+    source: &str,
+    draft: Option<&crate::Draft>,
+    rules: &crate::Rules,
+) -> Result<Unit> {
+    let rewritten = rules.rewrite(name, source);
+    let source = rewritten.as_ref();
+    compile_source(name, source, draft, rules)
+}
+
+fn compile_source(
+    name: &str,
+    source: &str,
+    draft: Option<&crate::Draft>,
+    rules: &crate::Rules,
+) -> Result<Unit> {
     ensure!(!source.trim().is_empty(), "{name}: empty source");
     let cm: Lrc<SourceMap> = Default::default();
     let file = cm.new_source_file(FileName::Custom(name.into()).into(), source.to_owned());
@@ -155,7 +179,7 @@ pub(crate) fn compile_for(name: &str, source: &str, draft: Option<&crate::Draft>
         && source.contains("import")
         && let Some(expanded) = crate::meta::expand(&module, name, source, draft)
     {
-        let mut unit = compile(name, &expanded)?;
+        let mut unit = compile_source(name, &expanded, None, rules)?;
         // A new file can change glob membership without editing the importer.
         unit.contextual = true;
         unit.text.clear();
@@ -196,7 +220,7 @@ pub(crate) fn compile_for(name: &str, source: &str, draft: Option<&crate::Draft>
                 let global = Mark::new();
                 let local = Mark::new();
                 program.mutate(resolver(global, local, true));
-                program.visit_mut_with(&mut Environment(global));
+                program.visit_mut_with(&mut Environment(global, rules));
                 program.mutate(strip(global, local));
                 if jsx {
                     let options = Options {
@@ -383,9 +407,30 @@ impl Unit {
     }
 }
 
-struct Environment(Mark);
-impl VisitMut for Environment {
+struct Environment<'a>(Mark, &'a crate::Rules);
+impl VisitMut for Environment<'_> {
+    fn visit_mut_prop(&mut self, prop: &mut Prop) {
+        if let Prop::Shorthand(id) = prop
+            && id.ctxt.has_mark(self.0)
+            && let Some(value) = self.1.constants.get(id.sym.as_ref())
+        {
+            *prop = Prop::KeyValue(KeyValueProp {
+                key: PropName::Ident(id.clone().into()),
+                value: Box::new(Expr::Lit(value.clone())),
+            });
+        } else {
+            prop.visit_mut_children_with(self);
+        }
+    }
+
     fn visit_mut_expr(&mut self, expr: &mut Expr) {
+        if let Expr::Ident(id) = expr
+            && id.ctxt.has_mark(self.0)
+            && let Some(value) = self.1.constants.get(id.sym.as_ref())
+        {
+            *expr = Expr::Lit(value.clone());
+            return;
+        }
         if let Expr::Member(member) = expr
             && matches!(&*member.obj, Expr::MetaProp(m) if m.kind == MetaPropKind::ImportMeta)
             && matches!(&member.prop, MemberProp::Ident(id) if id.sym == "env")

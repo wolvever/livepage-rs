@@ -287,6 +287,7 @@ for(const [kind,config,expr] of [
   assert.equal(cost(14).text,'Cost 14');
   await writeFile(file,source(3));
   assert.equal(cost(21).text,'Cost 21');
+  assert.equal(run('-C','app','preview').engine,'vite');
 });
 
 test('prepared React hydrates the original server node before attaching live text',async t=>{
@@ -341,4 +342,39 @@ test('prepared Vue logic edits retain imported values and fall back for a new de
   await writeFile(file,source(4,'other'));
   assert.equal(check(28).text,'Cost 28');
   assert.equal(run('-C','app','preview').engine,'vite-dev');
+});
+
+test('prepared Vue keeps a lazy dependency and CSS module, then resolves a different import through Vite',async t=>{
+  const {dir,run}=await fixture(t);
+  const app=join(dir,'app');
+  await mkdir(join(app,'src'),{recursive:true});
+  await symlink(resolve('node_modules'),join(app,'node_modules'));
+  const put=(name,text)=>writeFile(join(app,name),text);
+  await put('package.json','{"type":"module"}');
+  await put('package-lock.json','{}');
+  await put('index.html','<div id="app"></div><script type="module" src="/src/main.ts"></script>');
+  await put('vite.config.mjs',"import vue from '@vitejs/plugin-vue';export default {plugins:[vue()]}");
+  await put('src/main.ts',"import {createApp} from 'vue';import Page from './Page.vue';createApp(Page).mount('#app');");
+  await put('src/level.ts','export default 6');
+  await put('src/extra.ts','export default 20');
+  const page=(factor,file='level')=>put('src/Page.vue',`<script setup lang="ts">
+    import {ref,onMounted} from 'vue';
+    const score=ref(0);
+    onMounted(async()=>{score.value=(await import('./${file}')).default * ${factor}})
+  </script><template><h1 :class="$style.level">Score {{score}}</h1></template>
+  <style module>.level{color:#0c2238}</style>`);
+  await page(2);
+  run('cache','app','--vite');
+  assert.equal(run('dev','app','--vite','-d')[0].prepared,true);
+  const check=(value,engine)=>{
+    const result=run('-C','app','preview','--sandbox','h1','--after','src/Page.vue','--expect','Score '+value,'--wait','5000');
+    assert.equal(result.text,'Score '+value);
+    assert.equal(result.style.color,'rgb(12, 34, 56)');
+    assert.equal(run('-C','app','preview').engine,engine);
+  };
+  check(12,'vite');
+  await page(3);
+  check(18,'vite');
+  await page(3,'extra');
+  check(60,'vite-dev');
 });

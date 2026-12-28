@@ -114,7 +114,26 @@ async function render({render:entry, modules, env}) {
 }
 
 const restart=Symbol();
+async function sheet({sheet,path,source}){
+  if(sheet==='scss')return project('sass').compileString(source,{style:'compressed'}).css;
+  if(sheet==='less')return (await project('less').render(source,{javascriptEnabled:false})).css;
+  const config=['mjs','cjs','js'].map(ext=>resolve('postcss.config.'+ext)).find(existsSync);
+  if(!config)throw Error('Unsupported PostCSS configuration');
+  const {pathToFileURL}=await import('node:url');
+  const opts=(await import(pathToFileURL(config))).default;
+  if(!Array.isArray(opts?.plugins))throw Error('Expected a PostCSS processor array');
+  // The utility compiler scans the live draft. Mixed pipelines need Vite.
+  if(source.includes('@tailwind')){
+    if(opts.plugins.length===1&&opts.plugins[0]?.postcssPlugin==='tailwindcss')return source;
+    throw Error('Unsupported Tailwind pipeline');
+  }
+  const result=await project('postcss')(opts.plugins).process(source,{from:resolve(path),map:false});
+  if(result.messages.some(m=>m.type.includes('dependency')))throw Error('External PostCSS inputs');
+  return result.css;
+}
+
 async function run(request) {
+  if(request.sheet)return sheet(request);
   if(request.vite)return (await import('./site.mjs')).buildSite(request.vite,request.base,request.preset,request.binary,request.preview,request.owner,restart);
   if(request.select||request.mark){
     const {mark,select}=await import('./selection.mjs');

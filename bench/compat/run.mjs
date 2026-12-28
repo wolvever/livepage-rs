@@ -24,7 +24,7 @@ if(cases.length!==20)throw Error('Each round must have 20 apps');
 const selected=process.argv.slice(3).map(Number);
 const engines=(process.env.ENGINES||'stock,rust,optimized').split(',');
 
-const env={...process.env,LIVEPAGE_BROWSER_WARM:'0',LIVEPAGE_VITE_WARM:'0'};
+const env={...process.env,LIVEPAGE_BROWSER_WARM:'0'};
 const timing=process.env.PERF==='1';
 if(timing&&process.platform!=='darwin')throw Error('Physical memory sampling requires macOS');
 const meter=timing&&spawn('python3',['-B',join(deps,'sample.py')],{stdio:['pipe','pipe','inherit']});
@@ -160,6 +160,7 @@ async function run(app,engine,window){
             url=s.url;
           }
         }catch(e){await context?.close();throw e}
+        if(timing&&!cold)result.launchMs=elapsed(start);
         const ready=async()=>{
           if(stock)return;
           const status=await cli(root,'preview');
@@ -248,6 +249,8 @@ async function consume(window){
         catch(e){row.runs.push({engine,error:clean(e)})}
       }
       console.log(JSON.stringify(row));
+      if(row.runs.some(r=>r.engine==='rust'&&(r.start!=='rust'||r.end!=='rust')||
+          r.engine==='optimized'&&(r.start!=='vite'||r.end!=='vite')))process.exitCode=1;
       if(row.runs.some(r=>!r.dev||!r.edit||!r.build||r.cache===false||
         (r.engine==='optimized'&&!r.prepared)||(window&&!r.desktop)))process.exitCode=1;
     }finally{await api.close()}
@@ -255,5 +258,13 @@ async function consume(window){
 }
 if(!queue.length||engines.some(e=>!['stock','rust','optimized'].includes(e)))throw Error('Invalid selection');
 const chrome=await chromium.launch({channel:'chrome'});
-try{await Promise.all(Array.from({length:timing?1:Math.min(2,queue.length)},worker))}
+try{
+  if(timing){
+    const cdp=await chrome.newBrowserCDPSession();
+    const {processInfo}=await cdp.send('SystemInfo.getProcessInfo');
+    await cdp.detach();
+    await measure('browser '+processInfo.find(p=>p.type==='browser').id);
+  }
+  await Promise.all(Array.from({length:timing?1:Math.min(2,queue.length)},worker));
+}
 finally{await chrome.close();if(meter)meter.stdin.end()}
