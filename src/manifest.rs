@@ -1,9 +1,10 @@
 // Prepared checkouts still enumerate the live tree. Only regular files whose
 // identity and timestamps match can skip open/read. A miss is local to one file.
+use crate::volume as fs;
 use crate::{cache::Usage, project::Site};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fs, io::Write, path::Path, sync::Arc};
+use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 type Entry = (std::ffi::OsString, fs::FileType);
 type Listing = Box<dyn Iterator<Item = std::io::Result<Entry>>>;
@@ -36,8 +37,8 @@ impl Manifest {
         fn read(root: &Path) -> Option<Manifest> {
             let dir = root.join(".livepage-cache");
             let path = dir.join(".sources");
-            let meta = path.symlink_metadata().ok()?;
-            if dir.is_symlink() || !meta.is_file() || meta.len() > 80 << 20 {
+            let meta = fs::symlink_metadata(&path).ok()?;
+            if fs::is_symlink(&dir) || !meta.is_file() || meta.len() > 80 << 20 {
                 return None;
             }
             let bytes = fs::read(path).ok()?;
@@ -96,7 +97,7 @@ impl Manifest {
             .scan
             .outputs
             .entry(root.to_owned())
-            .or_insert_with(|| root.join(".livepage/outputs").is_dir());
+            .or_insert_with(|| fs::is_dir(root.join(".livepage/outputs")));
         exists && crate::bundle::is_output(root, path)
     }
 
@@ -143,14 +144,15 @@ impl Manifest {
         }
         self.contents.retain(|key, _| self.stamps.contains_key(key));
         let dir = root.join(".livepage-cache");
-        ensure!(!dir.is_symlink(), "symlinked template cache");
+        ensure!(!fs::is_symlink(&dir), "symlinked template cache");
         fs::create_dir_all(&dir)?;
         let bytes = serde_json::to_vec(&self)?;
         if bytes.len() <= 80 << 20 {
-            let mut out = tempfile::NamedTempFile::new_in(&dir)?;
-            out.write_all(blake3::hash(&bytes).as_bytes())?;
-            out.write_all(&bytes)?;
-            out.persist(dir.join(".sources"))?;
+            fs::publish(
+                &dir.join(".sources"),
+                &[blake3::hash(&bytes).as_bytes(), &bytes],
+                fs::Publish::Cache,
+            )?;
         }
         Ok(())
     }

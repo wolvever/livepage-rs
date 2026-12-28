@@ -415,6 +415,86 @@ test('a clean lease reuses the graph, restores modules and detaches the old brow
   assert.equal(log.match(/vite-create-server /g)?.length,1,log);
 });
 
+test('cache builds once outside the checkout and retains independent revisions',async t=>{
+  const {app,file,layer}=await fixture(t);
+  const args=['cache',app,'--outDir',layer];
+  const first=run(args);
+  assert.equal(first.hit,false);
+  assert.match(first.digest,/^[a-f0-9]{64}$/);
+  assert.equal(first.path,join(layer,first.digest+'.lp'));
+  const before=await stat(first.path);
+  assert.equal(first.bytes,before.size);
+  const offline={env:{...env,PATH:''}};
+  assert.deepEqual(run(args,offline),{...first,hit:true});
+  assert.equal((await stat(first.path)).ino,before.ino);
+  await assert.rejects(stat(join(app,'.livepage-cache')),{code:'ENOENT'});
+  const text=execFileSync(bin,args,{...offline,encoding:'utf8'});
+  assert.equal(text.split('\n')[0],first.path);
+  assert.ok(text.includes('livepage serve '+app+' --template --snapshot '+first.path));
+  const source=await readFile(file,'utf8');
+  await writeFile(file,source.replace('Before','Edited'));
+  const next=run(args);
+  assert.equal(next.hit,false);
+  assert.notEqual(next.digest,first.digest);
+  await writeFile(file,source);
+  assert.deepEqual(run(args,offline),{...first,hit:true});
+  await writeFile(first.path,'corrupt');
+  assert.deepEqual(run(args),first);
+  assert.deepEqual(run(args,offline),{...first,hit:true});
+});
+
+test('cache reuses the prepared page, respects input changes and reports write errors',async t=>{
+  const {app,layer,file}=await fixture(t);
+  run(['serve',app,'--prepare','--vite']);
+  const opts={env:{...env,LIVEPAGE_SNAPSHOT_CACHE:'',PATH:''},stdio:'pipe'};
+  const args=['cache',app];
+  const {path,digest}=run(args,opts);
+  assert.equal(path,join(app,'.livepage-cache',digest+'.lp'));
+  assert.equal(run(args,opts).hit,true);
+  await symlink(join(app,'.livepage-cache'),layer,'dir');
+  assert.throws(()=>run([...args,'--outDir',layer],opts),e=>/symlinked snapshot cache/.test(JSON.parse(e.stdout).error));
+  assert.throws(()=>run([...args,'--outDir',file],opts),e=>e.status===1);
+  // With no Node available, a stale build cannot be replaced.
+  assert.throws(()=>run(args,{...opts,env:{...opts.env,VITE_TEST_NEW:'1'}}),e=>e.status===1);
+  await writeFile(join(app,'package-lock.json'),'changed');
+  assert.throws(()=>run(args,opts),e=>e.status===1);
+});
+
+test('cache prefetch verifies the pin and lockfile, repairs damage and runs offline',async t=>{
+  const {app,layer,mount}=await fixture(t);
+  const pack=layer+'.lp';
+  const {digest}=run(['serve',app,'--prepare','--snapshot',pack]);
+  const bytes=await readFile(pack);
+  const args=['cache',app,'--snapshot',pack];
+  const settings={...env,PATH:'',LIVEPAGE_SNAPSHOT_CACHE:mount,LIVEPAGE_SNAPSHOT_DIGEST:digest};
+  const opts={env:settings,stdio:'pipe',timeout:5000};
+  const rejects=re=>e=>e.status===1&&re.test(JSON.parse(e.stdout).error);
+  const local=join(mount,digest+'.lp');
+  assert.throws(()=>run(args,{...opts,env:{...settings,LIVEPAGE_SNAPSHOT_DIGEST:'0'.repeat(64)}}),rejects(/unexpected snapshot digest/));
+  const lock=join(app,'package-lock.json');
+  await writeFile(lock,'changed');
+  assert.throws(()=>run(args,opts),rejects(/lockfile mismatch/));
+  await assert.rejects(stat(local),{code:'ENOENT'});
+  await writeFile(lock,'{}');
+  await rm(join(app,'src'),{recursive:true});
+  const stream=['cache',app,'--snapshot','-'];
+  assert.throws(()=>run(stream,{...opts,input:bytes.subarray(0,-1)}),rejects(/damaged/));
+  const result=run(stream,{...opts,input:bytes});
+  assert.deepEqual(result,{hit:false,path:local,digest,bytes:bytes.length});
+  await writeFile(local,'corrupt');
+  assert.deepEqual(run(args,opts),result);
+  assert.deepEqual(await readFile(local),bytes);
+  await rm(pack);
+  assert.deepEqual(run(args,opts),{...result,hit:true});
+  const child=spawn(bin,['serve',app,'--template','--snapshot',local,'--json'],{
+    env:{...env,PATH:'',LIVEPAGE_STORE:join(app,'.livepage-store')},stdio:['ignore','pipe','inherit']});
+  t.after(()=>child.kill());
+  const admin=JSON.parse((await once(child.stdout,'data',{signal:AbortSignal.timeout(5000)}))[0]);
+  const {rpc}=await import('./http.mjs');
+  const workspace=await rpc(admin,'workspaces',{});
+  assert.match(await (await fetch(workspace.url+'site/')).text(),/assets/);
+});
+
 test('one immutable snapshot starts a pool without the checkout, rejects damage and isolates edits',async t=>{
   const {app}=await fixture(t);
   const {rpc,request}=await import('./http.mjs');

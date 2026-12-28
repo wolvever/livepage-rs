@@ -7,6 +7,7 @@ use crate::manifest::Manifest;
 use crate::release::Release;
 use crate::styles::{Index, Prepared};
 use crate::tools::{ROOT, Tools};
+use crate::volume as fs;
 use anyhow::{Result, ensure};
 use livepage_rs::{Change, Edit, Graph, MAX_BYTES, MAX_FILES, Snapshot, valid_name};
 use serde_json::json;
@@ -15,7 +16,6 @@ use std::{
     collections::{BTreeMap, hash_map::DefaultHasher},
     env,
     fmt::Write,
-    fs,
     hash::{Hash, Hasher},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
@@ -126,7 +126,7 @@ fn load_import(root: &Path, graph: &mut Graph, name: &str) -> Result<bool> {
         return Ok(false);
     }
     for dir in path.ancestors().take_while(|d| *d != root) {
-        ensure!(!dir.is_symlink(), "symlink in {name}");
+        ensure!(!fs::is_symlink(dir), "symlink in {name}");
         if dir != path && crate::bundle::is_output(root, dir) {
             return Ok(false);
         }
@@ -175,7 +175,7 @@ fn load(
             && !name.ends_with(".d.ts")
             && !crate::inputs::project_file(name)
         {
-            let meta = path.symlink_metadata()?;
+            let meta = fs::symlink_metadata(&path)?;
             if !meta.is_file() {
                 continue;
             }
@@ -269,13 +269,13 @@ pub(crate) fn detect(mut exists: impl FnMut(&str) -> bool) -> Option<String> {
 // A simple Vue shell can use the same native SFC graph as a standalone App.vue.
 // An explicit HTML entry always retains document and project-config semantics.
 fn disk_entry(root: &Path) -> Option<String> {
-    let entry = detect(|name| root.join(name).is_file())?;
-    if entry != "index.html" || !root.join("src/App.vue").is_file() {
+    let entry = detect(|name| fs::is_file(root.join(name)))?;
+    if entry != "index.html" || !fs::is_file(root.join("src/App.vue")) {
         return Some(entry);
     }
     let small_text = |name: &str| {
         let path = root.join(name);
-        let meta = path.symlink_metadata().ok()?;
+        let meta = fs::symlink_metadata(&path).ok()?;
         (meta.is_file() && meta.len() <= 16384)
             .then(|| fs::read_to_string(path).ok())
             .flatten()
@@ -300,7 +300,7 @@ fn disk_entry(root: &Path) -> Option<String> {
         .replace('\'', "\"");
     for ext in ["js", "ts", "mjs", "mts", "cjs", "cts"] {
         let name = format!("vite.config.{ext}");
-        if root.join(&name).exists()
+        if fs::present(&root.join(&name))
             && !small_text(&name).is_some_and(|text| {
                 let compact: String = text
                     .trim()
@@ -376,7 +376,7 @@ impl Project {
         )?;
         project.imports_only = true;
         let tasks = project.root.join("tasks");
-        if tasks.is_dir() && !tasks.is_symlink() {
+        if fs::is_dir(&tasks) && !fs::is_symlink(&tasks) {
             let mut edit = Edit {
                 base: 0,
                 changes: BTreeMap::new(),
@@ -422,12 +422,12 @@ impl Project {
             changes: BTreeMap::new(),
         };
         let dir = source_root(&root, &graph.entry);
-        ensure!(!dir.is_symlink(), "symlinked source root");
-        if dir.is_dir() {
+        ensure!(!fs::is_symlink(&dir), "symlinked source root");
+        if fs::is_dir(&dir) {
             let mut size = 0;
             load(&root, &dir, &mut edit, &mut size, &mut index)?;
             let tasks = root.join("tasks");
-            if dir != root && tasks.is_dir() && !tasks.is_symlink() {
+            if dir != root && fs::is_dir(&tasks) && !fs::is_symlink(&tasks) {
                 load(&root, &tasks, &mut edit, &mut size, &mut index)?;
             }
         }
@@ -807,8 +807,8 @@ impl Project {
     }
 
     pub fn auto_vite(root: &Path) -> bool {
-        root.join("index.html").is_file()
-            && root.join("node_modules/vite").is_dir()
+        fs::is_file(root.join("index.html"))
+            && fs::is_dir(root.join("node_modules/vite"))
             && [
                 "pnpm-lock.yaml",
                 "yarn.lock",
@@ -816,14 +816,14 @@ impl Project {
                 "bun.lock",
             ]
             .iter()
-            .any(|name| root.join(name).is_file())
+            .any(|name| fs::is_file(root.join(name)))
             && (Self::vite_script(
                 fs::read_to_string(root.join("package.json"))
                     .ok()
                     .as_deref(),
             ) || ["js", "mjs", "ts", "mts", "cjs", "cts"]
                 .iter()
-                .any(|ext| root.join(format!("vite.config.{ext}")).is_file()))
+                .any(|ext| fs::is_file(root.join(format!("vite.config.{ext}")))))
     }
 
     fn vite_script(manifest: Option<&str>) -> bool {

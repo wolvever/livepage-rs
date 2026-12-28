@@ -1,8 +1,9 @@
 // Binary assets are immutable for a session. Keep one shared map outside the draft.
 use crate::project::Site;
+use crate::volume as fs;
 use anyhow::{Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use std::{borrow::Cow, fs, path::Path, sync::Arc};
+use std::{borrow::Cow, path::Path, sync::Arc};
 
 pub fn mime(name: &str) -> Option<&'static str> {
     Some(match name.rsplit('.').next()? {
@@ -64,7 +65,7 @@ pub fn load(
         total: &mut u64,
         index: &mut crate::manifest::Manifest,
     ) -> Result<()> {
-        if dir.is_symlink() || !dir.is_dir() {
+        if fs::is_symlink(dir) || !fs::is_dir(dir) {
             return Ok(());
         }
         for child in index.entries(dir)? {
@@ -91,7 +92,7 @@ pub fn load(
             if !(binary || root.ends_with("public") && text_mime(name).is_some()) {
                 continue;
             }
-            let meta = path.symlink_metadata()?;
+            let meta = fs::symlink_metadata(&path)?;
             if !meta.is_file() {
                 continue;
             }

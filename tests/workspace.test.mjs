@@ -22,7 +22,7 @@ async function fixture(t,entry='main.ts',source=original){
   const path=join(root,entry);
   await writeFile(path,source);
   const start=async(mode='serve',overrides={})=>{
-    const child=spawn(bin,['serve',root,'--entry',entry,...(mode==='pool'?['--template']:[])],{stdio:['ignore','pipe','inherit'],env:{...process.env,...overrides,LIVEPAGE_STORE:join(dir,'store')}});
+    const child=spawn(bin,['serve',root,'--entry',entry,...(mode==='pool'?['--template']:mode==='workspace'?['--workspace']:[])],{stdio:['ignore','pipe','inherit'],env:{...process.env,...overrides,LIVEPAGE_STORE:join(dir,'store')}});
     const stop=async signal=>{if(child.exitCode==null&&!child.killed){child.kill(signal);await once(child,'exit')}};
     stops.push(stop);
     return {...JSON.parse((await once(child.stdout,'data',{signal:AbortSignal.timeout(15000)}))[0]),stop};
@@ -30,6 +30,24 @@ async function fixture(t,entry='main.ts',source=original){
   return {root,path,start};
 }
 const replace=(w,base,find,replace)=>rpc(w,'editor/draft',{base,changes:{'main.ts':{find,replace}}});
+test('startup workspace consumes a pool slot and keeps both API and file edits private',async t=>{
+  const {root,path,start}=await fixture(t);
+  const pool=await start('workspace',{LIVEPAGE_BROWSER_WARM:'0',LIVEPAGE_MAX_WORKSPACES:'1'});
+  const w=pool.workspace;
+  assert.ok(w.previewUrl && w.id && w.token!==pool.token);
+  assert.equal(w.directory,null);
+  assert.equal((await request(pool,'workspaces',{})).status,503);
+  assert.equal((await replace(w,0,'template','private')).savedRevision,1);
+  assert.equal(await readFile(path,'utf8'),original);
+  assert.ok((await request(pool,'DELETE workspaces/'+w.id)).ok);
+  const fresh=await rpc(pool,'workspaces',{files:['main.ts'],editing:false});
+  assert.notEqual(fresh.id,w.id);
+  assert.ok(fresh.directory.startsWith(join(root,'..','store')+'/'));
+  assert.equal(await readFile(join(fresh.directory,'main.ts'),'utf8'),original);
+  await writeFile(join(fresh.directory,'main.ts'),original.replace('template','local'));
+  assert.equal(await readFile(path,'utf8'),original);
+});
+
 for(const mode of ['serve','pool'])test(mode+' persists complete changes only and restores checkpoints',async t=>{
   const {start,path}=await fixture(t);
   const first=await start(mode);

@@ -3,20 +3,21 @@
 pub mod binding;
 pub mod component;
 use crate::project::{Project, Site, ViteConfig};
+use crate::volume as fs;
 use anyhow::{Result, ensure};
-use std::{fs, io::Write, path::Path};
+use std::path::Path;
 
 const DIR: &str = ".livepage-cache";
 const LIMIT: u64 = 64 << 20;
 
-fn key(root: &Path, files: &Site) -> Option<blake3::Hash> {
+pub(crate) fn key(root: &Path, files: &Site) -> Option<blake3::Hash> {
     let mut hash = blake3::Hasher::new();
     hash.update(include_bytes!("../scripts/site.mjs"));
     hash.update(include_bytes!("../scripts/bindings.mjs"));
     hash.update(include_bytes!("../scripts/vite-api.mjs"));
     hash.update(std::env::var("NODE_ENV").unwrap_or_default().as_bytes());
     hash.update(include_bytes!("../scripts/snapshot.mjs"));
-    let deps = root.join("node_modules").canonicalize().ok()?;
+    let deps = fs::canonicalize(root.join("node_modules")).ok()?;
     if !files.keys().any(|k| {
         matches!(
             k.as_str(),
@@ -41,7 +42,7 @@ pub fn prepare(
     usage: crate::cache::Usage,
 ) -> Result<(usize, usize)> {
     let dir = project.root.join(DIR);
-    ensure!(!dir.is_symlink(), "symlinked template cache");
+    ensure!(!fs::is_symlink(&dir), "symlinked template cache");
     let sources = project.checkout();
     if matches!(usage, crate::cache::Usage::Reuse)
         && let Some(page) = read(&project.root, &sources)
@@ -74,11 +75,11 @@ pub(crate) fn write(dir: &Path, name: &str, id: blake3::Hash, files: &Site) -> R
         "prepared site exceeds 64 MiB"
     );
     fs::create_dir_all(dir)?;
-    let mut file = tempfile::NamedTempFile::new_in(dir)?;
-    file.write_all(id.as_bytes())?;
-    file.write_all(blake3::hash(&bytes).as_bytes())?;
-    file.write_all(&bytes)?;
-    file.persist(dir.join(name))?;
+    fs::publish(
+        &dir.join(name),
+        &[id.as_bytes(), blake3::hash(&bytes).as_bytes(), &bytes],
+        fs::Publish::Cache,
+    )?;
     Ok(())
 }
 
@@ -90,9 +91,11 @@ pub(crate) fn write_layer(path: &Path, sources: &Site) -> Result<()> {
         .filter(|s| !s.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     ensure!(
-        !path.exists() && !path.is_symlink(),
+        !fs::present(path) && !fs::is_symlink(path),
         "choose a new layer path"
     );
+    #[cfg(feature = "bench-nfs")]
+    crate::nfs::meta(parent, "mkdir");
     let staging = tempfile::tempdir_in(parent)?;
     materialize(staging.path(), sources)?;
     let index: std::collections::BTreeMap<_, _> = sources
@@ -132,7 +135,7 @@ pub fn read(root: &Path, files: &Site) -> Option<Site> {
 // publish preview bytes as production files. One relative-base release per root.
 pub fn production(project: &Project, build: impl FnOnce() -> Result<Site>) -> Result<Site> {
     let dir = project.root.join(DIR);
-    if dir.is_symlink() || !dir.join("vite-page").is_file() {
+    if fs::is_symlink(&dir) || !fs::is_file(dir.join("vite-page")) {
         return build();
     }
     let Some(id) = key(&project.root, &project.checkout()) else {
@@ -154,8 +157,8 @@ pub fn production(project: &Project, build: impl FnOnce() -> Result<Site>) -> Re
 
 pub(crate) fn read_bytes(dir: &Path, name: &str, id: blake3::Hash) -> Option<Site> {
     let path = dir.join(name);
-    let meta = path.symlink_metadata().ok()?;
-    if !meta.is_file() || meta.len() > LIMIT + 64 || dir.is_symlink() {
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > LIMIT + 64 || fs::is_symlink(dir) {
         return None;
     }
     let data = fs::read(path).ok()?;

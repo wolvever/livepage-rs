@@ -11,6 +11,9 @@ crate-type = ["cdylib", "rlib"]
 name = "livepage"
 path = "src/main.rs"
 
+[features]
+bench-nfs = []
+
 [dependencies]
 anyhow = "1"
 cssparser = "=0.34.0"
@@ -42,6 +45,8 @@ rusqlite = "0.37"
 once_cell = "1"
 rquickjs = { version = "=0.11.0", features = ["loader"] }
 base64 = "0.22"
+lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
+postcard = { version = "1.2", default-features = false, features = ["use-std"] }
 
 [build-dependencies]
 rquickjs = "=0.11.0"

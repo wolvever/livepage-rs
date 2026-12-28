@@ -9,12 +9,14 @@ import {pipeline} from 'node:stream/promises';
 import {parseArgs} from 'node:util';
 import {rpc,request} from '../tests/http.mjs';
 
-const {positionals:[root,snapshot],values:{runs,pipe,inspect,change}}=parseArgs({allowPositionals:true,options:{
-  runs:{type:'string',default:'20'},pipe:{type:'boolean'},inspect:{type:'string'},change:{type:'string'}
+const {positionals:[root,snapshot],values:{runs,pipe,inspect,change,workspace:immediate}}=parseArgs({allowPositionals:true,options:{
+  workspace:{type:'boolean'},runs:{type:'string',default:'20'},pipe:{type:'boolean'},inspect:{type:'string'},change:{type:'string'}
 }});
 const count=Number(runs);
-if(!root||!Number.isInteger(count)||count<1||pipe&&!snapshot)throw Error('storage.mjs APP [SNAPSHOT] [--pipe] [--inspect TEXT] [--runs N] [--change EDIT.json]');
+if(!root||!Number.isInteger(count)||count<1||pipe&&!snapshot)throw Error('storage.mjs APP [SNAPSHOT] [--workspace] [--pipe] [--inspect TEXT] [--runs N] [--change EDIT.json]');
 const bin=process.env.LIVEPAGE_BIN??resolve(process.env.CARGO_TARGET_DIR??'target','release/livepage');
+const profile=process.env.LIVEPAGE_NFS_ROOT;
+if(profile&&pipe)throw Error('Use a file for the NFS mock. The parent reads stdin outside LivePage.');
 const changes=change?JSON.parse(readFileSync(change,'utf8')):null;
 const now=()=>performance.now();
 const elapsed=start=>+(now()-start).toFixed(1);
@@ -31,18 +33,25 @@ function pod(){
 }
 async function trial(){
   const start=now();
-  const child=spawn(bin,['serve',resolve(root),'--template','--json',...(snapshot?['--snapshot',pipe?'-':resolve(snapshot)]:[])],{
-    env:{...process.env,LIVEPAGE_BROWSER_WARM:inspect?'1':'0'},stdio:[pipe?'pipe':'ignore','pipe','inherit']
+  const child=spawn(bin,['serve',resolve(root),immediate?'--workspace':'--template','--json',...(snapshot?['--snapshot',pipe?'-':resolve(snapshot)]:[])],{
+    env:{...process.env,LIVEPAGE_BROWSER_WARM:inspect?'1':'0'},stdio:[pipe?'pipe':'ignore','pipe',profile?'pipe':'inherit']
   });
-  const exit=once(child,'exit');
+  const exit=once(child,profile?'close':'exit');
+  const io={};
+  if(profile)createInterface({input:child.stderr}).on('line',line=>{
+    if(!line.startsWith('livepage-io '))return console.error(line);
+    const {stage,...counts}=JSON.parse(line.slice('livepage-io '.length));
+    io[stage]=counts;
+  });
   try{
-    const line=once(createInterface({input:child.stdout}),'line',{signal:AbortSignal.timeout(90000)});
+    const line=once(createInterface({input:child.stdout}),'line',{signal:AbortSignal.timeout(profile?900000:90000)});
     const ready=Promise.race([line,exit.then(()=>{throw Error('pool exited before it was ready')})]);
     const [[data]]=await Promise.all([ready,pipe?pipeline(createReadStream(snapshot),child.stdin):null]);
     const admin=JSON.parse(data);
     if(!admin.url)throw Error(admin.error??'missing service address');
     const sample={ready:elapsed(start)};
-    const workspace=await rpc(admin,'workspaces',{});
+    const workspace=immediate?admin.workspace:await rpc(admin,'workspaces',{});
+    if(!workspace?.previewUrl)throw Error('missing workspace');
     sample.workspace=elapsed(start);
     if(inspect){
       const view=await rpc(workspace,'preview',{sandbox:true,expect:inspect,waitMs:5000});
@@ -55,17 +64,25 @@ async function trial(){
     if(reply.savedRevision!==1)throw Error('save failed');
     sample.save=elapsed(save);
     if(!(await request(admin,'DELETE workspaces/'+workspace.id)).ok)throw Error('close failed');
+    if(profile)sample.io=io;
     return sample;
   }finally{
     if(child.exitCode===null&&child.signalCode===null)child.kill();
     await exit;
   }
 }
+async function measure(){
+  const sample=await trial();
+  if(profile&&(!sample.io.template||!sample.io.edit))
+    throw Error('Missing NFS counters. Build livepage with --features bench-nfs.');
+  return sample;
+}
 const samples=[],before=pod();
-const first=await trial();
-for(let i=0;i<count;i++)samples.push(await trial());
+const first=await measure();
+for(let i=0;i<count;i++)samples.push(await measure());
 const p95={};
 for(const field of Object.keys(first)){
+  if(field==='io')continue;
   const sorted=samples.map(s=>s[field]).sort((a,b)=>a-b);
   if(count>=20)p95[field]=sorted[Math.ceil(.95*count)-1];
 }

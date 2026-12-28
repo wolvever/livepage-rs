@@ -113,7 +113,7 @@ fn marker(project: &Path, relative: &Path) -> PathBuf {
 
 pub fn is_output(project: &Path, dir: &Path) -> bool {
     dir.strip_prefix(project)
-        .is_ok_and(|p| !p.as_os_str().is_empty() && marker(project, p).is_file())
+        .is_ok_and(|p| !p.as_os_str().is_empty() && crate::volume::is_file(marker(project, p)))
 }
 
 fn register(project: &Path, out: &Path) -> Result<()> {

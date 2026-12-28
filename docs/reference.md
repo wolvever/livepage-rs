@@ -42,7 +42,8 @@ Use `livepage -C DIR COMMAND --json` to select a checkout and get structured out
 | `lint [FILE or DIR]` | Check saved files. See [rule filters](inspection.md#check-source-code) |
 | `build [DIR]` | Write `dist/`, `--outDir DIR` or `--zip FILE`. See [build options](cli.md#files-zips-and-vite) |
 | `stop [DIR]` | Close one dev session |
-| `serve [DIR] [--entry FILE]` | Private HTTP workspace. Use `--template` for a pool or `--prepare [--refresh]` for offline cache preparation |
+| `cache [DIR] [--outDir DIR] [--snapshot FILE]` | [Cache a Vite template](vite-workspaces.md#create-a-reusable-cache) or prefetch a snapshot from a file or stdin (`-`). Prints the path and serve command |
+| `serve [DIR] [--entry FILE]` | Private HTTP workspace. Use `--template` for an empty pool, `--workspace` for a pool with its first workspace, or `--prepare [--refresh]` to prepare the cache |
 | `mcp [--source]` | Stdio tools. Optional remote source access |
 
 ## HTTP and WebSocket routes

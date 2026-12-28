@@ -1,8 +1,9 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
+import {mkdirSync,mkdtempSync,readFileSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {stage} from '../bench/stage.mjs';
 import {inventory,projects,verify} from '../bench/corpus.mjs';
 
 test('evaluation uses distinct pinned projects and relative app paths',()=>{
@@ -34,4 +35,20 @@ test('corpus integrity covers source and symlinks without following them',t=>{
   assert.throws(()=>verify(root,{...p,dev:'start'}),/missing script/);
   writeFileSync(join(root,sample),'modified');
   assert.throws(()=>verify(root,p),/differs/);
+});
+
+test('NFS staging charges one source archive and edits stay local',async t=>{
+  const root=mkdtempSync(join(tmpdir(),'lp-stage-'));
+  t.after(()=>rmSync(root,{force:true,recursive:true}));
+  const source=join(root,'source'),dest=join(root,'app');
+  mkdirSync(source);
+  writeFileSync(join(source,'app.js'),'original');
+  writeFileSync(join(source,'.env.example'),'sample');
+  const io=await stage(source,dest,root);
+  assert.equal(io.files,2);
+  assert.deepEqual([io.metadata,io.reads,io.writes],[1,1,0]);
+  assert.ok(io.readBytes>0&&io.transferMs>=19);
+  assert.equal(readFileSync(join(dest,'.env.example'),'utf8'),'sample');
+  writeFileSync(join(dest,'app.js'),'edit');
+  assert.equal(readFileSync(join(source,'app.js'),'utf8'),'original');
 });

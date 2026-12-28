@@ -503,7 +503,10 @@ async fn editor(
             EditorOp::Apply
         }
     };
-    answer(spawn_blocking(move || app.change(op, input)).await)
+    let response = answer(spawn_blocking(move || app.change(op, input)).await);
+    #[cfg(feature = "bench-nfs")]
+    crate::nfs::report("edit");
+    response
 }
 fn comments(app: &App, input: Value) -> Result<Value> {
     let rev = input["base"]
