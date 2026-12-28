@@ -15,7 +15,7 @@ export async function openBrowser(mode=process.env.LIVEPAGE_BROWSER) {
 
 export const chromeArgs=[
   '--disable-gpu-shader-disk-cache','--disk-cache-size=1','--media-cache-size=1',
-  '--disable-gpu-compositing',
+  '--disable-gpu-compositing','--enable-low-end-device-mode','--num-raster-threads=1',
   ...(Number(process.env.LIVEPAGE_WORKERS||availableParallelism())<2||process.availableMemory?.()<512*1024**2
-    ?['--enable-low-end-device-mode','--num-raster-threads=1','--js-flags=--optimize-for-size']:[]),
+    ?['--js-flags=--optimize-for-size']:[]),
 ];

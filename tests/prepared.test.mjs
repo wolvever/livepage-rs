@@ -787,6 +787,27 @@ for(const vue of [false,true])test('prepared '+(vue?'Vue':'React')+' applies a l
   assert.equal(fourth.savedRevision,4);
   await check('Total 42');
   assert.equal(patchRequests.length,2);
+
+  const multi=change.replace(imp,imp+"import {fee} from './fees.ts';").replace('tax(8)','fee(tax(8))');
+  const next=await rpc(a,'editor/draft',{base:4,changes:{[file]:multi,'src/fees.ts':'export const fee=(n:number)=>n+1'}});
+  assert.equal(next.savedRevision,5);
+  await check('Total 35');
+  const update=await rpc(a,'editor/draft',{base:5,changes:{
+    'src/fees.ts':'export const fee=(n:number)=>n+3',
+    'src/math.js':'export function tax(n){return n*2}'
+  }});
+  assert.equal(update.savedRevision,6);
+  await check('Total 21');
+  await page.reload();
+  await check('Total 21');
+});
+
+test('prepared browser defaults preserve explicit project targets and preload options',async()=>{
+  const {bindings}=await import('../scripts/bindings.mjs');
+  const {config}=bindings('/app',{},()=>({version:'19.0.0'}));
+  assert.deepEqual(config({}).build,{target:'es2022',modulePreload:{polyfill:false}});
+  assert.deepEqual(config({build:{target:'esnext',modulePreload:false}}).build,{});
+  assert.deepEqual(config({build:{modulePreload:{polyfill:true}}}).build,{target:'es2022'});
 });
 
 test('prepared React leaves erased imports unused before project transforms',async()=>{

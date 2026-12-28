@@ -330,12 +330,11 @@ impl Tab {
                 "--disable-gpu-shader-disk-cache",
                 "--disk-cache-size=1",
                 "--media-cache-size=1",
+                "--num-raster-threads=1",
+                "--enable-low-end-device-mode",
             ])
-            .args(if shell || crate::limits::workers() < 2 || crate::limits::available_mib() < 512 {
-                &["--num-raster-threads=1", "--enable-low-end-device-mode", "--js-flags=--optimize-for-size"][..]
-            } else {
-                &[]
-            })
+            .args((shell || crate::limits::workers() < 2 || crate::limits::available_mib() < 512)
+                .then_some("--js-flags=--optimize-for-size"))
             .arg(format!("--user-data-dir={}", dir.path().display()))
             .env_remove("LIVEPAGE_TOKEN")
             .env_remove("LIVEPAGE_URL")

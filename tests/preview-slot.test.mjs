@@ -43,3 +43,39 @@ test('one speculative frame activates in place and releases the old document',as
   }),false);
   await assert.rejects(page.evaluate(()=>slot.open('javascript:void 0')),/HTTP/);
 });
+
+test('focus and pointer intent warm a single selectable preview and release listeners',async t=>{
+  const browser=await chromium.launch({channel:'chrome'});
+  t.after(()=>browser.close());
+  const page=await browser.newPage();
+  await page.route('http://example.test/**',r=>r.fulfill({contentType:'text/html',body:'<button>Next</button><main></main>'}));
+  await page.goto('http://example.test/host');
+  await page.addScriptTag({type:'module',content:(await readFile('web/preview.js','utf8')).replace('export function','window.previewSlot = function')});
+  const result=await page.evaluate(async()=>{
+    const button=document.querySelector('button');
+    const slot=window.previewSlot(document.querySelector('main'));
+    const unbind=slot.bind(button,'/next');
+    button.focus();
+    const first=slot.pending;
+    if(!first)throw Error('keyboard focus did not start navigation');
+    button.dispatchEvent(new Event('pointerenter'));
+    await slot.warm('/next');
+    const reused=slot.open('/next')===first;
+    slot.close();
+    button.dispatchEvent(new Event('pointerenter'));
+    const hover=Boolean(slot.pending);
+    button.dispatchEvent(new Event('pointerleave'));
+    if(!slot.pending)throw Error('focus still owns the preview');
+    button.blur();
+    if(slot.pending)throw Error('abandoned preview retained after blur');
+    button.dispatchEvent(new Event('pointerenter'));
+    button.dispatchEvent(new Event('pointerleave'));
+    if(slot.pending)throw Error('abandoned preview retained after pointer exit');
+    button.dispatchEvent(new Event('pointerenter'));
+    unbind();
+    const released=!slot.pending;
+    button.dispatchEvent(new Event('pointerenter'));
+    return {reused,hover,released,closed:!slot.pending};
+  });
+  assert.deepEqual(result,{reused:true,hover:true,released:true,closed:true});
+});

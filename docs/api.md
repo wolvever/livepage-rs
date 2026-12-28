@@ -138,6 +138,14 @@ closeButton.onclick = () => preview.close();
 
 The optional second argument starts navigation immediately. Use `warm(nextUrl)` for another selection. Call `open()` to show the pending preview, or `open(url)` to select a specific URL. The slot keeps at most one pending frame beside the active one. A new selection or a `pagehide` event drops any unused frame. Selecting the active preview keeps its state. Calling `open` during loading reveals the same frame. `warm` resolves when the prepared Vite page has run its initial modules or the frame loads. It returns false if cancelled. Apps can still be waiting for data. Check the rendered content separately when the task requires it.
 
+To warm the next page before selection, bind the editor control to its preview URL. Pointer entry or keyboard focus starts loading. Moving away releases an unused frame when the control has neither focus nor a pointer over it. The editor controls when to show it. Keep the returned function and call it when removing the control.
+
+```js
+const unbind = preview.bind(nextButton, nextUrl);
+nextButton.onclick = () => preview.open(nextUrl);
+// Call unbind() when removing this control.
+```
+
 Preload only for the current user. The page runs scripts, uses storage and makes requests immediately. Cross-origin embedding requires the app to permit framing. Closing the frame releases the document. The host must also delete its workspace. Skip preloading if there is no likely next page or the sandbox has little free memory.
 
 For a sandbox that owns Chrome, keep one browser process and give each workspace its own browser context. Close the context when its workspace ends. This releases the editor and the preview together. Start a new context during template selection when startup time matters. The sandbox inspector already changes contexts on workspace switches. Keep a user's connected Chrome tab under user control.
