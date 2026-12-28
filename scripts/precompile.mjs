@@ -34,6 +34,14 @@ export function catalog(root,files){
     for(const [,id] of code.matchAll(/\bfrom\s*['"]([@\w/-]+)['"]/g))
       if(packages.size<48&&id!=='react'&&id!=='react-dom'&&/^(?:@[\w.-]+\/)?[\w-][\w.-]*$/.test(id))packages.add(id);
   }
+  // A dynamic namespace import of an already used barrel forces Vite to
+  // retain all of its exports in the initial graph. Keep the named bindings
+  // for those libraries and leave explicit livepage.imports to the caller.
+  for(const path of paths){
+    if(!/\.[jt]sx?$/.test(path))continue;
+    for(const [,id] of files[path].matchAll(/\bimport\s*\{[^{}]*\}\s*from\s*['"](lucide-react|date-fns)['"]/g))
+      packages.delete(id);
+  }
   for(const id of packages){
     if(Object.hasOwn(deps,id)&&!manifest.livepage?.imports?.[id]&&existsSync(join(root,'node_modules',id)))
       modules.set(id,id);

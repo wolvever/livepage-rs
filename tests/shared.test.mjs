@@ -223,7 +223,7 @@ test('a plain stylesheet already in the React cache updates in place',async t=>{
   assert.equal(check('--reload').style.color,'rgb(30, 2, 3)');
 });
 
-test('staggered helpers, CSS and their importer form one durable revision',async t=>{
+for(const gap of [18,85])test(`staggered helpers, CSS and their importer form one durable revision with ${gap} ms gaps`,async t=>{
   const {dir,run}=await fixture(t);
   const root=join(dir,'app');
   const put=(name,text)=>writeFile(join(root,'src',name),text);
@@ -239,11 +239,11 @@ test('staggered helpers, CSS and their importer form one durable revision',async
   const [session]=run('dev','app','--vite','-d');
   const check=()=>run('-C','app','preview','--sandbox','h1','--after','src/Page.tsx','--expect','Notes 7','--wait','4000');
   await put('title.ts',"export const title='Notes';");
-  await delay(18);
+  await delay(gap);
   await put('count.ts','export const count=7;');
-  await delay(18);
+  await delay(gap);
   await put('page.css','h1 {color:rgb(1, 2, 3)}');
-  await delay(18);
+  await delay(gap);
   await put('Page.tsx',"import {title} from './title';import {count} from './count';import './page.css';export default function Page(){return <h1>{title} {count}</h1>}");
   const result=check();
   assert.equal(result.engine,'vite');
@@ -377,4 +377,17 @@ test('prepared Vue keeps a lazy dependency and CSS module, then resolves a diffe
   check(18,'vite');
   await page(3,'extra');
   check(60,'vite-dev');
+});
+
+test('optional precompilation keeps named imports tree-shakable',async t=>{
+  const {catalog}=await import('../scripts/precompile.mjs');
+  const dir=await mkdtemp(join(tmpdir(),'lp-optional-'));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  for(const name of ['lucide-react','date-fns'])await mkdir(join(dir,'node_modules',name),{recursive:true});
+  const manifest=JSON.stringify({dependencies:{'lucide-react':'*','date-fns':'*'}});
+  const code=src=>catalog(dir,{'package.json':manifest,'src/App.tsx':src}).code();
+  assert.match(code('export default ()=>null'),/import\("lucide-react"\)/);
+  const initial=code("import {Pencil as Edit} from 'lucide-react';export default ()=> <Edit/>");
+  assert.doesNotMatch(initial,/import\("lucide-react"\)/);
+  assert.match(initial,/import\("date-fns"\)/);
 });

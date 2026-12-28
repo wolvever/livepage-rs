@@ -30,7 +30,18 @@ The stock server runs in its own Node process with the app as its working direct
 
 ## Repeat the comparison
 
-Use Node 24, Rust, Chrome and a Unix checkout. For the macOS timing run, export `PERF=1` before the loop. Python 3 with libproc is required for process sampling. Timed runs use one worker, rotate engine order, and stop and restart the server before editing. The CSV includes cold start, cached server launch (`launchMs`), full cached startup through a usable page (`devMs`), edit, build, CPU and sampled peak memory for each path. `chromeMiB` covers Chrome and its child processes. `peakMiB` covers the whole workload including Chrome. Each peak is sampled separately. Without this flag the suite runs only compatibility checks with up to two workers. From the repository root, install the pinned app dependencies separately from LivePage. Set `TMPDIR` to a writable local directory. Set `ELECTRON_BIN` to the absolute path of an Electron executable for the extra desktop checks in round five. If it is unset, those columns stay empty.
+Use Node 24, Rust, Chrome and a Unix checkout. For the macOS timing run, export `PERF=1` before the loop. Python 3 with libproc is required for process sampling. Timed runs use one worker, rotate engine order, and stop and restart the server before editing. Each engine uses the same [Chrome options](../../scripts/chrome.args) as the managed inspector for compositing, raster threads and memory. The options apply to benchmark Chrome only. Connecting a user's existing browser leaves its settings intact.
+
+| CSV field | What it measures |
+|---|---|
+| `coldMs`, `launchMs`, `devMs` | Cold start, cached launch to URL and cached launch to a usable page, in ms. Cold optimized Vite includes `prepareMs`. |
+| `editMs` | Time from the start of the direct file write to the visible new version with an enabled control. |
+| `receiptMs` | From the same start to a successful LivePage CLI check of the source hash and saved revision. The timer includes CLI startup and FULL commit. |
+| `durableMs` | The later of `receiptMs` and `editMs`. Both checks run in parallel. Stock Vite has no equivalent save receipt. |
+| `buildMs`, `cpuMs` | Time to export the edited app and process CPU time for the measured workload, in ms. |
+| `chromeMiB`, `serverMiB`, `peakMiB` | Sampled peak physical memory for Chrome, the LivePage process after PID discovery, and the whole workload. Each includes child processes. The peaks can occur at different times. |
+
+Without `PERF=1` the suite runs only compatibility checks with up to two workers. From the repository root, install the pinned app dependencies separately from LivePage. Set `TMPDIR` to a writable local directory. Set `ELECTRON_BIN` to the absolute path of an Electron executable for the extra desktop checks in round five. If it is unset, those columns stay empty.
 
 ```sh
 npm ci
@@ -44,6 +55,18 @@ node bench/compat/report.mjs "$out"/*.jsonl > "$out/results.csv"
 ```
 
 Use `node bench/compat/run.mjs 3 1 2` for just the two Express cases. Set `ENGINES=rust,optimized` to run only LivePage. The report expects all five complete rounds and all three engines. The runner returns a nonzero status on failed checks. Keep the JSON lines for diagnostics.
+
+To repeat the six slow cases from the prior report, keep `PERF=1` and run the following block five times. Keep these measurements separate from the full comparison.
+
+```sh
+(
+  unset ELECTRON_BIN
+  ENGINES=optimized node bench/compat/run.mjs 2 3
+  ENGINES=optimized node bench/compat/run.mjs 3 1 18
+  ENGINES=optimized node bench/compat/run.mjs 5 5 9
+  ENGINES=rust node bench/compat/run.mjs 5 19
+)
+```
 
 ## What a pass means
 

@@ -13,13 +13,14 @@ assert.equal(new Set(rows.map(r=>r.title)).size,100,'Duplicate application');
 const engines=['stock','rust','optimized'];
 const timed=rows.some(row=>row.runs.some(r=>r.coldMs!=null));
 const metrics=timed?['coldMs','launchMs','devMs','editMs','buildMs','cpuMs','peakMiB','chromeMiB']:[];
+const local=['receiptMs','durableMs','serverMiB'];
 const status=b=>b?'pass':'fail';
 const quote=v=>'"'+String(v).replaceAll('"','""')+'"';
 const csv=row=>console.log(row.map(quote).join(','));
 csv(['round','case','application','ui','feature','backend','chrome',
   ...engines.flatMap(e=>['preview','edit','build','electron'].map(k=>e+'_'+k)),
   'rust_start','rust_end','optimized_prepared','optimized_start','optimized_end',
-  ...engines.flatMap(e=>metrics.map(key=>e+'_'+key)),...(timed?['optimized_prepareMs']:[])]);
+  ...engines.flatMap(e=>metrics.map(key=>e+'_'+key)),...(timed?[...['rust','optimized'].flatMap(e=>local.map(k=>e+'_'+k)),'optimized_prepareMs']:[])]);
 for(const [i,row] of rows.entries()){
   assert.equal(row.round,1+Math.floor(i/20));
   assert.equal(row.id,1+i%20);
@@ -40,6 +41,11 @@ for(const [i,row] of rows.entries()){
   if(timed){
     for(const r of runs){
       assert.ok(r.devMs>=r.launchMs && r.peakMiB>=r.chromeMiB,'Invalid phase or memory sample for '+row.title);
+    }
+    for(const r of [rust,optimized]){
+      assert.equal(r.durableMs,Math.max(r.editMs,r.receiptMs),'Invalid durable edit for '+row.title);
+      assert.ok(r.serverMiB<=r.peakMiB,'Invalid server footprint for '+row.title);
+      values.push(...local.map(k=>r[k]));
     }
     values.push(optimized.prepareMs);
     assert.ok(values.every(n=>Number.isFinite(n)&&n>0),'Incomplete timing for '+row.title);

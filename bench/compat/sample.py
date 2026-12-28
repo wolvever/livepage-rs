@@ -16,13 +16,13 @@ exclude = browser = None
 
 
 def sample(daemon):
-    stack = [(root, False)]
+    stack = [(root, False, False)]
     if daemon:
-        stack.append((daemon, False))
+        stack.append((daemon, False, True))
     seen = set()
-    cpu = size = chrome = 0
+    cpu = size = chrome = livepage = 0
     while stack:
-        pid, in_chrome = stack.pop()
+        pid, in_chrome, in_server = stack.pop()
         in_chrome = in_chrome or pid == browser
         if pid in seen or pid in (own, exclude):
             continue
@@ -33,17 +33,20 @@ def sample(daemon):
         size += usage[9]
         if in_chrome:
             chrome += usage[9]
+        if in_server:
+            livepage += usage[9]
         n = lib.proc_listchildpids(pid, children, c.sizeof(children))
-        stack.extend((child, in_chrome) for child in children[:max(0, n)])
-    return cpu * scale[0] / scale[1] / 1e6, size / 1048576, chrome / 1048576
+        stack.extend((child, in_chrome, in_server) for child in children[:max(0, n)])
+    return cpu * scale[0] / scale[1] / 1e6, size / 1048576, chrome / 1048576, livepage / 1048576
 
 
 active = False
 while True:
     if active and not select.select([sys.stdin], [], [], .025)[0]:
-        _, size, chrome = sample(daemon)
+        _, size, chrome, server = sample(daemon)
         peak = max(peak, size)
         chrome_peak = max(chrome_peak, chrome)
+        server_peak = max(server_peak, server)
         continue
     line = sys.stdin.readline()
     if not line:
@@ -56,12 +59,14 @@ while True:
         browser = int(op.split()[1])
     elif op == 'start':
         daemon = 0
-        start, peak, chrome_peak = sample(daemon)
+        start, peak, chrome_peak, server_peak = sample(daemon)
         active = True
     elif op == 'end':
-        cpu, size, chrome = sample(daemon)
+        cpu, size, chrome, server = sample(daemon)
         result = dict(cpuMs=round(cpu - start, 1), peakMiB=round(max(size, peak), 1),
                       chromeMiB=round(max(chrome, chrome_peak), 1))
+        if daemon:
+            result["serverMiB"] = round(max(server, server_peak), 1)
         active = False
     else:
         daemon = int(op)

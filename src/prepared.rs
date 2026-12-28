@@ -12,8 +12,13 @@ use std::path::Path;
 const LIMIT: u64 = 64 << 20;
 
 pub(crate) fn key(root: &Path, files: &Site) -> Option<blake3::Hash> {
+    let vite = fs::read(root.join("node_modules/vite/package.json")).ok()?;
+    key_with_vite(root, files, &vite)
+}
+
+pub(crate) fn key_with_vite(root: &Path, files: &Site, vite: &[u8]) -> Option<blake3::Hash> {
     let mut hash = blake3::Hasher::new();
-    hash.update(&fs::read(root.join("node_modules/vite/package.json")).ok()?);
+    hash.update(vite);
     hash.update(include_bytes!("../scripts/site.mjs"));
     hash.update(include_bytes!("../scripts/bindings.mjs"));
     hash.update(include_bytes!("../scripts/precompile.mjs"));

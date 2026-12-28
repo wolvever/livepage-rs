@@ -549,3 +549,32 @@ test('a local stop releases the session before immediate restart',async t=>{
     await assert.rejects(stat(join(app,'.livepage/session.json')),{code:'ENOENT'});
   }
 });
+
+test('Rust warms the local journal on first view and recovers the confirmed edit',async t=>{
+  const {app}=await setup(t);
+  const file='App.tsx';
+  await writeFile(join(app,file),'export default ()=> <h1>Before</h1>');
+  const [session]=raw(app,'dev','--entry',file,'-d');
+  const {readdir}=await import('node:fs/promises');
+  const hasWal=async()=> (await readdir(join(app,'.livepage'))).some(name=>name.endsWith('.sqlite-wal'));
+  assert.equal(await hasWal(),false);
+  const page=await fetch(session.url);
+  assert.equal(page.status,200);
+  await page.text();
+  for(let i=0;i<100&&!await hasWal();i++)await new Promise(done=>setTimeout(done,20));
+  assert.equal(await hasWal(),true);
+  const next='export default ()=> <h1>After</h1>';
+  await writeFile(join(app,file),next);
+  const saved=raw(app,'preview','--after',file,'--wait','5000');
+  assert.equal(saved.revision,1);
+  assert.equal(saved.savedRevision,saved.revision);
+  assert.equal(saved.pid,session.pid);
+  process.kill(session.pid,'SIGKILL');
+  for(let i=0;i<100;i++){
+    try{process.kill(session.pid,0)}catch{break}
+    await new Promise(done=>setTimeout(done,20));
+  }
+  raw(app,'dev','--entry',file,'-d');
+  assert.equal(raw(app,'preview').savedRevision,saved.savedRevision);
+  assert.equal(await readFile(join(app,file),'utf8'),next);
+});

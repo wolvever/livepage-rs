@@ -20,11 +20,11 @@ pub(super) struct Hub {
     root: TempDir,
 }
 
-fn dispatch(app: &Weak<App>, paths: Paths) {
+fn dispatch(app: &Weak<App>, batch: Batch) {
     // Only an empty replacement waits. On a busy volume a truncate and
     // its write can arrive several frames apart.
     if let Some(handle) = app.upgrade()
-        && let Err(e) = handle.refresh(&paths, Some(Duration::from_millis(72)))
+        && let Err(e) = handle.refresh(&batch, Some(Duration::from_millis(72)))
     {
         eprintln!("watch: {e}");
     }
@@ -41,9 +41,9 @@ impl Hub {
         // workspace must not delay file notifications in every other workspace.
         let runtime = tokio::runtime::Handle::try_current()?;
         let base = root.path().to_path_buf();
-        let watcher = watch(root.path(), None, move |paths| {
+        let watcher = watch(root.path(), None, move |events| {
             let mut batches = BTreeMap::<PathBuf, Paths>::new();
-            for path in paths {
+            for path in events.paths {
                 if let Ok(tail) = path.strip_prefix(&base)
                     && let Some(id) = tail.iter().next()
                 {
@@ -64,7 +64,15 @@ impl Hub {
                     }
                     handle.clone()
                 };
-                runtime.spawn_blocking(move || dispatch(&target, batch));
+                runtime.spawn_blocking(move || {
+                    dispatch(
+                        &target,
+                        Batch {
+                            paths: batch,
+                            ..Batch::default()
+                        },
+                    )
+                });
             }
         })?;
         Ok(Self {
@@ -91,7 +99,8 @@ pub(super) fn local(app: &Shared, dir: &Path) -> Result<RecommendedWatcher> {
         .filter(|_| app.entry.starts_with("src/") && dir.ends_with("src"));
     let tasks = root.map(|base| base.join("tasks"));
     let mut task_watch = None;
-    let mut watcher = watch(dir, Some(app), move |mut paths| {
+    let mut watcher = watch(dir, Some(app), move |mut batch| {
+        let paths = &mut batch.paths;
         // Watch only src and tasks recursively. A shallow parent watch picks
         // up a new tasks folder without traversing the install.
         if let Some(folder) = &tasks
@@ -108,9 +117,9 @@ pub(super) fn local(app: &Shared, dir: &Path) -> Result<RecommendedWatcher> {
             {
                 paths.extend(frame.tasks.keys().map(|p| folder.join(p)));
             }
-            collect_pages(folder, &mut paths);
+            collect_pages(folder, paths);
         }
-        dispatch(&weak, paths)
+        dispatch(&weak, batch)
     })?;
     if let Some(root) = root {
         watcher.watch(root, RecursiveMode::NonRecursive)?;
@@ -151,7 +160,34 @@ fn collect_pages(root: &Path, paths: &mut Paths) {
 // never the workspace lock. A page change or an explicit --after ends the wait.
 pub(super) enum Notice {
     Paths(Vec<PathBuf>),
-    After(String),
+    After(PathBuf, String),
+}
+
+#[derive(Default)]
+pub(super) struct Batch {
+    pub paths: Paths,
+    pub expected: BTreeMap<PathBuf, String>,
+}
+
+impl Batch {
+    fn add(&mut self, notice: Notice) -> bool {
+        match notice {
+            Notice::Paths(paths) => {
+                for path in paths {
+                    // A real event takes precedence over a preview hint.
+                    self.expected.remove(&path);
+                    self.paths.insert(path);
+                }
+                false
+            }
+            Notice::After(path, hash) => {
+                if self.paths.insert(path.clone()) || self.expected.contains_key(&path) {
+                    self.expected.insert(path, hash);
+                }
+                true
+            }
+        }
+    }
 }
 
 fn helpers(app: &Weak<App>, paths: &Paths) -> bool {
@@ -161,7 +197,7 @@ fn helpers(app: &Weak<App>, paths: &Paths) -> bool {
     let Some(app) = app.upgrade() else {
         return false;
     };
-    let Ok(w) = app.project.try_lock() else {
+    let Ok(w) = app.project.lock() else {
         return false;
     };
     w.latest()
@@ -183,38 +219,63 @@ fn helpers(app: &Weak<App>, paths: &Paths) -> bool {
         })
 }
 
-fn collect(rx: &mpsc::Receiver<Notice>, local: Option<&Weak<App>>, first: Vec<PathBuf>) -> Paths {
-    let start = Instant::now();
-    let mut paths = Paths::from_iter(first);
+fn collect(rx: &mpsc::Receiver<Notice>, local: Option<&Weak<App>>, first: Notice) -> Batch {
+    let mut last_new = Instant::now();
+    let mut batch = Batch::default();
+    let mut flush = batch.add(first);
+    let mut count = batch.paths.len();
     // Keep the short coalescing window for ordinary saves and atomic renames.
     thread::sleep(Duration::from_millis(if local.is_some() { 1 } else { 2 }));
-    let mut flush = false;
     loop {
         for msg in rx.try_iter().take(256) {
-            match msg {
-                Notice::Paths(extra) => paths.extend(extra),
-                Notice::After(name) => flush |= paths.iter().any(|p| p.ends_with(&name)),
-            }
+            flush |= batch.add(msg);
         }
-        if flush || !local.is_some_and(|app| helpers(app, &paths)) {
+        if flush || !local.is_some_and(|app| helpers(app, &batch.paths)) {
             break;
         }
-        let Some(left) = Duration::from_millis(200).checked_sub(start.elapsed()) else {
+        // Only a distinct new helper extends the wait. Repeated filesystem
+        // events cannot delay a save indefinitely. helpers() caps this at eight.
+        if batch.paths.len() > count {
+            count = batch.paths.len();
+            last_new = Instant::now();
+        }
+        let Some(left) = Duration::from_millis(200).checked_sub(last_new.elapsed()) else {
             break;
         };
-        match rx.recv_timeout(left) {
-            Ok(Notice::Paths(extra)) => paths.extend(extra),
-            Ok(Notice::After(name)) => flush = paths.iter().any(|p| p.ends_with(&name)),
-            Err(_) => break,
-        }
+        let Ok(msg) = rx.recv_timeout(left) else {
+            break;
+        };
+        flush = batch.add(msg);
     }
-    paths
+    batch
+}
+
+fn consume(
+    rx: mpsc::Receiver<Notice>,
+    local: Option<Weak<App>>,
+    mut handle: impl FnMut(Batch) + Send + 'static,
+) {
+    thread::spawn(move || {
+        while let Ok(first) = rx.recv() {
+            handle(collect(&rx, local.as_ref(), first));
+        }
+    });
+}
+
+#[cfg(test)]
+pub(super) fn without_notifications(app: &Shared) {
+    let (tx, rx) = mpsc::channel();
+    assert!(app.flush.set(tx).is_ok());
+    let local = Arc::downgrade(app);
+    consume(rx, Some(local.clone()), move |batch| {
+        dispatch(&local, batch)
+    });
 }
 
 fn watch(
     dir: &Path,
     local: Option<&Shared>,
-    mut handle: impl FnMut(Paths) + Send + 'static,
+    handle: impl FnMut(Batch) + Send + 'static,
 ) -> Result<RecommendedWatcher> {
     let (tx, rx) = mpsc::channel();
     if let Some(app) = local {
@@ -245,13 +306,7 @@ fn watch(
             _ => {}
         })?;
     watcher.watch(dir, RecursiveMode::Recursive)?;
-    thread::spawn(move || {
-        while let Ok(first) = rx.recv() {
-            if let Notice::Paths(paths) = first {
-                handle(collect(&rx, weak.as_ref(), paths));
-            }
-        }
-    });
+    consume(rx, weak, handle);
     Ok(watcher)
 }
 

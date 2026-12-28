@@ -125,8 +125,16 @@ fn connect(
     // WAL before SQLite has recovered it.
     if !pool && matches!(access, FirstAccess::Append) && path.metadata()?.len() == 0 {
         db.execute_batch("PRAGMA journal_mode=PERSIST;")?;
-    } else {
+    } else if pool {
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=8192;")?;
+    } else {
+        // Reuse the local log across preview restarts. Recreating its header
+        // adds a second sync to the first edit. Checkpoint during writes.
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=256;")?;
+        db.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            true,
+        )?;
     }
     db.execute_batch("PRAGMA synchronous=FULL;")?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -749,6 +757,35 @@ mod tests {
         assert_eq!(append.execute(params!["b", 1, "{}", "{}", 0])?, 1);
         assert_eq!(append.execute(params!["a", 9, "{}", "{}", 3])?, 1);
         assert_eq!(head(&conn, "a")?, 9);
+        Ok(())
+    }
+
+    #[test]
+    fn warm_reopen_keeps_local_wal_and_full_sync() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let journal = || {
+            Arc::new(Journal {
+                path: temp.path().join("project.sqlite"),
+                pool: false,
+                connection: Default::default(),
+            })
+        };
+        let db = journal();
+        lock(&db)?.execute("INSERT INTO notes VALUES('local',1,'test')", [])?;
+        drop(db);
+        assert!(temp.path().join("project.sqlite-wal").is_file());
+        let db = journal();
+        let conn = lock(&db)?;
+        assert!(conn.db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE)?);
+        assert_eq!(
+            conn.query_row("PRAGMA synchronous", [], |r| r.get::<_, i64>(0))?,
+            2
+        );
+        assert_eq!(
+            conn.query_row("SELECT body FROM notes WHERE rev=1", [], |r| r
+                .get::<_, String>(0))?,
+            "test"
+        );
         Ok(())
     }
 

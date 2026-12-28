@@ -333,15 +333,10 @@ impl Tab {
                 "--disable-sync",
                 "--no-startup-window",
                 "--renderer-process-limit=1",
-                "--disable-gpu-compositing",
-                "--disable-gpu-shader-disk-cache",
                 "--disk-cache-size=1",
                 "--media-cache-size=1",
-                "--num-raster-threads=1",
-                "--enable-low-end-device-mode",
             ])
-            .args((shell || crate::limits::workers() < 2 || crate::limits::available_mib() < 512)
-                .then_some("--js-flags=--optimize-for-size"))
+            .args(include_str!("../scripts/chrome.args").split_ascii_whitespace())
             .arg(format!("--user-data-dir={}", dir.path().display()))
             .env_remove("LIVEPAGE_TOKEN")
             .env_remove("LIVEPAGE_URL")

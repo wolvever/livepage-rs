@@ -215,9 +215,9 @@ pub fn run(
                 let listener = tokio::net::TcpListener::from_std(socket)?;
                 let router = preview(Router::new().route("/v2/session", delete(stop)))
                     .layer(Extension(Arc::clone(&app)));
-                // Warm the first project during launch. Other paths only pay
-                // for a journal when opened in a browser or edited.
-                if index == 0 {
+                // Prepare the first Vite journal at launch. Native pages and
+                // other paths wait for the first browser or source edit.
+                if index == 0 && list[index]["prepared"] == true {
                     app.warm_journal();
                 }
                 app.prime();

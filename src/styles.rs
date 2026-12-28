@@ -8,6 +8,8 @@ pub struct Index {
     #[serde(skip_serializing, default)]
     pub css: Arc<String>,
     rules: Vec<(String, usize, String)>,
+    #[serde(default)]
+    numbers: bool,
 }
 
 pub struct Prepared {
@@ -35,7 +37,10 @@ impl Prepared {
         if view.css != self.source || self.index.rules.is_empty() {
             return None;
         }
-        let mut added: BTreeSet<_> = tokens(view).filter(|t| !self.known.contains(*t)).collect();
+        let mut added: BTreeSet<_> = tokens(view)
+            .filter(|t| !(self.index.numbers && t.bytes().all(|c| c.is_ascii_digit())))
+            .filter(|t| !self.known.contains(*t))
+            .collect();
         if added.is_empty() {
             return Some(Arc::clone(&self.index.css));
         }

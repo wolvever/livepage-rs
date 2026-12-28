@@ -19,6 +19,12 @@ struct Pack {
 }
 
 fn context(root: &Path) -> Result<String> {
+    let vite = fs::read(root.join("node_modules/vite/package.json"))
+        .context("cache requires local Vite dependencies")?;
+    context_with_vite(&vite)
+}
+
+fn context_with_vite(vite: &[u8]) -> Result<String> {
     let mut hash = blake3::Hasher::new();
     hash.update(b"livepage-vite-pack-v1");
     hash.update(include_bytes!("../../scripts/site.mjs"));
@@ -26,10 +32,7 @@ fn context(root: &Path) -> Result<String> {
     hash.update(include_bytes!("../../scripts/precompile.mjs"));
     hash.update(include_bytes!("../../scripts/vite-api.mjs"));
     hash.update(include_bytes!("../../scripts/snapshot.mjs"));
-    hash.update(
-        &fs::read(root.join("node_modules/vite/package.json"))
-            .context("cache requires local Vite dependencies")?,
-    );
+    hash.update(vite);
     hash.update(&serde_json::to_vec(&(
         env::var("NODE_ENV").ok(),
         environment(),
@@ -311,7 +314,8 @@ fn reference(index: &Path) -> Option<blake3::Hash> {
 impl Project {
     // Both the editable checkout and the pinned runtime consume the same file.
     pub fn cached_page(root: &Path, dir: &Path, files: &Site) -> Option<([u8; 32], Site)> {
-        let id = crate::prepared::key(root, files)?;
+        let vite = fs::read(root.join("node_modules/vite/package.json")).ok()?;
+        let id = crate::prepared::key_with_vite(root, files, &vite)?;
         let digest = reference(&dir.join(format!(".{id}.ref")))?;
         let data = cached(dir, digest)?;
         let (key, page): Page = if data.starts_with(FORMAT) {
@@ -320,7 +324,7 @@ impl Project {
             let pack = parse(&data).ok()?;
             (pack.context, pack.page)
         };
-        (key == context(root).ok()?).then_some((*digest.as_bytes(), page))
+        (key == context_with_vite(&vite).ok()?).then_some((*digest.as_bytes(), page))
     }
 
     pub fn cache_checkout(
