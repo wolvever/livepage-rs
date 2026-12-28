@@ -92,7 +92,9 @@ Use `--vite` for a trusted local project with an installed Vite and `index.html`
 
 ### Cached previews
 
-Run `livepage cache DIR` once. Then start one or more workspaces from the same directory.
+For local Vite files, use `livepage dev DIR --cache FILE`. Supply one mounted file, `s3://bucket/key` or `bos://bucket/key`. LivePage checks the checkout before it reuses the page. See [local and remote cache inputs](vite-workspaces.md#start-a-local-checkout-with-a-published-cache).
+
+For private edits against the default cache, run `livepage cache DIR` once and open a workspace.
 
 ```sh
 livepage cache ./shop
@@ -103,9 +105,9 @@ The cache defaults to `.livepage/cache`. The cache command prints the path and a
 
 LivePage detects Vite from the local installation, lockfile, index.html and a Vite configuration or standard dev script. Use `--vite` to force Vite or `--entry FILE` to choose a native entry. Repeat that choice on the serve command. The server checks the project for changes when it uses a cache directory. Use `cache DIR --refresh` after changing external inputs. The Vite preview uses the `/site/` prefix. Use a separate build for deployment.
 
-To store the cache elsewhere, use `cache DIR --outDir PATH`. To open one exact Vite revision without scanning the source, pass its `.lp` file to `serve DIR --cache FILE`. This opens a workspace by default. For a remote file use [local prefetch](vite-workspaces.md#prefetch-before-the-first-workspace). Use `dev DIR --vite` to work directly on a checkout.
+To store the cache elsewhere, use `cache DIR --outDir PATH`. To open one exact Vite revision without scanning the source, pass its `.lp` file to `serve DIR --cache FILE`. This opens a workspace by default. Omit `--workspace` whenever you specify `--cache`. For a remote file use [local prefetch](vite-workspaces.md#prefetch-before-the-first-workspace). Use `dev DIR --vite` to work directly on a checkout.
 
-In a Vite pool, an empty create request serves the prepared page with no development server. For an agent, use `{"editing":true}` on the [workspace request](api.md). This starts the project's installed Vite, warms up to 32 modules from the HTML entries and loads the development page on the first navigation. Changes that Vite can hot-update stay in that frame. Config edits or changes without an accepting module can still reload the app.
+In a Vite pool, an empty create request serves the prepared page with no development server. A new standalone JS or TS helper can save without a reload. LivePage checks syntax, module names, imports and Vite configuration. It uses Vite for uncertain cases such as file discovery by glob. For an agent, use `{"editing":true}` on the [workspace request](api.md). This starts the project's installed Vite, warms up to 32 modules from the HTML entries and loads the development page on the first navigation. Changes that Vite can hot-update stay in that frame. Config edits or changes without an accepting module can still reload the app.
 
 The pool creates one source layer on first use. Each worker gets a private tree. Files share disk blocks where the filesystem supports reflinks. Other filesystems copy the bytes. LivePage sends only changed files after startup. Compatible JavaScript, TypeScript and Vue reads can use a bounded memory cache. The on-disk tree remains complete for tools that read files directly. Custom loaders and file watchers take precedence.
 

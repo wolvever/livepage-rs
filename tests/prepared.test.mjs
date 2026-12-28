@@ -435,7 +435,7 @@ test('cache builds once outside the checkout and retains independent revisions',
   await assert.rejects(stat(join(app,'.livepage/cache')),{code:'ENOENT'});
   const text=execFileSync(bin,args,{...offline,encoding:'utf8'});
   assert.equal(text.split('\n')[0],first.path);
-  assert.ok(text.includes('livepage serve '+app+' --workspace --cache '+first.path));
+  assert.ok(text.includes('livepage serve '+app+' --cache '+first.path));
   const source=await readFile(file,'utf8');
   await writeFile(file,source.replace('Before','Edited'));
   const next=run(args);
@@ -958,4 +958,88 @@ test('cached previews keep large optional images out of the startup script',asyn
     const asset=js.match(/\/site\/assets\/optional-[\w-]+\.png/)[0];
     assert.deepEqual(Buffer.from(await (await fetch(new URL(asset,site))).arrayBuffer()),bytes);
   }finally{await worker.stop()}
+});
+
+test('a standalone helper saves without Node and leaves the mounted page alone',async t=>{
+  const {app}=await fixture(t);
+  await rm(join(app,'vite.config.mjs'));
+  const {path}=run(['cache',app]);
+  const child=spawn(bin,['serve',app,'--cache',path],{
+    env:{...env,PATH:'',LIVEPAGE_STORE:join(app,'.livepage-store')},stdio:['ignore','pipe','inherit']});
+  t.after(()=>child.kill());
+  const {workspace:w}=JSON.parse((await once(child.stdout,'data',{signal:AbortSignal.timeout(5000)}))[0]);
+  const browser=await chromium.launch({channel:'chrome'});
+  t.after(()=>browser.close());
+  const page=await browser.newPage();
+  await page.goto(w.previewUrl);
+  const inner=page.frameLocator('iframe[data-livepage]');
+  await inner.getByText('Before').waitFor({timeout:6000});
+  await inner.locator('body').evaluate(el=>el.dataset.check='mounted');
+  const {rpc}=await import('./http.mjs');
+  const result=await rpc(w,'editor/draft',{base:0,changes:{'src/helper.ts':'export const value = 6 * 7;'}});
+  assert.equal(result.savedRevision,1);
+  const view=await rpc(w,'preview',{waitMs:5000});
+  assert.equal(view.displayed,1);
+  assert.equal(await inner.locator('body').getAttribute('data-check'),'mounted');
+  const broken=await rpc(w,'editor/draft',{base:1,changes:{'src/other.ts':'export const bad = ;'}});
+  assert.equal(broken.savedRevision,1);
+});
+
+test('S3 and BOS imports use the configured client once and validate the local checkout',async t=>{
+  const {app,layer,mount,file}=await fixture(t);
+  const {path,digest}=run(['cache',app,'--outDir',layer]);
+  await mkdir(mount);
+  for(const [client,url,source] of [
+    ['aws','s3://my-bucket/a b.lp','s3://my-bucket/a b.lp'],
+    ['bcecmd','bos://my-bucket/a b.lp','bos:/my-bucket/a b.lp']
+  ]){
+    const dir=join(mount,client+'-cache');
+    await writeFile(join(mount,client),'#!/bin/sh\n[ "$2" = cp ] && [ "$3" = "$EXPECTED" ] && /bin/cp "$FILE" "$4"\n',{mode:0o755});
+    const opt={env:{...env,PATH:mount,EXPECTED:source,FILE:path,LIVEPAGE_CACHE_DIGEST:digest,LIVEPAGE_CACHE_DIR:dir},stdio:'pipe'};
+    const cmd=['cache',app,'--from',url];
+    assert.equal(run(cmd,opt).hit,false);
+    await rm(join(mount,client));
+    assert.equal(run(cmd,opt).hit,true);
+    assert.equal(run(['cache',app],opt).hit,true);
+    const server=await launch(app,['--cache',url],opt.env);
+    try{
+      const site=new URL('/site/',server.url);
+      const html=await (await fetch(site)).text();
+      const script=html.match(/src="([^"]+\.js)"/)[1];
+      assert.match(await (await fetch(new URL(script,site))).text(),/Before/);
+    }
+    finally{await server.stop()}
+    await writeFile(file,'document.body.textContent="edited locally"');
+    assert.throws(()=>run(['cache',app],opt));
+    await writeFile(file,'document.querySelector("h1").textContent="Before"');
+  }
+});
+
+test('large cached files revalidate across workspaces and change with the cache',async t=>{
+  const {app}=await fixture(t);
+  const {rpc}=await import('./http.mjs');
+  const open=async letter=>{
+    await writeFile(join(app,'vite.config.mjs'),`export default {plugins:[{
+      name:'bundle',generateBundle(){
+        this.emitFile({type:'asset',fileName:'large.txt',source:'${letter}'.repeat(70000)});
+      }
+    }]}`);
+    const {path}=run(['cache',app]);
+    const child=spawn(bin,['serve',app,'--cache',path],{
+      env:{...env,PATH:'',LIVEPAGE_STORE:join(app,'.livepage-store')},stdio:['ignore','pipe','inherit']});
+    t.after(()=>child.kill());
+    return JSON.parse((await once(child.stdout,'data',{signal:AbortSignal.timeout(10000)}))[0]);
+  };
+  const a=await open('a');
+  const get=(w,tag)=>fetch(w.url+'site/large.txt',{headers:tag?{'If-None-Match':tag}:{}});
+  const response=await get(a.workspace);
+  const tag=response.headers.get('etag');
+  assert(tag);
+  assert.equal(await response.text(),'a'.repeat(70000));
+  assert.equal((await get(await rpc(a,'workspaces',{}),tag)).status,304);
+  const b=await open('b');
+  const next=await get(b.workspace,tag);
+  assert.equal(next.status,200);
+  assert.notEqual(next.headers.get('etag'),tag);
+  assert.equal(await next.text(),'b'.repeat(70000));
 });

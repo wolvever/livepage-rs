@@ -1,5 +1,5 @@
-// A first page is an immutable production build. The first source change switches
-// to the live development server. Do not put /site/ URLs into a release archive.
+// Reuse the compiled preview until an edit needs the development server.
+// Do not put /site/ URLs into a release archive.
 pub mod binding;
 pub mod component;
 use crate::project::{Project, Site};
@@ -96,7 +96,7 @@ pub(crate) fn materialize(root: &Path, sources: &Site) -> Result<()> {
 }
 
 pub fn read(root: &Path, files: &Site) -> Option<Site> {
-    Project::cached_page(root, &crate::cache::directory(root).ok()?, files).map(|(_, site)| site)
+    Project::cached_page(root, &crate::cache::configured(root).ok()?, files).map(|(_, site)| site)
 }
 
 // Opt in by preparing the checkout. Never persist per-workspace edits or

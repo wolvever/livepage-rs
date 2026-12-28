@@ -31,9 +31,14 @@ function pod(){
   }
   return Object.keys(values).length?values:null;
 }
+const args=['serve',resolve(root),'--json'];
+if(!immediate)args.push('--pool');
+else if(!cacheFile)args.push('--workspace');
+if(cacheFile)args.push('--cache',pipe?'-':resolve(cacheFile));
+
 async function trial(){
   const start=now();
-  const child=spawn(bin,['serve',resolve(root),immediate?'--workspace':'--pool','--json',...(cacheFile?['--cache',pipe?'-':resolve(cacheFile)]:[])],{
+  const child=spawn(bin,args,{
     env:{...process.env,LIVEPAGE_BROWSER_WARM:inspect?'1':'0'},stdio:[pipe?'pipe':'ignore','pipe',profile?'pipe':'inherit']
   });
   const exit=once(child,profile?'close':'exit');
@@ -58,7 +63,7 @@ async function trial(){
       if(view.error||view.ok===false||view.revision!==0)throw Error(view.error??'inspection failed');
       sample.visible=elapsed(start);
     }
-    // The default new file exercises a graph membership change and full sync.
+    // A standalone source addition should commit without starting Vite.
     const save=now();
     const reply=await rpc(workspace,'editor/draft',{base:0,changes:changes??{['src/lp-storage-'+workspace.id+'.ts']:'export const example = 7 * 6;'}});
     if(reply.savedRevision!==1)throw Error('save failed');

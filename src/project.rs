@@ -62,7 +62,7 @@ pub enum ViteConfig {
 }
 
 enum Backend {
-    Prepared(Site),
+    Prepared(Arc<Site>),
     Document,
     Vite,
 }
@@ -545,7 +545,7 @@ impl Project {
         let (digest, site) = Self::cached_page(&self.root, dir, &self.checkout())
             .ok_or_else(|| anyhow::anyhow!("missing or stale page, run livepage cache --vite"))?;
         self.cache_digest = Some(digest);
-        self.site(Backend::Prepared(site))?;
+        self.site(Backend::Prepared(Arc::new(site)))?;
         self.freeze_vite()
     }
 
@@ -659,9 +659,11 @@ impl Project {
         let files = if let Backend::Prepared(site) = backend {
             site
         } else if self.cached_vite && self.frame.is_none() {
-            crate::prepared::read(&self.root, &self.checkout()).ok_or_else(|| {
-                anyhow::anyhow!("missing or stale page, run livepage cache --vite")
-            })?
+            Arc::new(
+                crate::prepared::read(&self.root, &self.checkout()).ok_or_else(|| {
+                    anyhow::anyhow!("missing or stale page, run livepage cache --vite")
+                })?,
+            )
         } else if let Some(dev) = &self.dev {
             let draft = &self.graph.draft;
             let changes = draft
@@ -680,20 +682,20 @@ impl Project {
                 if crate::limits::can_warm(&site) {
                     dev.warm(changes);
                 }
-                site
+                Arc::new(site)
             } else {
                 let host = self
                     .host
                     .as_deref()
                     .ok_or_else(|| anyhow::anyhow!("workspace closed"))?;
                 dev_port = Some(dev.sync(changes, Some(host))?);
-                docs
+                Arc::new(docs)
             }
         } else if vite {
             if self.imports_only {
                 *self = Self::open(self.root.clone(), self.graph.entry.clone())?;
             }
-            self.vite("./", ViteConfig::Project)?
+            Arc::new(self.vite("./", ViteConfig::Project)?)
         } else {
             let mut files = self.sources();
             files.retain(|p, _| {
@@ -709,12 +711,12 @@ impl Project {
                     .is_some_and(|s| !s.trim().is_empty()),
                 "empty HTML document"
             );
-            files
+            Arc::new(files)
         };
         let frame = Arc::new(Frame {
             tasks: self.tasks(),
             entry: self.graph.entry.to_owned(),
-            site: Some(Arc::new(files)),
+            site: Some(files),
             vite,
             root_route: vite && self.root_route(),
             dev_port,
@@ -938,9 +940,18 @@ impl Project {
             && let Some(page) = frame.site.as_deref()
             && let Some(next) = pending.patch(&self.tools, page, &self.graph.draft)
         {
-            let frame = self.site(Backend::Prepared(next))?;
+            let frame = self.site(Backend::Prepared(Arc::new(next)))?;
             self.pending = Some(pending);
             return Ok(frame);
+        }
+        if self.dev.is_none()
+            && let Some(layers) = &self.layers
+            && let Some(frame) = &self.frame
+            && frame.dev_port.is_none()
+            && let Some(site) = &frame.site
+            && crate::prepared::component::standalone(&self.graph.draft, &layers.files)
+        {
+            return self.site(Backend::Prepared(Arc::clone(site)));
         }
         self.claim_worker();
         if self.dev.is_some() {

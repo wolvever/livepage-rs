@@ -21,14 +21,15 @@ use std::{
 };
 
 const HELP: &str = "livepage dev [DIR...] [-d]    Watch and warm projects. -d runs in background
+    --cache FILE              Seed local Vite from a file, s3:// or bos://
     --vite                    Use local Vite development and hot updates
     --project [-- BIN ARGS]   Run the dev script or a local frontend tool
   cache [DIR]                 Build or reuse .livepage/cache
     --outDir DIR              Store the cache elsewhere
-    --from FILE               Import a Vite cache file or stdin (-)
-  serve [DIR] --workspace     Open the first workspace immediately
+    --from FILE               Import a Vite cache from a file, s3://, bos:// or stdin (-)
+  serve [DIR] --workspace     Open a workspace from the default cache
     --pool                    Start without assigning a workspace
-    --cache PATH              Use a cache file or directory
+    --cache PATH              Open a workspace from a cache directory, file, s3:// or bos://
   preview [CSS]               URL and revision, or inspect matching elements
     --expect TEXT             Wait for rendered text
     --sandbox                 Check the page inside the service
@@ -355,7 +356,8 @@ pub fn run(mut args: Vec<String>) -> Result<bool> {
                 daemon(&args, machine)?;
                 return Ok(true);
             }
-            let engine = if flag(&mut args, "--vite") {
+            let seed = option(&mut args, "--cache")?;
+            let engine = if flag(&mut args, "--vite") || seed.is_some() {
                 server::dev::Engine::Vite
             } else {
                 server::dev::Engine::Auto
@@ -372,6 +374,14 @@ pub fn run(mut args: Vec<String>) -> Result<bool> {
                 .iter()
                 .map(|arg| folder(arg))
                 .collect::<Result<Vec<_>>>()?;
+            if let Some(file) = seed {
+                ensure!(
+                    roots.len() == 1 && entry.is_none(),
+                    "use dev --cache with one Vite folder"
+                );
+                let dir = crate::cache::configured(&roots[0])?;
+                Project::import_cache(roots[0].clone(), &dir, &file)?;
+            }
             server::dev::run(roots, entry, port, engine, machine)?;
             return Ok(true);
         }
@@ -447,10 +457,13 @@ pub fn run(mut args: Vec<String>) -> Result<bool> {
             );
             let path = root(&args)?;
             crate::limits::monitor();
-            if let Some(file) = cache
-                .as_deref()
-                .filter(|p| *p == "-" || p.ends_with(".lp") || Path::new(p).is_file())
-            {
+            if let Some(file) = cache.as_deref().filter(|p| {
+                *p == "-"
+                    || p.ends_with(".lp")
+                    || p.contains("://")
+                    || p.starts_with("bos:/")
+                    || Path::new(p).is_file()
+            }) {
                 ensure!(entry.is_none(), "cache file already includes the entry");
                 server::pool(Project::unpack(path, file)?, start)?;
                 return Ok(true);
@@ -466,10 +479,7 @@ pub fn run(mut args: Vec<String>) -> Result<bool> {
             if shared {
                 let dir = match cache {
                     Some(dir) => PathBuf::from(dir),
-                    None => match env::var_os("LIVEPAGE_CACHE_DIR").filter(|v| !v.is_empty()) {
-                        Some(dir) => PathBuf::from(dir),
-                        None => crate::cache::directory(&path)?,
-                    },
+                    None => crate::cache::configured(&path)?,
                 };
                 ensure!(
                     !crate::volume::is_symlink(&dir),

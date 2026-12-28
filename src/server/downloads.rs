@@ -93,9 +93,20 @@ pub(super) async fn site_file(
         .and_then(|f| f.site.as_ref())
         .and_then(|site| pages::lookup(site, &name))
     {
-        // Compare the stored representation before decoding a binary asset.
-        // A port or URL can be reused by a different revision.
-        let tag = format!("\"{}\"", blake3::hash(data.as_bytes()).to_hex());
+        // The verified cache digest already covers every byte of every file.
+        // Avoid hashing large bundles on the HTTP thread for each new origin.
+        // A replaced asset must get a new validator even on the same port.
+        let hash = if data.len() >= 64 * 1024
+            && let Some(template) = &app.template
+            && let Some(digest) = template.digest
+            && let Some(initial) = &template.initial.site
+            && pages::lookup(initial, &name).is_some_and(|original| Arc::ptr_eq(original, data))
+        {
+            blake3::keyed_hash(&digest, name.as_bytes())
+        } else {
+            blake3::hash(data.as_bytes())
+        };
+        let tag = format!("\"{}\"", hash.to_hex());
         let cache = [
             (header::ETAG, tag.as_str()),
             (header::CACHE_CONTROL, "private, no-cache"),

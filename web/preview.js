@@ -1,6 +1,6 @@
 // Create one slot per editor. Give it only preview URLs, never owner tokens.
 // The frame must stay mounted in its final container or Chrome navigates again.
-export function previewSlot(container) {
+export function previewSlot(container, initialUrl) {
   let current, spare;
   const view = container.ownerDocument.defaultView;
   function cancelPending() {
@@ -28,6 +28,7 @@ export function previewSlot(container) {
     discard(spare);
     const frame = container.ownerDocument.createElement('iframe');
     frame.inert = true;
+    frame.fetchPriority = 'high';
     frame.title = 'Live preview';
     frame.referrerPolicy = 'no-referrer';
     // A transparent cross-site frame may receive only one animation frame
@@ -48,10 +49,12 @@ export function previewSlot(container) {
     container.insertBefore(cover, current?.frame ?? null);
     return loaded;
   }
+  if (initialUrl != null) warm(initialUrl);
   return {
     warm,
     get pending() { return spare?.frame; },
-    open(value) {
+    open(value = spare?.src ?? current?.src) {
+      if (value == null) throw Error('Expected a preview URL');
       const src = url(value);
       warm(src);
       if (current?.src === src) return current.frame;

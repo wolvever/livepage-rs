@@ -37,13 +37,13 @@ Use `livepage -C DIR COMMAND --json` to select a checkout and get structured out
 
 | Command | Purpose |
 | --- | --- |
-| `dev [DIR...] [-d] [--entry FILE] [--port N] [--vite]` | Watch and warm each project. Use `-d` for background work |
+| `dev [DIR...] [-d] [--entry FILE] [--port N] [--vite] [--cache FILE]` | Watch and warm each project. Use `--cache` with one Vite checkout. Use `-d` for background work |
 | `preview [CSS]` | Status or a DOM check. Use `--expect TEXT`, `--sandbox`, `--steps JSON`, `--viewer ID`, `--route PATH`, `--wait MS` or `--screenshot FILE.png`. Use `--connect` or `--disconnect ID` for tab pairing and `--dist DIR [--port N]` for a static server |
 | `lint [FILE or DIR]` | Check saved files. See [rule filters](inspection.md#check-source-code) |
 | `build [DIR]` | Write `dist/`, `--outDir DIR` or `--zip FILE`. See [build options](cli.md#files-zips-and-vite) |
 | `stop [DIR]` | Close one dev session |
-| `cache [DIR] [--outDir DIR] [--refresh]` | [Build the project cache](vite-workspaces.md#create-a-reusable-cache). Use `--from FILE` or `--from -` to import a Vite cache. |
-| `serve [DIR] [--entry FILE]` | Serve the checkout. Use `--workspace` for the first workspace, `--pool` for an unassigned pool or `--cache PATH` to select a cache. |
+| `cache [DIR] [--outDir DIR] [--refresh]` | [Build the project cache](vite-workspaces.md#create-a-reusable-cache). Import a Vite cache with `--from FILE`, `--from s3://bucket/key`, `--from bos://bucket/key` or `--from -`. |
+| `serve [DIR] [--entry FILE]` | Serve the checkout. Use `--workspace` for the first workspace, `--pool` for an unassigned pool or `--cache PATH` to select a cache and open the first workspace. |
 | `mcp [--source]` | Stdio tools. Optional remote source access |
 
 ## HTTP and WebSocket routes

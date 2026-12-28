@@ -103,9 +103,50 @@ fn store(dir: &Path, digest: blake3::Hash, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+// CLI only. The configured storage client owns authentication and endpoints.
+// Never pass object names to a shell or mix progress output into CLI JSON.
+fn download(path: &str, target: &Path) -> Result<()> {
+    use std::process::{Command, Stdio};
+    let (client, scheme, key) = if let Some(key) = path.strip_prefix("s3://") {
+        ("aws", "s3", key)
+    } else if let Some(key) = path.strip_prefix("bos:/") {
+        ("bcecmd", "bos", key.strip_prefix('/').unwrap_or(key))
+    } else {
+        anyhow::bail!("use s3://bucket/key, bos://bucket/key or a mounted file");
+    };
+    ensure!(
+        key.contains('/')
+            && !key.contains(['*', '?', '#', '\\', '\n', '\r'])
+            && key.split('/').all(|s| !matches!(s, "" | "." | "..")),
+        "expected one bucket and cache object"
+    );
+    let address = if scheme == "bos" {
+        format!("bos:/{key}")
+    } else {
+        path.to_owned()
+    };
+    let status = Command::new(client)
+        .args([scheme, "cp", &address])
+        .arg(target)
+        .env_remove("LIVEPAGE_TOKEN")
+        .env_remove("LIVEPAGE_URL")
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(std::io::stderr()))
+        .status()
+        .with_context(|| format!("start {client} to download the cache"))?;
+    ensure!(status.success(), "{client} could not download the cache");
+    Ok(())
+}
+
 fn fetch(path: &str, pin: Option<blake3::Hash>) -> Result<([u8; 32], Vec<u8>)> {
     if path == "-" {
         return read(std::io::stdin().lock(), pin);
+    }
+    if path.contains("://") || path.starts_with("bos:/") {
+        let temp = tempfile::tempdir()?;
+        let target = temp.path().join("download.lp");
+        download(path, &target)?;
+        return read(fs::open(&target)?, pin);
     }
     read(
         fs::open(Path::new(path)).with_context(|| format!("open cache {path}"))?,
@@ -228,17 +269,33 @@ impl Project {
 
     pub fn import_cache(root: PathBuf, dir: &Path, path: &str) -> Result<serde_json::Value> {
         let pin = pin()?;
-        if path != "-"
-            && let Some(digest) = pin
-            && let Some(bytes) = cached(dir, digest)
-        {
-            Self::decode(root, *digest.as_bytes(), parse(&bytes)?)?;
-            return Ok(CacheResult::Reused.report(dir, digest, bytes.len()));
+        let hit = pin
+            .filter(|_| path != "-")
+            .and_then(|digest| cached(dir, digest).map(|bytes| (digest, bytes)));
+        let (digest, bytes, state) = if let Some((digest, bytes)) = hit {
+            (digest, bytes, CacheResult::Reused)
+        } else {
+            let (expected, bytes) = fetch(path, pin)?;
+            (
+                blake3::Hash::from_bytes(expected),
+                bytes,
+                CacheResult::Created,
+            )
+        };
+        let project = Self::decode(root, *digest.as_bytes(), parse(&bytes)?)?;
+        let result = match state {
+            CacheResult::Reused => state.report(dir, digest, bytes.len()),
+            CacheResult::Created => install(dir, digest, &bytes)?,
+        };
+        // Key the reference by the downloaded sources. The dev server keys
+        // its lookup by the actual checkout, so local edits always win.
+        if let Some(id) = crate::prepared::key(&project.root, &project.checkout()) {
+            let index = dir.join(format!(".{id}.ref"));
+            if reference(&index) != Some(digest) {
+                fs::publish(&index, &[digest.as_bytes()], fs::Publish::Cache)?;
+            }
         }
-        let (expected, bytes) = fetch(path, pin)?;
-        Self::decode(root, expected, parse(&bytes)?)?;
-        let digest = blake3::Hash::from_bytes(expected);
-        install(dir, digest, &bytes)
+        Ok(result)
     }
 
     pub fn unpack(root: PathBuf, path: &str) -> Result<Self> {
@@ -299,7 +356,7 @@ impl Project {
         let mut project = Self::from_parts(root, graph, pack.inputs, pack.assets);
         project.objects = Arc::new(objects::Objects::new(pack.objects)?);
         project.cache_digest = Some(expected);
-        project.site(Backend::Prepared(pack.page))?;
+        project.site(Backend::Prepared(Arc::new(pack.page)))?;
         Ok(project)
     }
 }

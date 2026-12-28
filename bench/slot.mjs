@@ -9,24 +9,25 @@ export async function editor(page){
     res.setHeader('Content-Type','text/html');
     res.end(`<!doctype html><style>body{position:fixed;inset:0;margin:0}</style><body>
       <script type="module">${source}
-      window.slot=previewSlot(document.body)</script>`);
+      window.loadPreview=url=>{window.slot=previewSlot(document.body,url);return slot.warm(url)}</script>`);
   });
   server.listen(0,'::1');
   try{
     await once(server,'listening');
     await page.goto('http://[::1]:'+server.address().port);
-    await page.waitForFunction(()=>window.slot!=null);
+    await page.waitForFunction(()=>window.loadPreview!=null);
   }finally{server.close()}
   return {
     async warm(url){
-      await page.evaluate(url=>slot.warm(url),url);
+      await page.evaluate(url=>loadPreview(url),url);
       const frame=page.mainFrame().childFrames()[0];
       if(!frame)throw Error('preview failed to load');
       return frame;
     },
     async open(url){
       await page.evaluate(url=>{
-        const el=slot.open(url);
+        const el=slot.open();
+        if(el.src!==url)throw Error('unexpected preview URL');
         if(el.inert||el.getBoundingClientRect().width===0||getComputedStyle(el).opacity!=='1')
           throw Error('preview is not visible');
       },url);

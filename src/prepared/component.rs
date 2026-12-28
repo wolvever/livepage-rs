@@ -27,6 +27,95 @@ fn parse(source: &str) -> Option<Module> {
     errors.is_empty().then_some(module)
 }
 
+// A new, unreferenced helper has no render work. Keep Vite responsible for
+// discovery (including glob imports), shadowed modules and custom transforms.
+pub(crate) fn standalone(draft: &Draft, base: &Site) -> bool {
+    if draft.is_open() {
+        return false;
+    }
+    let mut additions = Vec::new();
+    for path in draft.local_names() {
+        let Some((stem, "js" | "ts")) = path.rsplit_once('.') else {
+            return false;
+        };
+        if base.contains_key(path) || !stem.starts_with("src/") || additions.len() >= 8 {
+            return false;
+        }
+        let leaf = stem.rsplit('/').next().unwrap_or_default();
+        if leaf == "index" || leaf.contains('.') || leaf.is_empty() {
+            return false;
+        }
+        let Some(source) = draft.text(path) else {
+            return false;
+        };
+        // Strings and templates can introduce CSS candidates or imports.
+        if source.len() > 32768
+            || source.contains(['\'', '"', '`', '\\'])
+            || source.contains("import")
+            || source.contains("require")
+            || !parse(&source).is_some_and(|module| {
+                module.body.iter().all(|item| {
+                    matches!(item, ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(export))
+                    if matches!(export.decl, Decl::Fn(_) | Decl::Var(_)))
+                })
+            })
+        {
+            return false;
+        }
+        additions.push(leaf);
+    }
+    !additions.is_empty()
+        && base.iter().all(|(name, text)| {
+            if name.starts_with("vite.config.") {
+                // Only the standard transforms with static imports are known here.
+                if text.contains("require")
+                    || text.contains("import(")
+                    || text.contains("...")
+                    || text.contains("resolveId")
+                    || text.contains("configureServer")
+                    || text.contains("transform")
+                    || text.contains("load(")
+                    || text.contains("read")
+                {
+                    return false;
+                }
+                if !parse(text).is_some_and(|config| {
+                    config.body.iter().all(|item| match item {
+                        ModuleItem::ModuleDecl(ModuleDecl::Import(import)) => matches!(
+                            import.src.value.as_str(),
+                            Some(
+                                "vite"
+                                    | "path"
+                                    | "node:path"
+                                    | "@vitejs/plugin-react"
+                                    | "@vitejs/plugin-vue"
+                                    | "vite-plugin-svgr"
+                                    | "@tailwindcss/vite"
+                            )
+                        ),
+                        ModuleItem::ModuleDecl(ModuleDecl::ExportDefaultExpr(_)) => true,
+                        _ => false,
+                    })
+                }) {
+                    return false;
+                }
+            }
+            if !livepage_rs::valid_name(name) && !name.ends_with(".mts") && !name.ends_with(".cjs")
+            {
+                return true;
+            }
+            !text.contains("import.meta")
+                && !text.contains("require.context")
+                && !text
+                    .split("import")
+                    .skip(1)
+                    .any(|rest| rest.trim_start().starts_with(['(', '.', '/']))
+                && !additions
+                    .iter()
+                    .any(|leaf| name.contains(leaf) || text.contains(leaf))
+        })
+}
+
 // Inlining a helper with module-level effects could create a second singleton.
 // Only instantiate declarations. Leave full module semantics to Vite.
 fn functions(source: &str) -> Option<Vec<String>> {
@@ -273,7 +362,30 @@ return exports.default}}}};"#
 
 #[cfg(test)]
 mod tests {
-    use super::functions;
+    use super::{Draft, Site, functions, standalone};
+
+    #[test]
+    fn helper_must_be_independent_of_module_discovery() {
+        let mut draft = Draft::default();
+        let edit = serde_json::json!({"base":0,"changes":{"src/util.ts":"export const n = 42"}});
+        draft.apply(&serde_json::from_value(edit).unwrap()).unwrap();
+        let base =
+            |name: &str, text: &str| Site::from([(name.to_owned(), text.to_string().into())]);
+        assert!(standalone(&draft, &base("src/app.ts", "export const x=0")));
+        for (path, text) in [
+            ("src/util.jsx", ""),
+            ("src/app.ts", "import './util'"),
+            ("src/app.ts", "import.meta.glob('./*.ts')"),
+            ("src/app.ts", "import  (name)"),
+            (
+                "vite.config.ts",
+                "import files from 'auto-routes'; export default files()",
+            ),
+        ] {
+            assert!(!standalone(&draft, &base(path, text)), "{path}: {text}");
+        }
+    }
+
     #[test]
     fn only_inline_named_function_exports() {
         assert_eq!(

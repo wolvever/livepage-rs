@@ -36,6 +36,29 @@ The cache lives in `./shop/.livepage/cache/`. Use `LIVEPAGE_CACHE_DIR` for both 
 
 The cache holds the source, assets and compiled first page. The directory index maps inputs to an immutable file. Repeated commands validate the project and reuse unchanged output without starting Node. Inputs include source, entry, lockfile, dependency path, Vite version, LivePage adapter, `NODE_ENV` and `VITE_*`. Use `cache ./shop --refresh` when other build inputs change. To skip scanning the project and use an exact revision, pass the file from `path` to `serve ./shop --cache FILE`.
 
+### Start a local checkout with a published cache
+
+Choose the command based on where edits should go. The same cache reference works in each mode.
+
+| Command | Source of truth | Completed edits |
+| --- | --- | --- |
+| `livepage dev ./shop --cache FILE` | Local Vite checkout. Reuse the compiled page on a source match. | Local files |
+| `livepage serve ./shop --cache FILE` | Source in the Vite cache. Skip the checkout scan. | Private workspace journal |
+| `livepage serve ./shop --workspace` | Current checkout with its default cache | Private workspace journal |
+
+With `--cache`, omit `--workspace`. Add `--pool` to `serve` only if the host wants to allocate workspaces later. Use `dev` for direct file edits.
+
+```sh
+# Pick one source for the cache. The NFS path must be mounted.
+livepage dev ./shop --cache /mnt/nfs/shop.lp
+livepage dev ./shop --cache s3://templates/shop.lp
+livepage dev ./shop --cache bos://templates/shop.lp
+```
+
+Both object schemes select one file. LivePage runs [AWS CLI](https://docs.aws.amazon.com/cli/latest/reference/s3/cp.html) or [Baidu BCE CLI](https://bce-cdn.bj.bcebos.com/doc/pdf/BOS.zh.pdf#page=929) with the configured account and endpoint. It passes `bos://bucket/key` to `bcecmd` as `bos:/bucket/key`. Keep credentials in the client configuration. A download uses temporary disk space. Set `TMPDIR` to local storage.
+
+For `dev`, use one directory with installed dependencies. A source change invalidates the cached page and the project runs through its installed Vite. An incompatible lockfile, environment or Vite version fails the import. The cache never replaces the checkout. To work without the published cache, run `livepage dev ./shop`.
+
 ### Where the files go
 
 | Data | Location and lifetime |
@@ -60,10 +83,10 @@ mkdir -p "$LIVEPAGE_STORE" "$TMPDIR"
 export LIVEPAGE_CACHE_DIR=/scratch/templates
 export LIVEPAGE_CACHE_DIGEST="$DIGEST"
 livepage cache /app --from /templates/shop.lp
-livepage serve /app --workspace --cache /templates/shop.lp
+livepage serve /app --cache /templates/shop.lp
 ```
 
-Read `workspace.previewUrl` from the first JSON line and keep all credentials private. Use `--pool` in place of `--workspace` for a pool without an assigned workspace.
+Read `workspace.previewUrl` from the first JSON line and keep all credentials private. Add `--pool` for a pool without an assigned workspace.
 
 Both commands check the local file first. With the digest set and a valid local copy, the mounted file can be offline. Without a digest the cache command must read the source to identify it. For a stream, use `livepage cache /app --from -` and then serve `"$LIVEPAGE_CACHE_DIR/$DIGEST.lp"`. Stdin is always consumed. Prefetch checks the cache file, local Vite environment and available lockfiles before publishing. An explicit cache write failure returns an error. If you use detached public objects, keep their directory available for later reads.
 
@@ -82,8 +105,8 @@ Include the same installed dependencies and lockfile in the sandbox image under 
 export TMPDIR=/scratch
 export LIVEPAGE_STORE=/data/workspaces
 export LIVEPAGE_CACHE_DIGEST="$DIGEST"
-aws s3 cp "s3://templates/shop/$REVISION.lp" - |
-  livepage serve /app --pool --cache - --json
+export LIVEPAGE_CACHE_DIR=/scratch/livepage
+livepage serve /app --cache "s3://templates/shop/$REVISION.lp"
 ```
 
 Use a configured S3 client for MinIO, RustFS or Ceph RGW. Credentials and endpoints stay with that client. The same input works from a mounted file on NFS, CephFS or GlusterFS.
@@ -92,14 +115,14 @@ Use a configured S3 client for MinIO, RustFS or Ceph RGW. Credentials and endpoi
 livepage serve /app --pool --cache /templates/shop.lp --json
 ```
 
-For repeated starts from a mounted file, set `LIVEPAGE_CACHE_DIR` to a private directory on node-local storage. Set `LIVEPAGE_CACHE_DIGEST` to the expected revision from the deployment manifest. For example, a pod can run this command.
+For repeated starts from a mount or object store, set `LIVEPAGE_CACHE_DIR` to a private directory on node-local storage. Set `LIVEPAGE_CACHE_DIGEST` to the expected revision from the deployment manifest. For example, a pod can run this command.
 
 ```sh
 LIVEPAGE_CACHE_DIR=/scratch/livepage LIVEPAGE_CACHE_DIGEST="$DIGEST" \
   livepage serve /app --pool --cache /templates/shop.lp --json
 ```
 
-On a hit the reader verifies the local checksum and pinned digest before opening the pool. A miss or damaged entry triggers a read of the mounted file. A successful read replaces the cache file atomically. Each digest occupies one `<digest>.lp` file. The host can delete old revisions to bound disk use. Use a separate directory for the remote source and the local cache. A cache write failure leaves the verified in-memory page usable. A stream on stdin always consumes the supplied object. To reuse a download from S3, mount the object or stage the pinned file locally before launch.
+On a hit the reader verifies the local checksum and pinned digest before opening the pool. A miss or damaged entry triggers a fresh read from the configured source. A successful read replaces the cache file atomically. Each digest occupies one `<digest>.lp` file. The host can delete old revisions to bound disk use. Use a separate directory for the remote source and the local cache. A cache write failure leaves the verified in-memory page usable. A stream on stdin always consumes the supplied object. For a pinned local hit, LivePage skips the storage client and mount entirely.
 
 The reader makes one sequential pass over the object. It checks the format, checksum, Vite package metadata, environment and available local lockfiles, then constructs the source graph in memory. It does not traverse the builder checkout. The 192 MiB encoded size limit applies before parsing. Allow extra space during decoding. The image owner must ensure the installed packages match the lockfile. A cache file omits dependencies and workspace history. The host still needs Node for Vite editing and builds.
 

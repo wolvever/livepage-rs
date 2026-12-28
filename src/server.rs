@@ -53,6 +53,7 @@ struct Status {
 
 type Probe = (Value, tokio::sync::oneshot::Sender<Value>);
 struct Template {
+    digest: Option<[u8; 32]>,
     document: Bytes,
     wire: std::sync::OnceLock<Bytes>,
     initial: Arc<Frame>,
@@ -619,6 +620,12 @@ pub(crate) fn update(
     runtime: Option<&str>,
 ) -> String {
     if let Some(site) = &frame.site {
+        if prev
+            .and_then(|f| f.site.as_ref())
+            .is_some_and(|old| Arc::ptr_eq(old, site))
+        {
+            return json!({"revision":frame.revision,"site":entry,"unchanged":true}).to_string();
+        }
         let scripts = prev.and_then(|f| f.site.as_ref()).is_some_and(|old| {
             old.iter().chain(site.iter()).any(|(p, _)| {
                 (p.ends_with(".js") || p.ends_with(".mjs")) && old.get(p) != site.get(p)
@@ -1409,6 +1416,7 @@ pub fn pool(template: Project, start: Start) -> Result<()> {
         .as_ref()
         .ok_or_else(|| anyhow!("missing cached page"))?;
     let payload = Arc::new(Template {
+        digest: template.cache_digest,
         document: inline_document(frame).unwrap_or_else(|| Bytes::from_static(HTML.as_bytes())),
         // The inline viewer already has this data. Serialize the fallback
         // only when a browser actually asks for it.

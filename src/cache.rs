@@ -13,6 +13,19 @@ use std::{
 use tempfile::NamedTempFile;
 
 const LIMIT: usize = 32 << 20;
+
+pub fn configured(root: &Path) -> Result<PathBuf> {
+    if let Some(dir) = std::env::var_os("LIVEPAGE_CACHE_DIR").filter(|v| !v.is_empty()) {
+        let dir = std::path::absolute(dir)?;
+        ensure!(
+            !crate::volume::is_symlink(&dir),
+            "symlinked cache directory"
+        );
+        return Ok(dir);
+    }
+    directory(root)
+}
+
 pub fn directory(root: &Path) -> Result<PathBuf> {
     let state = root.join(".livepage");
     ensure!(

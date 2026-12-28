@@ -272,6 +272,7 @@ if(viewer){
 // Update text and attributes in place when scripts and the page structure are unchanged.
 let site=document.querySelector('iframe[data-livepage]'), lastHTML;
 async function showSite(frame){
+  if(frame.unchanged)return;
   if(!site){
     site=document.createElement('iframe');
     site.dataset.livepage='';
