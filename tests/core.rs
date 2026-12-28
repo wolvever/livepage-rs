@@ -277,3 +277,29 @@ fn literal_child_expressions_are_not_class_names() -> anyhow::Result<()> {
     assert_ne!(plain, tokens("const page=<Widget>{'flex'}</Widget>")?);
     Ok(())
 }
+
+#[test]
+fn cached_sources_keep_their_allocations_and_draft_limits() -> anyhow::Result<()> {
+    use std::sync::Arc;
+    let source = Arc::new("export default 42".to_owned());
+    let load = |name: &str, text| Draft::from_sources([(name.to_owned(), text)].into());
+    let mut draft = load("main.ts", Arc::clone(&source))?;
+    assert_eq!(draft.revision, 0);
+    assert!(Arc::ptr_eq(&source, &draft.shared_text("main.ts").unwrap()));
+    assert!(load("../main.ts", Arc::clone(&source)).is_err());
+    assert!(load("main.ts", Arc::new("x".repeat(livepage_rs::MAX_BYTES + 1))).is_err());
+    assert!(
+        Draft::from_sources(
+            (0..=livepage_rs::MAX_FILES)
+                .map(|i| (format!("{i}.ts"), Arc::clone(&source)))
+                .collect()
+        )
+        .is_err()
+    );
+    draft.apply(&serde_json::from_str(
+        r#"{"base":0,"changes":{"main.ts":{"append":"!"}}}"#,
+    )?)?;
+    assert_eq!(source.as_str(), "export default 42");
+    assert_eq!(draft.text("main.ts").unwrap(), "export default 42!");
+    Ok(())
+}

@@ -73,6 +73,8 @@ async function display(frame){
     download.href = '/download/' + encodeURIComponent(viewer) + '/' + frame.revision;
   }
   if(!error)mounted=frame.revision;
+  if(!error&&frame.vite&&!frame.hmr&&parent!==window&&frame.revision===0)
+    parent.postMessage('livepage:ready','*');
   publish();
   return JSON.stringify({revision:frame.revision, error, heading});
 }
@@ -309,9 +311,24 @@ async function showSite(frame){
     const loading=!lastHTML&&site.hasAttribute('src');
     site.dataset.path=url;
     await new Promise(resolve=>{
-      site.onload=resolve;
+      let pending;
+      const done=()=>{
+        cancelAnimationFrame(pending);
+        site.onload=null;
+        resolve();
+      };
+      site.onload=done;
       if(loading){
-        if(site.contentDocument?.readyState==='complete'&&site.contentDocument.URL!=='about:blank')resolve();
+        // Module scripts run before DOMContentLoaded. A slow image must
+        // not hold the first receipt and the edits queued behind it.
+        const ready=()=>{
+          const doc=site.contentDocument;
+          if(!doc)return; // A cross-origin navigation still fires load.
+          if(doc.URL!=='about:blank'&&(doc.readyState==='complete'||
+            doc.defaultView.performance.getEntriesByType('navigation')[0]?.domContentLoadedEventEnd))done();
+          else if(frame.vite&&!frame.hmr)pending=requestAnimationFrame(ready);
+        };
+        ready();
         return;
       }
       if(frame.document)site.srcdoc=frame.document;

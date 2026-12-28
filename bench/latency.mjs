@@ -19,8 +19,8 @@ const ms=t=>+(now()-t).toFixed(1);
 const percentile=(list,p)=>[...list].sort((a,b)=>a-b)[Math.ceil(p*list.length)-1];
 const bin=process.env.LIVEPAGE_BIN??resolve(process.env.CARGO_TARGET_DIR??'target','release/livepage');
 
-export async function visible(page,label,timeout=12000){
-  const result=await page.evaluate(async ([text,timeout])=>{
+export async function visible(page,label,timeout=12000,profile=false){
+  const result=await page.evaluate(async ([text,timeout,profile])=>{
     const deadline=performance.now()+timeout;
     const frame=()=>new Promise(resolve=>requestAnimationFrame(resolve));
     const matches=()=>{
@@ -31,11 +31,30 @@ export async function visible(page,label,timeout=12000){
       await frame();
       if(!matches())continue;
       await frame();
-      if(matches())return true;
+      if(!matches())continue;
+      if(!profile)return true;
+      // Use one time origin even when the app runs in a nested document.
+      const end=performance.now();
+      const app=(document.querySelector('iframe[data-livepage]')?.contentWindow??window).performance;
+      const offset=app.timeOrigin-performance.timeOrigin;
+      const nav=app.getEntriesByType('navigation')[0];
+      const resources=app.getEntriesByType('resource');
+      const scripts=resources.filter(r=>r.initiatorType==='script');
+      const at=t=>t?+(offset+t).toFixed(1):null;
+      return {
+        response:+performance.getEntriesByType('navigation')[0].responseEnd.toFixed(1),
+        appStart:+offset.toFixed(1),appResponse:at(nav?.responseEnd),
+        lastScript:at(Math.max(0,...scripts.map(r=>r.responseEnd))),
+        dom:at(nav?.domContentLoadedEventEnd),
+        paint:at(app.getEntriesByName('first-contentful-paint')[0]?.startTime),
+        verified:+end.toFixed(1),requests:resources.length,
+        bytes:resources.reduce((total,r)=>total+r.transferSize,0)
+      };
     }while(performance.now()<deadline);
     return false;
-  },[label,timeout]);
+  },[label,timeout,profile]);
   if(!result)throw Error('Expected visible text was absent after paint');
+  if(profile)return result;
 }
 
 export function account(...pids){
@@ -223,18 +242,21 @@ export async function measure({app,name,sha,mode,args=[],file,label,sourceRoot=a
         const t=now();
         const proc=spawn(bin,serve,{cwd:app,env:fresh,stdio:['ignore','pipe','pipe'],detached:true});
         const done=once(proc,'exit');
-        const io=[];
+        const io=[],stages={};
         createInterface({input:proc.stderr}).on('line',line=>{
           if(line.startsWith('livepage-io '))io.push(JSON.parse(line.slice(12)));
+          const match=/^livepage ([a-z0-9-]+) ([0-9.]+) ms$/.exec(line);
+          if(match)stages[match[1]]=Number(match[2]);
         });
         try{
           const [line]=await Promise.race([once(createInterface({input:proc.stdout}),'line',{signal:AbortSignal.timeout(30000)}),
             done.then(()=>{throw Error('restart exited')})]);
           const w=JSON.parse(line).workspace;
           if(!w?.previewUrl)throw Error('restart failed');
-          const row={launch:ms(t)};
+          const row={launch:ms(t),stages};
           await page.goto(w.previewUrl,{waitUntil:'domcontentloaded',timeout:20000});
-          await visible(page,label);
+          row.dom=ms(t);
+          row.browser=await visible(page,label,12000,true);
           row.visible=ms(t);
           const {changes,next}=change({file,label,name,source,logic,expression},count+i+1);
           const edit=now();
@@ -243,6 +265,10 @@ export async function measure({app,name,sha,mode,args=[],file,label,sourceRoot=a
           row.save=ms(edit);
           await visible(page,next);
           row.edit=ms(edit);
+          // This game fetches audio after it renders. Drain those requests
+          // outside the timer before stopping the server backing the tab.
+          if(name==='doublespeakgames/adarkroom')
+            await page.waitForLoadState('networkidle',{timeout:5000});
           if(errors.length)throw Error(errors[0]);
           if(storage.LIVEPAGE_NFS_ROOT&&(!io.some(x=>x.stage==='edit')||io.some(x=>x.serialNs!==0)))
             throw Error('expected a cached startup and local save');

@@ -31,7 +31,7 @@ This mode runs the native and Vite pool cases. Use the normal matrix for project
 
 Use `--logic` to add a helper module and compute the new label through a real import in supported components. The plain JS case uses an expression. HTML checks change visible content.
 
-Add `--preload` to test an [editor preview](api.md#preload-an-embedded-preview) under the managed Chrome settings. In this mode `start` ends when the pending frame has loaded and contains the expected text. `open` measures activation through the two-frame check. `total` starts at workspace allocation and includes both intervals. Compare the default navigation clock to `total` when no preload time is available. Report `open` only for an editor that has already warmed the preview.
+Add `--preload` to test an [editor preview](api.md#preload-an-embedded-preview) under the managed Chrome settings. In this mode `start` ends when the pending frame signals readiness and contains the expected text. `open` measures activation through the two-frame check. `total` starts at workspace allocation and includes both intervals. Compare the default navigation clock to `total` when no preload time is available. Report `open` only for an editor that has already warmed the preview.
 
 Add `--fresh-context` to measure disposable browser sessions. The benchmark closes the previous page and its storage, keeps Chrome running and includes creation of the next context in each measured startup. Combine it with `--preload` to include editor initialization. Use the default persistent context for an existing user tab.
 
@@ -49,6 +49,20 @@ node bench/matrix.mjs "$CORPUS" antfu/vitesse-lite --deps "$DEPS" --mode latency
 ```
 
 A project server can answer HTTP 503 while it initializes. The test retries up to eight times and includes that delay. If a source edit times out on a project that does not refresh, the runner tries a reload and counts `reloads`. Check `status` as well as `verified`. A visible edit can coexist with a runtime error. Project scripts need their full installation, including workspace links and any generated clients. Excalidraw uses the full install in `$DEPS/excalidraw/excalidraw-workspace`.
+
+### Trace the first page and edit
+
+On the cached NFS run, each entry in `restarts` records elapsed milliseconds from process launch through `launch`, `dom` and `visible`. The `browser` fields start at viewer navigation. For an embedded app, the probe converts frame timestamps to the viewer clock. A missing paint or DOM event has a null time. Resource counts and transfer bytes cover available resource timing entries in the app. They exclude the HTML navigation. The two-frame text check still decides success. In `stages`, `edit-save` includes the journal timers. `journal-sync` measures SQLite commit including FULL sync.
+
+### Grow a React starter
+
+Use a separate disposable checkout per size. The [fixture](../bench/growth.mjs) expects a TSX page with an h3 heading. It adds direct imports and appends their checksum to the heading. The count excludes the existing page that it edits. For example, to add 100 modules from the LivePage repo, run
+
+```sh
+node --input-type=module -e 'import {grow} from "./bench/growth.mjs"; console.log(grow(process.argv[1],Number(process.argv[2])))' "$APP/src/pages/SamplePage.tsx" 100
+```
+
+Append the printed suffix to the original heading in the Chrome check. Repeat with 0, 20 and 500 on clean copies. Start each tool from the same input and verify both the live preview and the static output before counting a result. Record cache preparation, first production build and output reuse separately.
 
 ## Compare storage inside one pod
 

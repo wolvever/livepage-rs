@@ -52,3 +52,20 @@ test('NFS staging charges one source archive and edits stay local',async t=>{
   writeFileSync(join(dest,'app.js'),'edit');
   assert.equal(readFileSync(join(source,'app.js'),'utf8'),'original');
 });
+
+test('the growth fixture adds only the requested modules and uses each in its checksum',async t=>{
+  const {grow}=await import('../bench/growth.mjs');
+  const root=mkdtempSync(join(tmpdir(),'lp-growth-'));
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const file=join(root,'Page.tsx'),source='export default ()=><h3>Starter</h3>';
+  writeFileSync(file,source);
+  assert.equal(grow(file,0),'');
+  assert.equal(readFileSync(file,'utf8'),source);
+  assert.equal(grow(file,500),' · checksum 125250');
+  assert.equal(inventory(root,false).files,501);
+  const text=readFileSync(file,'utf8');
+  for(let i=1;i<=500;i++){
+    assert.ok(text.includes(`import item${i} from "./growth/item${i}";`));
+    assert.ok(text.includes(`item${i}(input)`));
+  }
+});

@@ -277,11 +277,8 @@ impl Drop for Tab {
 }
 impl Tab {
     fn open(exe: &std::path::Path) -> Result<Self> {
-        let reserve = if exe.ends_with("chrome-headless-shell") {
-            96
-        } else {
-            224
-        };
+        let shell = exe.ends_with("chrome-headless-shell");
+        let reserve = if shell { 96 } else { 224 };
         ensure!(
             crate::limits::available_mib() >= crate::limits::browser_budget(reserve),
             "insufficient memory for Chrome"
@@ -331,12 +328,14 @@ impl Tab {
                 "--renderer-process-limit=1",
                 "--disable-gpu-compositing",
                 "--disable-gpu-shader-disk-cache",
-                "--num-raster-threads=1",
                 "--disk-cache-size=1",
                 "--media-cache-size=1",
-                "--enable-low-end-device-mode",
-                "--js-flags=--optimize-for-size",
             ])
+            .args(if shell || crate::limits::workers() < 2 || crate::limits::available_mib() < 512 {
+                &["--num-raster-threads=1", "--enable-low-end-device-mode", "--js-flags=--optimize-for-size"][..]
+            } else {
+                &[]
+            })
             .arg(format!("--user-data-dir={}", dir.path().display()))
             .env_remove("LIVEPAGE_TOKEN")
             .env_remove("LIVEPAGE_URL")

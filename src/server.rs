@@ -212,7 +212,9 @@ impl App {
 
     fn publish(&self, w: &mut Workspace, mode: edit::Mode) -> Result<Value> {
         use edit::Mode;
+        let mut timing = crate::profile::Startup::start();
         let result = w.render_checked();
+        timing.mark("edit-render");
         let save = match mode {
             Mode::Source => {
                 // A source-only caller has no way to discard or finish an editor draft.
@@ -248,6 +250,7 @@ impl App {
                 && !frame.incomplete
             {
                 w.save(origin)?;
+                timing.mark("edit-save");
             }
             self.idle.awake();
             self.latest.send_replace(Some(Arc::clone(frame)));

@@ -94,6 +94,10 @@ pub fn open(project: &Project, storage: Storage) -> Result<Database> {
     Ok(db)
 }
 
+// Compare and append on the same connection inside the write transaction.
+const APPEND: &str = "INSERT INTO versions(id,rev,patch,prior)
+    SELECT ?1,?2,?3,?4 WHERE ?5=(SELECT coalesce(max(rev),0) FROM versions WHERE id=?1)";
+
 fn connect(
     journal: &Journal,
     initialize: impl FnOnce(&Connection) -> Result<()>,
@@ -127,6 +131,9 @@ fn connect(
         ")?;
     initialize(&tx)?;
     tx.commit()?;
+    if pool {
+        drop(db.prepare_cached(APPEND)?);
+    }
     Ok(Mutex::new(db))
 }
 
@@ -150,10 +157,15 @@ fn transaction(db: &Database, apply: impl Fn(&Connection) -> Result<()>) -> Resu
             return Ok(());
         }
     }
+    let mut timing = crate::profile::Startup::start();
     let mut conn = lock(db)?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    timing.mark("journal-wait");
     apply(&tx)?;
-    Ok(tx.commit()?)
+    timing.mark("journal-write");
+    tx.commit()?;
+    timing.mark("journal-sync");
+    Ok(())
 }
 
 fn head(db: &Connection, id: &str) -> Result<u64> {
@@ -632,11 +644,11 @@ impl Workspace {
             }
             transaction(&self.db, |tx| {
                 ensure!(
-                    head(tx, &self.id)? == self.saved,
+                    tx.prepare_cached(APPEND)?
+                        .execute(params![self.id, revision, patch, prior, self.saved])?
+                        == 1,
                     "workspace changed in another process"
                 );
-                tx.prepare_cached("INSERT INTO versions VALUES(?,?,?,?)")?
-                    .execute(params![self.id, revision, patch, prior])?;
                 if disk {
                     tx.execute("DELETE FROM recovery WHERE id=?", [&self.id])?;
                 }
@@ -687,6 +699,24 @@ mod tests {
             conn.query_row("PRAGMA synchronous", [], |row| row.get::<_, i64>(0))?,
             2
         );
+        Ok(())
+    }
+
+    #[test]
+    fn guarded_append_rejects_a_stale_writer_even_with_a_new_revision() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Arc::new(Journal {
+            path: dir.path().join("pool.sqlite"),
+            pool: true,
+            connection: Default::default(),
+        });
+        let conn = lock(&db)?;
+        let mut append = conn.prepare_cached(APPEND)?;
+        assert_eq!(append.execute(params!["a", 3, "{}", "{}", 0])?, 1);
+        assert_eq!(append.execute(params!["a", 7, "{}", "{}", 0])?, 0);
+        assert_eq!(append.execute(params!["b", 1, "{}", "{}", 0])?, 1);
+        assert_eq!(append.execute(params!["a", 9, "{}", "{}", 3])?, 1);
+        assert_eq!(head(&conn, "a")?, 9);
         Ok(())
     }
 
