@@ -142,21 +142,47 @@ async fn preview(Extension(app): Extension<Shared>, Json(input): Json<Value>) ->
         {
             return bad("after requires a source path and SHA-256");
         }
+        if let Some(tx) = app.flush.get() {
+            // The watcher can be shutting down. The hash check still applies.
+            drop(tx.send(files::Notice::After(after.path.clone())));
+        }
         // Subscribe before reading. Recheck only on a new revision, even with many viewers.
         let mut seen = None;
         loop {
             let changed = app.changed.notified();
-            let rev = app.status().revision;
+            tokio::pin!(changed);
+            let (rev, pending) = {
+                let status = app.status();
+                let bytes = status
+                    .committing
+                    .as_ref()
+                    .and_then(|files| files.get(&after.path))
+                    .and_then(Clone::clone);
+                (status.revision, bytes)
+            };
             if seen != Some(rev) {
                 let handle = Arc::clone(&app);
                 let path = after.path.clone();
+                // A dispatch can be holding the project lock for rendering
+                // when the query arrives. Wake on publication, before FULL sync.
+                let early = sandbox
+                    && q.steps.is_none()
+                    && !shot
+                    && q.reload != Some(true)
+                    && q.route.is_none();
                 let snapshot = spawn_blocking(move || {
+                    if early && let Some(text) = pending {
+                        return Some((rev, crate::project::sha256(&text)));
+                    }
                     let w = handle.project.lock().ok()?;
                     let d = &w.project.graph.draft;
                     Some((d.revision, d.sha256(&path)?.to_owned()))
-                })
-                .await;
-                if let Ok(Some((revision, hash))) = snapshot
+                });
+                let result = tokio::select! {
+                    result=snapshot=>result,
+                    ()=&mut changed, if early && Instant::now()<deadline=>continue,
+                };
+                if let Ok(Some((revision, hash))) = result
                     && hash.eq_ignore_ascii_case(&after.sha256)
                 {
                     if let Some(expected) = base
@@ -241,6 +267,21 @@ async fn lint(Extension(app): Extension<Shared>, Json(input): Json<Value>) -> Re
     }
     examine(app, json!(q), None).await
 }
+// Local files can reach the sandbox before SQLite completes its FULL sync.
+// Only a successful commit may advance the saved revision in the receipt.
+async fn checkpoint(app: &App, revision: u64) -> (u64, Option<String>) {
+    loop {
+        let changed = app.changed.notified();
+        {
+            let status = app.status();
+            if status.revision != revision || status.committing.is_none() {
+                return (status.saved, status.error.clone());
+            }
+        }
+        changed.await;
+    }
+}
+
 async fn examine(app: Shared, mut query: Value, summary: Option<Value>) -> Response {
     let (mut revision, mut saved, error) = {
         let status = app.status();
@@ -260,6 +301,7 @@ async fn examine(app: Shared, mut query: Value, summary: Option<Value>) -> Respo
             .into_response();
     }
     query["base"] = json!(revision);
+    let confirm = query.get("after").is_some() && saved != revision;
     let steps = query.get("steps").is_some();
     let result = if summary.is_some() {
         let live = app.viewers.lock().is_ok_and(|v| !v.is_empty());
@@ -314,6 +356,18 @@ async fn examine(app: Shared, mut query: Value, summary: Option<Value>) -> Respo
             value
         })
     };
+    if confirm {
+        let (committed, failure) = checkpoint(&app, revision).await;
+        if let Some(error) = failure
+            && app.status().revision == revision
+        {
+            return Json(
+                json!({"ok":false,"error":error,"revision":revision,"savedRevision":committed}),
+            )
+            .into_response();
+        }
+        saved = committed;
+    }
     match result {
         Ok(mut value)
             if app.status().revision == revision
@@ -613,5 +667,54 @@ async fn source_archive(Extension(app): Extension<Shared>) -> Response {
         )
             .into_response(),
         _ => StatusCode::CONFLICT.into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test(flavor = "current_thread")]
+    async fn watcher_receipts_wait_for_sqlite_and_report_commit_failure() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = root.path().canonicalize()?;
+        let path = dir.join("index.html");
+        fs::write(&path, "<h1>Before</h1>")?;
+        let project = Project::open(dir, "index.html".into())?;
+        let (workspace, error) = local(project, Storage::Local, None)?;
+        let db = Arc::clone(&workspace.db);
+        let app = App::new(workspace, "127.0.0.1:1234".into(), "test", None, error)?;
+        let (ready, locked) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let hold = spawn_blocking(move || -> Result<()> {
+            let conn = store::lock(&db)?;
+            assert_eq!(
+                conn.query_row("PRAGMA synchronous", [], |r| r.get::<_, i64>(0))?,
+                2
+            );
+            conn.execute_batch("CREATE TRIGGER fail BEFORE INSERT ON versions BEGIN SELECT RAISE(ABORT,'test failure'); END;")?;
+            let _ = ready.send(());
+            wait.recv_timeout(Duration::from_secs(5))?;
+            Ok(())
+        });
+        locked.await?;
+        fs::write(&path, "<h1>Updated</h1>")?;
+        let writer = Arc::clone(&app);
+        let mut frame = app.latest.subscribe();
+        let commit = spawn_blocking(move || writer.refresh(&BTreeSet::from([path]), None));
+        tokio::time::timeout(Duration::from_secs(3), frame.changed()).await??;
+        assert_eq!(app.status().revision, 1);
+        assert_eq!(app.status().saved, 0);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), checkpoint(&app, 1))
+                .await
+                .is_err()
+        );
+        release.send(())?;
+        hold.await??;
+        commit.await??;
+        let (saved, error) = checkpoint(&app, 1).await;
+        assert_eq!(saved, 0);
+        assert!(error.is_some_and(|msg| msg.contains("test failure")));
+        Ok(())
     }
 }

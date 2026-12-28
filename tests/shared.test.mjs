@@ -222,3 +222,45 @@ test('a plain stylesheet already in the React cache updates in place',async t=>{
   }
   assert.equal(check('--reload').style.color,'rgb(30, 2, 3)');
 });
+
+test('staggered helpers, CSS and their importer form one durable revision',async t=>{
+  const {dir,run}=await fixture(t);
+  const root=join(dir,'app');
+  const put=(name,text)=>writeFile(join(root,'src',name),text);
+  await mkdir(join(root,'src'),{recursive:true});
+  await symlink(resolve('node_modules'),join(root,'node_modules'));
+  await writeFile(join(root,'package.json'),'{"type":"module"}');
+  await writeFile(join(root,'package-lock.json'),'{}');
+  await writeFile(join(root,'index.html'),'<div id="root"></div><script type="module" src="/src/main.tsx"></script>');
+  await put('main.tsx',"import {createRoot} from 'react-dom/client';import Page from './Page';createRoot(document.getElementById('root')).render(<Page/>);");
+  const original='export default function Page(){return <h1>Before</h1>}';
+  await put('Page.tsx',original);
+  run('cache','app','--vite');
+  const [session]=run('dev','app','--vite','-d');
+  const check=()=>run('-C','app','preview','--sandbox','h1','--after','src/Page.tsx','--expect','Notes 7','--wait','4000');
+  await put('title.ts',"export const title='Notes';");
+  await delay(18);
+  await put('count.ts','export const count=7;');
+  await delay(18);
+  await put('page.css','h1 {color:rgb(1, 2, 3)}');
+  await delay(18);
+  await put('Page.tsx',"import {title} from './title';import {count} from './count';import './page.css';export default function Page(){return <h1>{title} {count}</h1>}");
+  const result=check();
+  assert.equal(result.engine,'vite');
+  assert.equal(result.style.color,'rgb(1, 2, 3)');
+  assert.equal(result.savedRevision,1);
+  assert.equal(result.revision,1);
+  process.kill(session.pid,'SIGKILL');
+  for(let i=0;i<100;i++){
+    try{process.kill(session.pid,0)}catch{break}
+    await delay(10);
+  }
+  run('dev','app','--vite','-d');
+  const {rpc}=await import('./http.mjs');
+  const restarted=JSON.parse(await readFile(join(root,'.livepage/session.json'),'utf8'));
+  assert.equal((await rpc(restarted,'preview')).savedRevision,1);
+  await rpc(restarted,'DELETE editor/draft',{base:1,revision:0});
+  assert.equal(await readFile(join(root,'src/Page.tsx'),'utf8'),original);
+  for(const name of ['title.ts','count.ts','page.css'])
+    await assert.rejects(readFile(join(root,'src',name)),{code:'ENOENT'});
+});

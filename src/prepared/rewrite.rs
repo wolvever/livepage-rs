@@ -7,7 +7,7 @@ use livepage_rs::{Draft, Unit, compile};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 
-const INDEX: &str = "__lp_edit.json";
+pub(crate) const INDEX: &str = "__lp_edit.json";
 
 #[derive(Deserialize)]
 struct Catalog {
