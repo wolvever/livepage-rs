@@ -175,7 +175,7 @@ fn processed(path: &str, unit: &Unit, graph: &Graph) -> bool {
 
 impl Cache {
     pub fn open(root: &Path, graph: &mut Graph, usage: Usage) -> Result<Self> {
-        Self::open_in(root, &directory(root)?, graph, usage)
+        Self::open_in(root, &configured(root)?, graph, usage)
     }
 
     pub fn open_in(root: &Path, dir: &Path, graph: &mut Graph, usage: Usage) -> Result<Self> {

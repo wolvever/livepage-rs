@@ -34,18 +34,23 @@ impl Client {
         // A blank or cached project may announce its URL before registration. Probe
         // once on the normal path and retry only while the file is absent.
         let attempts = if cfg!(unix) { 400 } else { 0 };
-        for i in 0..=attempts {
-            if file.is_file() {
-                break;
+        let mut left = attempts;
+        let data = loop {
+            match std::fs::read(&file) {
+                Ok(bytes) => break bytes,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    ensure!(
+                        left > 0,
+                        "no preview in {}. Run livepage dev",
+                        root.display()
+                    );
+                    left -= 1;
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => return Err(e.into()),
             }
-            ensure!(
-                i < attempts,
-                "no preview in {}. Run livepage dev",
-                root.display()
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let data: Value = serde_json::from_slice(&std::fs::read(file)?)?;
+        };
+        let data: Value = serde_json::from_slice(&data)?;
         Self::connect(
             data["url"].as_str().context("missing URL")?,
             data["token"].as_str().context("missing token")?,

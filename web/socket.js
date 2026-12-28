@@ -148,6 +148,20 @@ function appMatches(root,key){
   const selectors=['[role="'+role+'"]',Object.hasOwn(native,role)&&native[role]].filter(Boolean);
   return Array.from(root.querySelectorAll(selectors.join(','))).filter(n=>rendered(n)&&(!n.hasAttribute('role')||n.getAttribute('role')===role)&&(label==null||controlName(n)===label));
 }
+// DOM mutations can make a target ready between frames. Keep a timer for
+// visibility changes driven by CSS or layout, and disconnect on either wake.
+function waitForChange(stop){
+  return new Promise(resolve=>{
+    const observer=new MutationObserver(done);
+    const timer=setTimeout(done,Math.min(16,Math.max(0,stop-performance.now())));
+    function done(){
+      observer.disconnect();
+      clearTimeout(timer);
+      resolve();
+    }
+    observer.observe(doc(),{subtree:true,childList:true,characterData:true,attributes:true});
+  });
+}
 const controls=sandbox?sandboxControls():null;
 const route=()=>doc().location.href==='about:srcdoc'?site.dataset.path:doc().location.pathname;
 if(viewer || sandbox){
@@ -171,8 +185,12 @@ if(viewer || sandbox){
       result.visible=rendered(el);
       result.bounds={x:rect.x,y:rect.y,width:rect.width,height:rect.height};
       result.style={color:style.color,background:style.backgroundColor,fontSize:style.fontSize};
-      result.controls=Array.from(el.querySelectorAll('a,button,input,textarea,select,[role=button]')).filter(rendered).slice(0,40)
-        .map(node=>({ref:controls?.ref(node),tag:node.localName,label:controlName(node).slice(0,100),disabled:!!node.disabled}));
+      result.controls=[];
+      for(const node of el.querySelectorAll('a,button,input,textarea,select,[role=button]')){
+        if(!rendered(node))continue;
+        result.controls.push({ref:controls?.ref(node),tag:node.localName,label:controlName(node).slice(0,100),disabled:!!node.disabled});
+        if(result.controls.length===40)break;
+      }
       if(query.expect!=null&&!result.visible)throw Error('Matching element is hidden');
       if(query.expect!=null&&!result.text.includes(query.expect))throw Error('Expected text missing');
       result.ok=!issues.length;
@@ -263,7 +281,7 @@ if(viewer){
         if(q.expect==null&&q.waitMs)await new Promise(resolve=>setTimeout(resolve,q.waitMs));
         let result=globalThis.livepageInspect(q);
         while(q.expect!=null&&result.error&&performance.now()<stop){
-          await new Promise(resolve=>setTimeout(resolve,16));
+          await waitForChange(stop);
           result=globalThis.livepageInspect(q);
         }
         return send(result);
@@ -289,7 +307,7 @@ if(viewer){
         el=find(q.after??q.selector);
         text=el.textContent.trim().slice(0,1024);
         if(q.expect==null||q.expect===text||performance.now()>=stop)break;
-        await new Promise(resolve=>setTimeout(resolve,16));
+        await waitForChange(stop);
       }
       if(q.expect!=null&&q.expect!==text)throw Error('Unexpected text '+text);
       send({text,tag:el.localName,visible:!!el.getClientRects().length,anchor:q.action==='locate'?anchor(el):undefined});
@@ -439,7 +457,7 @@ if(sandbox)globalThis.livepageCheck=async (q,patch)=>{
   if(q.expect!=null&&settle>0)await pause(Math.ceil(settle));
   let result=livepageInspect(q);
   while(q.expect!=null&&result.error&&performance.now()<stop){
-    await pause(16);
+    await waitForChange(stop);
     result=livepageInspect(q);
   }
   if(actions)Object.assign(result,actions);

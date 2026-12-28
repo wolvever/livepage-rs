@@ -53,7 +53,7 @@ function sandboxControls(){
         while(!el){
           if(attempted!==base||mounted!==base)throw Error('Page changed during actions');
           el=target(step.click??step.fill,performance.now()<deadline);
-          if(!el)await new Promise(resolve=>setTimeout(resolve,16));
+          if(!el)await waitForChange(deadline);
         }
         if(step.click){
           if(el.matches('input[type=file]'))throw Error('File input is unavailable');
@@ -69,7 +69,8 @@ function sandboxControls(){
         }
         completed++;
         // Let framework event handlers update controlled inputs and the DOM.
-        await new Promise(resolve=>setTimeout(resolve,0));
+        if(globalThis.scheduler?.yield)await scheduler.yield();
+        else await new Promise(resolve=>setTimeout(resolve,0));
       }
       return {started,completed};
     }catch(e){return {started,completed,ok:false,error:'Step '+(completed+1)+': '+e.message}}

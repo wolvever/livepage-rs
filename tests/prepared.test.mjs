@@ -1011,6 +1011,37 @@ test('a standalone helper saves without Node and leaves the mounted page alone',
   assert.equal(broken.savedRevision,1);
 });
 
+test('a cached workspace builds from a mount or object without copying source or downloading again',async t=>{
+  const {app,layer,mount}=await fixture(t);
+  const {path,digest}=run(['cache',app,'--outDir',layer]);
+  await mkdir(mount);
+  await symlink(resolve('node_modules'),join(mount,'node_modules'),'junction');
+  for(const [label,url,address] of [
+    ['disk',path],
+    ['aws','s3://bucket/workspace.lp','s3://bucket/workspace.lp'],
+    ['bcecmd','bos://bucket/workspace.lp','bos:/bucket/workspace.lp']
+  ]){
+    const cache=join(layer,label),client=join(mount,label);
+    if(address)await writeFile(client,'#!/bin/sh\n[ "$2" = cp ] && [ "$3" = "$EXPECTED" ] && /bin/cp "$FILE" "$4"\n',{mode:0o755});
+    const settings={...env,PATH:mount+':'+env.PATH,EXPECTED:address,FILE:path,
+      LIVEPAGE_CACHE_DIR:cache,LIVEPAGE_CACHE_DIGEST:digest};
+    const build=['build',mount,'--cache',url];
+    const result=run([...build,'--outDir',label+'-dist'],{env:settings});
+    assert.equal(result.source,'cache');
+    const folder=join(mount,label+'-dist');
+    const html=await readFile(join(folder,'index.html'),'utf8');
+    const js=await readFile(join(folder,html.match(/src="([^"]+\.js)"/)[1]),'utf8');
+    assert.match(js,/Before/);
+    assert.doesNotMatch(js,/livepageCheck|__livepage/);
+    if(address)await rm(client);
+    const offline={...settings,PATH:''};
+    run([...build,'--zip',label+'.zip'],{env:offline});
+    assert.ok((await stat(join(mount,label+'.zip'))).size>100);
+    await assert.rejects(stat(join(mount,'src')),{code:'ENOENT'});
+    assert.throws(()=>run(build,{env:{...offline,LIVEPAGE_CACHE_DIGEST:'0'.repeat(64)}}));
+  }
+});
+
 test('S3 and BOS imports use the configured client once and validate the local checkout',async t=>{
   const {app,layer,mount,file}=await fixture(t);
   const {path,digest}=run(['cache',app,'--outDir',layer]);

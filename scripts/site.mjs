@@ -1,5 +1,5 @@
 import {snapshot} from './snapshot.mjs';
-import {createRequire} from 'node:module';
+import * as modules from 'node:module';
 import {resolve} from 'node:path';
 import {projectVite} from './vite-api.mjs';
 
@@ -56,7 +56,11 @@ export async function buildSite(files,base='./',preset=false,binary=[],preview=f
     console.error('livepage vite-build-'+stage+' '+(now-start).toFixed(2)+' ms');
     start=now;
   }
-  const project=createRequire(resolve('package.json'));
+  const project=modules.createRequire(resolve('package.json'));
+  // Reuse Vite's parsed modules between cold preparation and production.
+  // Node keys bytecode by runtime and source and uses local TMPDIR by default.
+  if(!process.env.NODE_COMPILE_CACHE&&!process.env.NODE_DISABLE_COMPILE_CACHE)
+    modules.enableCompileCache?.();
   const {build,createBuilder}=await projectVite(project);
   mark('import');
   const reuse=owner&&!preview&&!preset&&createBuilder&&process.env.LIVEPAGE_BUILD_REUSE!=='0';
