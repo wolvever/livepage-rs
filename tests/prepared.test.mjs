@@ -1043,3 +1043,28 @@ test('large cached files revalidate across workspaces and change with the cache'
   assert.notEqual(next.headers.get('etag'),tag);
   assert.equal(await next.text(),'b'.repeat(70000));
 });
+
+test('a prepared preview can open and receive edits while an image is still loading',async t=>{
+  const {editor}=await import('../bench/slot.mjs');
+  const {app,file}=await fixture(t);
+  await writeFile(join(app,'index.html'),'<h1></h1><img src="/slow.jpg"><script type="module" src="/src/main.ts"></script>');
+  run(['cache',app,'--vite']);
+  const s=await launch(app,['--vite']);
+  const chrome=await chromium.launch({channel:'chrome'});
+  try {
+    const page=await chrome.newPage();
+    const host=await editor(page);
+    let pending;
+    await page.route('**/slow.jpg',route=>{pending=route});
+    const warm=host.warm(s.url);
+    const appFrame=page.frameLocator('iframe').frameLocator('iframe[data-livepage]');
+    await appFrame.getByText('Before').waitFor({timeout:8000});
+    assert.ok(pending);
+    const ready=await Promise.race([warm,new Promise(resolve=>setTimeout(resolve,1500,false).unref())]);
+    assert.ok(ready,'a pending image blocked the editor');
+    await host.open(s.url);
+    await writeFile(file,'document.querySelector("h1").textContent="After"');
+    await appFrame.getByText('After').waitFor({timeout:8000});
+    await pending.abort();
+  } finally {await chrome.close();await s.stop()}
+});

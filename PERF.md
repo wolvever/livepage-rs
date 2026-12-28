@@ -4,112 +4,227 @@
 
 ## First workspace under load
 
-**Fresh process to visible page 394.1 ms p95. First durable save 94.0 ms p95. First edit visible 129.1 ms p95.** Opening a preview that the editor had already loaded took **58.0 ms p95**. Its full preparation and reveal took 360.6 ms. Only one project reached the 100 ms first-page target at p95. Eleven met it for durable saves. The reveal clock assumes the application is ready.
+**Launch to visible page 291.5 ms p95. Durable save 31.4 ms p95. Visible edit 87.0 ms p95.** The target is below 100 ms for each operation. Across 300 trials the save and visible edit met the target. Only `midudev/aprendiendo-react` met the first page target at 99.9 ms p95. A Dark Room was the only app above 100 ms p95 for the visible edit, at 132.5 ms.
 
-The 15 cacheable projects each ran 20 fresh LivePage processes and 20 additional workspaces in a running pool. Each fresh process used a new local journal and origin. Cache preparation and download finished before the timer started. Chrome and the HTTP caller were running. Two CPU workers ran continuously. A disk worker synced 64 KiB writes on the same drive with a 20 ms pause between writes. The [load driver](bench/load.mjs) ran outside the measured process trees.
+| Metric | [Prior](https://github.com/wolvever/livepage-rs/blob/451e17f1c720b2762f36e0c91029be384cdf4d73/PERF.md) | Current |
+|---|---:|---:|
+| URL to visible content p95 | 308.5 ms | 230.8 ms |
+| Process launch to visible content p95 | 394.1 ms | 291.5 ms |
+| First durable save p95 | 94.0 ms | 31.4 ms |
+| First visible edit p95 | 129.1 ms | 87.0 ms |
+| Reveal after preload p95 | 58.0 ms | 53.7 ms |
+| Median CPU per running pool and Chrome | 3.62 s | 3.65 s |
+| Median total memory with Chrome | 288.9 MiB | 313.2 MiB |
 
-| Operation | p95 ms | Trials under 100 ms | Projects with p95 under 100 ms |
-|---|---:|---:|---:|
-| Launch to workspace URL | 94.5 | 287/300 | 13/15 |
-| Launch to first visible content | 394.1 | 88/300 | 1/15 |
-| Submit first edit to FULL commit and saved revision 1 | 94.0 | 287/300 | 11/15 |
-| Submit first edit to visible change, including save | 129.1 | 275/300 | 8/15 |
-| Reveal an already loaded editor frame | 58.0 | 297/300 | 14/15 |
-| Allocate a workspace in a running pool through reveal | 360.6 | 77/300 | 0/15 |
-| First durable save in that workspace | 44.4 | 297/300 | 14/15 |
-| First visible edit in that workspace | 100.4 | 284/300 | 11/15 |
+CPU and memory both increased. The largest pool sample was IT-Tools at 765.6 MiB, including 725.4 MiB for Chrome. The release build finished before these trials. Other jobs also ran on the host. One-minute system load averages at trial group starts ranged from 21.4 to 23.8. Host load varied between runs. The changes in the table cannot be attributed to one optimization.
 
-Time from URL to visible content alone reached **308.5 ms p95**. Chrome still has to load a separate origin, execute application code and show the expected text on two animation frames. The eight Vite pools measured 443.5 ms to first content, 99.8 ms to commit and 136.7 ms to show the change at p95. Eleven pool projects exercised a new import, helper and component logic. The other four exercised text or expressions. None of the 15 running pools started the Vite development server during these edits.
+Each of the 15 cacheable projects supplied 20 fresh processes with independent origins and empty local journals. Another 20 workspaces per project used a running pool. Cache creation and prefetch finished before the timer. Chrome and the HTTP caller were running. The [load driver](bench/load.mjs) kept two CPU workers busy and synced 64 KiB writes on T7 with a 20 ms pause between writes. These workers are outside the measured process trees.
 
-The median running pool used **3.62 CPU seconds** and **288.9 MiB** with Chrome. Chrome alone accounted for a median 284.7 MiB. The editor starts the preview as soon as it receives the URL. It raises the frame priority and keeps the same frame when the user opens it. For large files that still share the original bytes, the server derives the HTTP validator from the verified cache digest and path. Changed files use their own content hash.
-
-The initial launch can also stall on local work. In the first Uptime Kuma pool process, reading and verifying the file took 168.6 ms, decoding took 35.0 ms and preparing the graph took 193.1 ms. These numbers come from one startup trace. The restart trials reuse the same local file.
-
-### Host contention
-
-The machine also ran other jobs. During the first pass the one-minute system load average exceeded 90. We repeated all nine projects whose first run overlapped the release build. Both passes used the same CPU and disk workers. The main table uses the second run for those projects. The first pass over all 15 projects measured 910.6 ms p95 from launch to content and 163.6 ms to save. Other activity varied, so the difference cannot be attributed to a single cause.
-
-| Same 9 projects, p95 ms | URL | Page | Save | Edit visible |
+| Operation | Median ms | p95 ms | Trials under 100 ms | Projects with p95 under 100 ms |
 |---|---:|---:|---:|---:|
-| During the release build | 125.1 | 1,062.3 | 173.6 | 445.0 |
-| After the release build | 37.2 | 186.2 | 35.1 | 97.2 |
+| Launch to workspace URL | 17.2 | 67.6 | 298/300 | 15/15 |
+| URL to verified page | 97.3 | 230.8 | 163/300 | 5/15 |
+| Launch to verified page | 113.7 | 291.5 | 100/300 | 1/15 |
+| First edit to FULL commit and saved revision 1 | 7.4 | 31.4 | 300/300 | 15/15 |
+| First edit to visible result, including commit | 39.3 | 87.0 | 291/300 | 14/15 |
+| Reveal an already loaded editor frame | 32.0 | 53.7 | 299/300 | 15/15 |
+| Allocate a running pool workspace through reveal | 110.2 | 275.5 | 109/300 | 0/15 |
+| First durable save in that workspace | 8.1 | 33.9 | 299/300 | 15/15 |
+| First visible edit in that workspace | 35.5 | 85.8 | 293/300 | 14/15 |
+
+The eight Vite projects took 305.3 ms to first content, 32.5 ms to commit and 66.1 ms to show the edit at p95. Eleven projects used an imported helper and component logic. Four changed text or expressions. The 15 running pools started 0 Vite development servers. The median pool used 3.65 CPU seconds and 313.2 MiB including Chrome. Chrome accounted for a median 306.4 MiB.
+
+### What took 308 ms in Chrome?
+
+The previous 308.5 ms p95 began when the server returned the URL. It ended when the caller saw the expected text on two successive animation frames. It included navigation, application code, the frame checks and automation overhead. Chrome was already open. The following clocks use the new [browser timing probe](bench/latency.mjs). Columns show cumulative p95 from viewer navigation, except the last column which starts at URL delivery on the driver. The milestones overlap. Do not add percentiles or subtract them to infer stage costs.
+
+| Sample | Trials | Viewer response ms | App response ms | App DOMContentLoaded ms | Second verified frame ms | Driver URL to content ms |
+|---|---:|---:|---:|---:|---:|---:|
+| All apps | 300 | 13.8 | 45.2 | 186.8 | 216.5 | 230.8 |
+| Prepared Vite | 160 | 11.7 | 49.3 | 195.1 | 222.4 | 238.4 |
+| Native | 140 | 14.5 | 37.1 | 89.9 | 117.4 | 133.0 |
+| Slowest 5% by URL to content | 15 | 140.1 | 214.7 | 308.8 | 363.3 | 394.1 |
+
+Nine of the 15 slowest complete launches were Memos, four were Uptime Kuma and two were IT-Tools. In the Memos trials the median cache read took 14.6 ms, decode took 36.5 ms and graph setup took 3.0 ms. On the browser clock, the median viewer response ended at 7.6 ms. The final observed script response ended at 160.2 ms and the second verified frame at 205.3 ms. Even a zero-cost server launch would miss the target for that page. To hide that work, start the actual application before selection. Keep measuring preparation as well as reveal.
+
+The prepared Vite viewer starts an inner document. Its median resource transfer was 0.77 MB across 5 resource entries. Across the 15 slowest navigations, the median viewer response ended at 6.4 ms, the app response at 45.2 ms, DOMContentLoaded at 194.6 ms and the second verified frame at 224.4 ms. These checks measure visible text. A heading can appear before every asset loads. Chrome reported a contentful paint entry by the check in 88/300 trials.
+
+The editor can warm the actual page as soon as it gets a URL. Opening it reuses that same frame. The reveal clock excludes preparation. Prepared Vite previews can now acknowledge the first document after its modules run, while unrelated images still load. A [Chrome regression test](tests/prepared.test.mjs) holds an image request open and checks that both the page and the next source edit appear.
+
+In a separate dashboard experiment, four successive sets of ten new pool workspaces used the old, new, new and old Chrome settings. Median page times were 171.1, 150.8, 155.6 and 175.6 ms. With default V8 optimization and raster scheduling, Chrome plus LivePage used 362–371 MiB instead of 299–318 MiB. CPU time for each set was 4.66–4.77 s versus 4.94–5.36 s. The Rust inspector retains the smaller profile on one worker, below 512 MiB of available cgroup memory, and for the headless shell. Attached user browsers keep their settings.
+
+### Cache and save profile
+
+The local reader uses the existing file length to allocate once. The draft takes ownership of decoded source buffers. The journal prepares one guarded insert and rejects a stale revision. SQLite still uses FULL sync. The server acknowledges the durable revision after commit.
+
+| Server timer | Samples | Median ms | p95 ms |
+|---|---:|---:|---:|
+| cache-read | 160 | 0.93 | 15.84 |
+| cache-parse | 160 | 2.71 | 37.70 |
+| cache-graph | 160 | 1.25 | 4.47 |
+| edit-render | 300 | 0.85 | 5.86 |
+| journal-wait | 300 | 0.04 | 0.15 |
+| journal-write | 300 | 0.07 | 0.23 |
+| journal-sync | 300 | 0.62 | 23.70 |
+| edit-save | 300 | 1.22 | 25.14 |
+
+Set `LIVEPAGE_PROFILE=1` to print stage times. Cache stages cover local read and verification, decode and graph creation on the prepared Vite path. Journal wait includes acquiring the writer and starting the transaction. Sync measures SQLite commit. Edit save includes the journal stages and patch preparation. A first write folded into schema creation has no separate journal timers. For the slowest 15 durable saves, the median request took 33.5 ms. Rendering took a median 1.1 ms and SQLite commit took 27.8 ms.
+
+## Vite Sandbox, Render Tool and LivePage
+
+The common input was Miaoda React UI at `95237ceb9dde`, with Vite 8.3.8, Tailwind and the installed dependencies. The [growth fixture](bench/growth.mjs) adds 20, 100 or 500 TypeScript modules. The page imports every module and shows a checksum based on all their results. The unchanged starter has 106 source files. This is a wide, shallow import graph. Larger components, extra packages and data requests can have different costs.
+
+Each cell below is **one timed run in milliseconds**, under the same two CPU workers and sync writer as the pool tests. The comparison ran separately. Tool order alternated by size. All times start after staging, with Chrome running. Live previews end on two frames of expected text. All production builds wrote a new output directory. The runner then opened each output in Chrome and verified the expected heading and checksum.
+
+| Added files | Total | Vite Sandbox preview | Render Tool build + open | LivePage dev | LivePage cached preview | Vite Sandbox build | Render Tool build | LivePage cold build | LivePage repeat build |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Starter | 106 | 8,827.0 | 2,196.0 | 4,801.9 | 110.6 | 5,340.5 | 2,057.1 | 2,147.9 | 54.5 |
+| +20 | 126 | 8,407.3 | 4,077.1 | 3,654.1 | 98.4 | 4,775.2 | 3,461.9 | 2,738.0 | 41.1 |
+| +100 | 206 | 10,762.3 | 3,591.8 | 5,081.4 | 129.8 | 3,868.7 | 3,458.9 | 3,027.4 | 43.9 |
+| +500 | 606 | 10,830.1 | 3,265.7 | 6,633.2 | 102.2 | 4,936.0 | 3,162.3 | 3,431.2 | 36.8 |
+
+- **Vite Sandbox** used its CLI launcher and cloud Vite config at `a0c0ad4` with a fresh dependency cache. Its build ran `npx vite build --base=./`.
+- **Render Tool** used the production Vite worker at `ea89364` with a relative base. This worker supplies its own configuration and skips the project Vite config. It has no live development server in this test. The preview column adds the time to open its output on the same static server used for every tool. This path has no live edit timing.
+- **LivePage** used `dev --vite` with a clean dev cache, then `serve --cache` from the prepared local file in a fresh process and journal. The cached start excludes preparation. `build --vite --outDir dist` used the original source and project configuration. The cold build preceded cache creation. The first production build after preparation populated the separate release cache. Repeat wrote a new directory from that unchanged release.
+- The two existing tools ran at the local process boundary. The comparison excludes service routing, provisioning, dependency installation, uploads and CDN time. A cached LivePage result assumes the same template and matching environment. It should be compared with the cost of preparation and the number of future starts.
+
+At +500 files the LivePage prepared page took 102.2 ms and the edit took 99.3 ms. The +20 run took 118.7 ms to acknowledge its save. This small set includes slower individual saves than the 37-app run. Use the larger sample for percentiles. Preview cache creation took 2.30–3.97 seconds across sizes.
+
+### Restart and repeat build
+
+The second pass ran in reverse size order. Vite Sandbox restarted with the dependency cache in place. Render Tool and Vite Sandbox repeated their own production commands on the unchanged source, each writing a new output directory. Chrome verified all outputs again. LivePage columns repeat the cache and release reuse results from the first table for comparison. Some restarts took longer than the first launch. For example, the +100 Vite Sandbox restart took 14.55 seconds. These single observations include scheduling delays. They cannot establish how cost changes per file.
+
+| Added | Vite Sandbox restart ms | LivePage cached preview ms | Render Tool rebuild + open ms | Vite Sandbox rebuild ms | Render Tool rebuild ms | LivePage repeat build ms |
+|---|---:|---:|---:|---:|---:|---:|
+| Starter | 12,940.3 | 110.6 | 4,429.4 | 22,572.3 | 4,147.3 | 54.5 |
+| +20 | 12,474.9 | 98.4 | 12,476.4 | 14,189.3 | 12,257.5 | 41.1 |
+| +100 | 14,549.8 | 129.8 | 4,095.4 | 4,354.8 | 3,817.4 | 43.9 |
+| +500 | 6,243.1 | 102.2 | 2,719.7 | 3,667.0 | 2,599.8 | 36.8 |
+
+### Live preview and first edit
+
+The two dev servers received the same direct file write. The prepared workspace received those bytes in an editor request and returned saved revision 1. Edit includes the visible result. CPU covers the live server tree and change in Chrome CPU through the edit. Exited child processes can be absent. Memory is the combined physical footprint at that point. The runner created a new browser context per operation in one shared Chrome.
+
+| Added | Path | URL ms | Page ms | Save ms | Edit ms | CPU s | Total MiB | Chrome MiB |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Starter | Vite Sandbox | 3,979.6 | 8,827.0 | — | 179.8 | 4.27 | 727.1 | 200.4 |
+| Starter | Vite Sandbox restart | 7,409.0 | 12,940.3 | — | 297.2 | 4.73 | 598.6 | 204.1 |
+| Starter | LivePage dev | 909.6 | 4,801.9 | — | 169.0 | 3.93 | 651.0 | 182.3 |
+| Starter | LivePage cache | 16.4 | 110.6 | 33.7 | 48.8 | 0.14 | 172.5 | 166.0 |
+| +20 | Vite Sandbox | 5,456.2 | 8,407.3 | — | 265.0 | 4.38 | 735.7 | 211.4 |
+| +20 | Vite Sandbox restart | 5,996.1 | 12,474.9 | — | 368.3 | 4.76 | 606.6 | 202.0 |
+| +20 | LivePage dev | 772.0 | 3,654.1 | — | 149.5 | 3.77 | 670.5 | 186.7 |
+| +20 | LivePage cache | 17.3 | 98.4 | 118.7 | 149.3 | 0.16 | 174.1 | 167.4 |
+| +100 | Vite Sandbox | 7,924.8 | 10,762.3 | — | 270.2 | 4.90 | 688.3 | 209.1 |
+| +100 | Vite Sandbox restart | 5,898.6 | 14,549.8 | — | 313.9 | 5.12 | 609.7 | 214.6 |
+| +100 | LivePage dev | 1,340.8 | 5,081.4 | — | 263.7 | 4.93 | 647.9 | 185.5 |
+| +100 | LivePage cache | 35.6 | 129.8 | 73.4 | 103.0 | 0.17 | 173.4 | 166.0 |
+| +500 | Vite Sandbox | 3,493.7 | 10,830.1 | — | 1,248.6 | 7.60 | 753.7 | 234.1 |
+| +500 | Vite Sandbox restart | 2,294.3 | 6,243.1 | — | 732.3 | 5.87 | 621.8 | 230.1 |
+| +500 | LivePage dev | 1,821.4 | 6,633.2 | — | 819.4 | 6.78 | 689.6 | 202.2 |
+| +500 | LivePage cache | 21.4 | 102.2 | 92.2 | 99.3 | 0.19 | 186.1 | 176.7 |
+
+### Production files and reuse
+
+Open starts at static server launch and includes navigation and content verification. File sizes below cover all emitted files. Vite Sandbox and LivePage cold outputs matched byte for byte in 4/4 cases. Each of the three tools reproduced its own output byte for byte on all four unchanged builds. Render Tool emitted smaller bundles with its own configuration.
+
+| Added | Prepare preview ms | First build after prepare ms | Repeat build ms | Vite Sandbox open ms | Render Tool open ms | LivePage open ms | Vite Sandbox files / KiB | Render Tool files / KiB | LivePage files / KiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Starter | 2,299.9 | 1,846.2 | 54.5 | 213.5 | 138.9 | 116.7 | 15 / 497 | 15 / 428 | 15 / 497 |
+| +20 | 3,313.2 | 2,545.0 | 41.1 | 243.1 | 615.2 | 301.2 | 15 / 497 | 15 / 429 | 15 / 497 |
+| +100 | 2,577.1 | 2,160.7 | 43.9 | 169.0 | 132.9 | 167.4 | 15 / 500 | 15 / 432 | 15 / 500 |
+| +500 | 3,967.6 | 2,815.0 | 36.8 | 231.3 | 103.4 | 140.8 | 15 / 513 | 15 / 445 | 15 / 513 |
+
+Each input was staged once through the NFS mock. All tools used this local source tree. Fetch and unpack times are separate from the preview and build clocks.
+
+| Added | Remote metadata / reads / writes | Bytes | Fetch ms | Unpack ms |
+|---|---:|---:|---:|---:|
+| Starter | 1/1/0 | 155,171 | 54.1 | 55.3 |
+| +20 | 1/1/0 | 156,423 | 54.9 | 53.4 |
+| +100 | 1/1/0 | 160,945 | 54.7 | 77.5 |
+| +500 | 1/1/0 | 185,016 | 60.8 | 173.8 |
+
+## Chrome and storage results for 37 apps
+
+All 37 showed the expected edit. The 4 rows marked **!** also reported a browser error. A dash means the test did not measure the operation.
+
+- **Files** counts regular files in the tested input. **Scan M/R** counts metadata operations and reads by the Rust cache command on the checkout. **NFS M/R** counts metadata operations and reads during the separate initial transfer. Across all 37 apps the mock recorded 37 metadata operations, 169 reads, 125.282 MB and 0 writes.
+- **Fetch** includes 20 ms per metadata operation and 5 MB/s for data. The eight Vite pools prefetched pinned cache files. Restarts and edits used zero remote operations on that path. The other 29 projects staged a gzip archive. Dependencies, Chrome, journals and temporary files were local. The mock excludes local activity inside Node, SDK tools and Chrome. This was a model on local storage.
+- **Native and Vite** show nearest-rank p95 over 20 restarts for URL, Page, Save and Edit. Reveal covers 20 already loaded frames. CPU and memory were sampled after the initial workspace and 20 editor workspaces, before restart trials.
+- **Dev and SDK** show a single startup and edit each under variable host load. Dev includes project startup and a direct file change. SDK measures first static preview after build and then rebuild plus preview for the edit. These 22 rows have no durable-save p95.
+- **CPU** is cumulative time for the live server and Chrome process trees. **Total** is the macOS physical memory footprint at sampling time. Peaks can be higher. Dev samples follow the edit. SDK samples follow 20 repeat navigations and exclude completed builds.
+
+| Project | Mode | Files | Scan M/R | NFS M/R | MB | Fetch ms | URL ms | Page ms | Save ms | Edit ms | Reveal ms | CPU s | Total MiB | Chrome MiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Miaoda 01 · React UI | Vite | 106 | 239/101 | 1/16 | 0.444 | 125.4 | 19.2 | 113.2 | 22.2 | 48.7 | 44.4 | 3.65 | 313.2 | 306.4 |
+| Miaoda 02 · React starter | Vite | 34 | 55/20 | 1/15 | 0.189 | 74.4 | 21.5 | 110.5 | 31.4 | 63.7 | 40.0 | 3.52 | 295.0 | 289.9 |
+| Miaoda 03 · React dashboard | Vite | 242 | 512/237 | 1/17 | 0.983 | 336.2 | 30.9 | 190.0 | 28.8 | 62.2 | 56.9 | 7.95 | 573.4 | 562.5 |
+| Miaoda 04 · Game canvas | SDK | 58 | — | 1/1 | 0.061 | 37.0 | — | 175.3 | — | 15,589.8 | — | 2.24 | 228.8 | 226.5 |
+| Miaoda 05 · Taro H5 | SDK | 44 | — | 1/1 | 0.145 | 65.3 | — | 848.3 | — | 56,172.8 | — | 3.06 | 225.6 | 223.1 |
+| Miaoda 06 · Mini program web | SDK | 82 | — | 1/1 | 1.463 | 317.0 | — | 445.0 | — | 5,417.6 | — | 4.24 | 332.4 | 327.6 |
+| Miaoda 07 · Expo Web | SDK | 2,955 | — | 1/1 | 9.049 | 1,855.9 | — | 390.3 | — | 22,031.0 | — | 3.54 | 351.6 | 346.1 |
+| gabrielecirulli/2048 | Native | 34 | 83/23 | 1/1 | 0.330 | 91.8 | 21.1 | 114.2 | 21.0 | 53.6 | 42.7 | 4.37 | 343.8 | 338.1 |
+| bradtraversy/50projects50days | Native | 3 | 30/3 | 1/1 | 0.002 | 23.2 | 18.6 | 102.9 | 28.4 | 65.9 | 39.4 | 3.15 | 262.5 | 258.2 |
+| doublespeakgames/adarkroom | Native | 231 | 341/107 | 1/1 | 6.759 | 1,414.5 | 41.0 | 197.0 | 32.9 | 132.5 | 51.7 | 8.41 | 386.4 | 371.4 |
+| simonw/tools | Native | 1 | 18/1 | 1/1 | 0.002 | 23.8 | 19.9 | 129.6 | 8.0 | 51.5 | 39.2 | 3.56 | 296.1 | 292.0 |
+| tastejs/todomvc | Dev | 22 | — | 1/1 | 0.132 | 51.4 | — | 8,616.0 | — | 6,240.2 | — | 4.91 | 321.1 | 199.1 |
+| hakimel/reveal.js | Dev | 230 | — | 1/1 | 8.177 | 1,668.7 | — | 7,739.2 | — | 321.2 | — | 5.18 | 625.6 | 225.9 |
+| midudev/aprendiendo-react | Native | 10 | 35/7 | 1/1 | 0.004 | 23.9 | 18.2 | 99.9 | 25.3 | 65.8 | 42.6 | 3.31 | 288.4 | 283.1 |
+| alan2207/bulletproof-react | Dev | 168 | — | 1/1 | 0.282 | 87.0 | — | 10,775.3 | — | 312.6 | — | 9.20 | 981.2 | 259.8 |
+| usememos/memos | Vite | 849 | 1206/567 | 1/21 | 10.238 | 2,378.8 | 95.3 | 447.7 | 30.8 | 64.8 | 57.7 | 10.50 | 670.7 | 613.6 |
+| excalidraw/excalidraw | Dev | 1,482 | — | 1/1 | 38.258 | 7,713.5 | — | 23,573.3 | — | 168.5 | — | 36.00 | 2,012.8 | 410.1 |
+| TanStack/query | Native | 9 | 20/4 | 1/1 | 0.007 | 25.1 | 21.2 | 151.2 | 20.5 | 52.9 | 56.1 | 3.59 | 270.7 | 265.5 |
+| gothinkster/react-redux-realworld-example-app | Native | 45 | 266/40 | 1/1 | 0.095 | 53.3 | 23.0 | 135.8 | 21.9 | 49.5 | 39.5 | 3.45 | 278.9 | 273.4 |
+| taniarascia/takenote | Dev | 178 | — | 1/1 | 2.447 | 514.8 | — | 113,369.4 | — | 7,984.4 | — | 45.57 | 989.2 | 362.3 |
+| shadcn-ui/taxonomy | Dev | 188 | — | 1/1 | 1.169 | 258.4 | — | 28,896.4 | — | 2,384.3 | — | 34.18 | 1,868.6 | 284.3 |
+| vercel/commerce ! | Dev | 78 | — | 1/1 | 0.210 | 66.1 | — | 11,378.7 | — | 562.3 | — | 14.64 | 1,194.6 | 256.1 |
+| tldraw/make-real ! | Dev | 68 | — | 1/1 | 1.482 | 321.2 | — | 26,348.8 | — | 11,859.0 | — | 42.67 | 2,142.8 | 556.6 |
+| remix-run/indie-stack | Dev | 69 | — | 1/1 | 0.036 | 56.5 | — | 41,847.9 | — | 2,585.8 | — | 7.30 | 482.4 | 201.1 |
+| antfu/vitesse-lite | Vite | 39 | 99/28 | 1/15 | 0.184 | 72.6 | 19.5 | 126.1 | 25.9 | 55.7 | 38.2 | 3.31 | 288.8 | 283.9 |
+| antfu/vitesse | Vite | 81 | 197/68 | 1/16 | 0.428 | 128.9 | 19.7 | 117.0 | 29.7 | 64.1 | 40.2 | 3.94 | 313.9 | 307.4 |
+| CorentinTh/it-tools | Vite | 498 | 1367/469 | 1/20 | 6.964 | 1,875.8 | 59.7 | 292.1 | 29.4 | 77.5 | 36.7 | 9.85 | 765.6 | 725.4 |
+| louislam/uptime-kuma | Vite | 981 | 1884/832 | 1/20 | 8.164 | 1,877.3 | 68.3 | 315.2 | 33.3 | 66.6 | 52.2 | 7.17 | 573.6 | 524.7 |
+| PanJiaChen/vue-element-admin | Dev | 307 | — | 1/1 | 0.486 | 121.8 | — | 32,258.7 | — | 776.2 | — | 29.71 | 1,584.6 | 457.6 |
+| vuejs/docs | Dev | 515 | — | 1/1 | 3.903 | 825.4 | — | 4,938.1 | — | 97.4 | — | 6.26 | 630.6 | 273.8 |
+| nuxt/hackernews | Dev | 43 | — | 1/1 | 0.150 | 54.0 | — | 16,465.9 | — | 6,402.8 | — | 13.73 | 969.9 | 290.4 |
+| elk-zone/elk ! | Dev | 576 | — | 1/1 | 4.309 | 982.4 | — | 138,796.8 | — | 489.0 | — | 79.11 | 2,947.4 | 472.3 |
+| sveltejs/realworld | Dev | 62 | — | 1/1 | 0.096 | 44.9 | — | 7,583.0 | — | 7,275.4 | — | 6.52 | 593.4 | 213.2 |
+| solidjs/solid-docs | Dev | 418 | — | 1/1 | 8.168 | 1,675.2 | — | 35,020.4 | — | 16,860.3 | — | 26.06 | 1,719.3 | 286.8 |
+| preactjs/preact-www | Dev | 640 | — | 1/1 | 4.616 | 999.2 | — | 13,768.1 | — | 1,664.3 | — | 8.63 | 641.9 | 245.4 |
+| satnaing/astro-paper | Dev | 153 | — | 1/1 | 5.699 | 1,207.0 | — | 22,184.7 | — | 386.4 | — | 10.70 | 911.7 | 239.3 |
+| gothinkster/angular-realworld-example-app ! | Dev | 88 | — | 1/1 | 0.150 | 51.3 | — | 21,358.4 | — | 3,914.5 | — | 17.88 | 1,509.6 | 215.2 |
+
+### SDK web outputs
+
+| Template | First build ms | Rebuild ms | Open rebuilt page ms |
+|---|---:|---:|---:|
+| Miaoda 04 · Game canvas | 30,832.7 | 15,520.5 | 69.3 |
+| Miaoda 05 · Taro H5 | 142,490.1 | 55,968.3 | 204.5 |
+| Miaoda 06 · Mini program web | 8,337.0 | 5,189.4 | 228.2 |
+| Miaoda 07 · Expo Web | 67,811.5 | 21,810.2 | 220.8 |
+
+### Scope and reproduction
+
+Use the [matrix and storage commands](docs/evaluation.md#measure-first-workspace-startup-and-remote-reads). Run cacheable apps one at a time with `node bench/load.mjs node bench/matrix.mjs "$CORPUS" owner/project --deps "$DEPS" --mode latency --nfs --logic --preload --edits 20`. Use `--mode cold --nfs --edits 1` for framework projects. The release binary used `bench-nfs` for the pool checks. The pool runner used managed Chrome. A Dark Room initially reported a failed fetch when the runner stopped the previous server. The retry let pending audio requests finish after each timed edit and before shutdown. The single-file example used the selected HTML. Excalidraw used its workspace tree. The React examples kept their monorepo lockfiles and React Redux used its installed Bun lock.
+
+Dev and SDK checks used the previous release on the unchanged project-script and static-serving paths. These checks ran during other work. Node was 24.22.2 except for TakeNote's webpack script, which used Node 16.20.2 and Dart Sass. Indie Stack used a generated Prisma client. Offline fixtures included the Preact release, mini-program feed and game canvas host. SDK coverage is limited to web output.
+
+TodoMVC, TakeNote, Make Real, Hacker News, Svelte RealWorld and Solid Docs needed a reload to show the edit. Elk timed out on its first launch. Its retry includes a reload after a dynamic import failed. Commerce reported HTTP 500, Make Real an image decode error and Angular an unhandled object. These are specific visible-content checks with limited backend coverage.
+
+## Earlier measurements
 
 ### Why an unrelated file used to take 2.3 seconds
 
 The [previous run](https://github.com/wolvever/livepage-rs/blob/d2968db9384dd9bc5db0c43bd59f61e12e59cdd7/PERF.md) added a standalone TypeScript file. LivePage could patch an existing component and its new import together, but a helper on its own had no existing component to patch. It reserved a worker, set up a private source tree and started Vite before acknowledging the save. The 2.3 s included that work.
 
-We repeated the dashboard storage probe under the same load driver on both versions. Each used one initial trial and 20 timed launches. This probe measures persistence without Chrome. The visible edit measurements above use actual changes to the page.
+We repeated the dashboard storage probe under the same load driver on both versions. Each used one initial trial and 20 timed launches. This probe measures persistence without Chrome. The visible edit measurements use actual changes to the page.
 
 | Dashboard helper addition | Save p95 ms | Vite starts in 21 launches |
 |---|---:|---:|
 | Previous main | 1,173.5 | 21 |
-| This revision | 34.9 | 0 |
+| 451e17f | 34.9 | 0 |
 
 The new path checks syntax, new filenames and project discovery rules. An eligible unreferenced helper reuses the compiled page and advances the displayed revision without a frame reload. The server still waits for the FULL commit. This shortcut covers a limited set of new JS and TS declarations under `src/`. Ambiguous imports, possible name collisions, globs and unfamiliar configuration use Vite.
-
-## Chrome and storage results for 37 apps
-
-All 37 displayed the expected edit. The four rows marked **!** also reported a browser error. A dash means that the test did not measure that operation.
-
-- **Files** counts regular source files in scope. **Scan M/R** counts metadata calls and reads by the Rust cache command on the checkout. **NFS M/R** counts metadata calls and reads for a separate initial transfer. Across the 37 apps the model recorded 37 metadata calls, 169 reads, 123.669 MB and 0 writes.
-- **Fetch** includes 20 ms per metadata call and 5 MB/s transfer. The eight Vite pools verified a pinned cache and stored it locally. The restart and edit checks measured zero remote operations after prefetch. The other 29 projects staged one gzip archive. Dependencies, Chrome, the journal and temporary files were local. Counts exclude local activity inside Node, SDK tools and Chrome.
-- **Native and Vite** show nearest-rank p95 over 20 restarts for URL, Page, Save and Edit. Reveal covers 20 already loaded frames. The first edit request from each new runner took a median 60.8 ms to save. Each CPU and memory sample follows the initial workspace and 20 editor workspaces, before the restart pass.
-- **Dev and SDK** show one launch and one edit each. These checks ran alongside other work, with variable load. Dev includes project startup and a direct file change. SDK measures first static preview after build, then a rebuild plus preview for the edit. These 22 rows have no durable-save p95.
-- **CPU** is cumulative time for live server and Chrome processes. **Total** is the macOS physical memory footprint including Chrome at the time of sampling. Peaks can be higher. Dev samples follow the edit. SDK samples follow 20 repeat navigations and exclude the completed SDK builds.
-
-| Project | Mode | Files | Scan M/R | NFS M/R | MB | Fetch ms | URL ms | Page ms | Save ms | Edit ms | Reveal ms | CPU s | Total MiB | Chrome MiB |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Miaoda 01 · React UI | Vite | 106 | 239/101 | 1/16 | 0.444 | 175.2 | 23.4 | 115.8 | 26.5 | 53.9 | 48.0 | 3.62 | 285.4 | 278.2 |
-| Miaoda 02 · React starter | Vite | 34 | 55/20 | 1/15 | 0.189 | 105.4 | 33.7 | 125.9 | 29.1 | 66.7 | 34.6 | 3.37 | 287.4 | 282.0 |
-| Miaoda 03 · React dashboard | Vite | 242 | 512/237 | 1/17 | 0.983 | 329.6 | 31.9 | 213.3 | 29.7 | 64.4 | 45.4 | 8.16 | 452.3 | 440.2 |
-| Miaoda 04 · Game canvas | SDK | 58 | — | 1/1 | 0.061 | 35.5 | — | 160.9 | — | 27,040.0 | — | 2.27 | 228.0 | 225.8 |
-| Miaoda 05 · Taro H5 | SDK | 44 | — | 1/1 | 0.145 | 57.7 | — | 1,496.8 | — | 58,989.8 | — | 3.31 | 219.1 | 216.6 |
-| Miaoda 06 · Mini program web | SDK | 82 | — | 1/1 | 1.463 | 320.9 | — | 536.9 | — | 9,176.8 | — | 4.52 | 298.4 | 295.9 |
-| Miaoda 07 · Expo Web | SDK | 1,263 | — | 1/1 | 7.437 | 1,600.6 | — | 1,049.3 | — | 26,694.7 | — | 4.28 | 344.8 | 342.3 |
-| gabrielecirulli/2048 | Native | 34 | 83/23 | 1/1 | 0.330 | 99.4 | 26.7 | 125.0 | 313.6 | 351.7 | 48.3 | 4.46 | 336.2 | 330.4 |
-| bradtraversy/50projects50days | Native | 3 | 30/3 | 1/1 | 0.002 | 26.7 | 17.4 | 111.5 | 22.1 | 51.0 | 39.1 | 3.17 | 247.8 | 243.7 |
-| doublespeakgames/adarkroom | Native | 231 | 341/107 | 1/1 | 6.759 | 1,395.0 | 44.6 | 183.1 | 37.6 | 128.1 | 52.2 | 8.89 | 339.1 | 323.5 |
-| simonw/tools | Native | 1 | 18/1 | 1/1 | 0.002 | 24.2 | 20.1 | 113.3 | 20.3 | 51.3 | 35.3 | 3.57 | 288.9 | 284.7 |
-| tastejs/todomvc | Dev | 22 | — | 1/1 | 0.132 | 50.0 | — | 6,170.1 | — | 6,098.4 | — | 4.45 | 380.2 | 196.3 |
-| hakimel/reveal.js | Dev | 230 | — | 1/1 | 8.177 | 1,690.9 | — | 5,194.1 | — | 185.7 | — | 4.13 | 654.0 | 228.2 |
-| midudev/aprendiendo-react | Native | 10 | 35/7 | 1/1 | 0.004 | 25.7 | 21.1 | 96.0 | 21.7 | 51.4 | 44.4 | 3.02 | 272.9 | 267.7 |
-| alan2207/bulletproof-react | Dev | 168 | — | 1/1 | 0.282 | 81.3 | — | 9,764.1 | — | 273.1 | — | 7.95 | 924.4 | 273.1 |
-| usememos/memos | Vite | 849 | 1206/567 | 1/21 | 10.238 | 2,420.6 | 129.0 | 423.0 | 169.2 | 201.5 | 91.5 | 11.34 | 502.9 | 437.1 |
-| excalidraw/excalidraw | Dev | 1,482 | — | 1/1 | 38.258 | 7,684.1 | — | 32,756.9 | — | 227.9 | — | 35.72 | 2,039.1 | 394.7 |
-| TanStack/query | Native | 9 | 20/4 | 1/1 | 0.007 | 27.1 | 23.9 | 136.1 | 24.6 | 57.2 | 52.2 | 3.49 | 255.8 | 249.0 |
-| gothinkster/react-redux-realworld-example-app | Native | 45 | 266/40 | 1/1 | 0.095 | 44.7 | 30.0 | 151.3 | 29.0 | 65.0 | 38.0 | 3.45 | 275.5 | 270.1 |
-| taniarascia/takenote | Dev | 178 | — | 1/1 | 2.447 | 540.9 | — | 64,672.8 | — | 4,091.2 | — | 39.01 | 1,057.5 | 380.5 |
-| shadcn-ui/taxonomy | Dev | 188 | — | 1/1 | 1.169 | 257.0 | — | 58,537.0 | — | 7,456.7 | — | 35.43 | 1,797.6 | 298.2 |
-| vercel/commerce ! | Dev | 78 | — | 1/1 | 0.210 | 73.5 | — | 36,393.9 | — | 1,330.6 | — | 15.62 | 1,180.4 | 281.3 |
-| tldraw/make-real ! | Dev | 68 | — | 1/1 | 1.482 | 326.6 | — | 72,917.9 | — | 26,742.3 | — | 54.37 | 2,078.9 | 541.1 |
-| remix-run/indie-stack | Dev | 69 | — | 1/1 | 0.036 | 34.1 | — | 14,936.2 | — | 1,679.7 | — | 6.38 | 607.8 | 206.4 |
-| antfu/vitesse-lite | Vite | 39 | 99/28 | 1/15 | 0.184 | 70.0 | 22.7 | 118.5 | 94.0 | 111.5 | 45.8 | 3.44 | 274.4 | 269.3 |
-| antfu/vitesse | Vite | 81 | 197/68 | 1/16 | 0.428 | 128.8 | 52.0 | 512.8 | 137.9 | 175.3 | 124.3 | 4.33 | 309.3 | 302.4 |
-| CorentinTh/it-tools | Vite | 498 | 1367/469 | 1/20 | 6.963 | 1,861.5 | 221.7 | 629.4 | 60.2 | 127.5 | 56.4 | 11.15 | 490.5 | 448.2 |
-| louislam/uptime-kuma | Vite | 981 | 1884/832 | 1/20 | 8.164 | 1,918.9 | 84.5 | 376.2 | 139.3 | 167.6 | 58.0 | 8.04 | 444.3 | 392.2 |
-| PanJiaChen/vue-element-admin | Dev | 307 | — | 1/1 | 0.486 | 127.5 | — | 41,085.8 | — | 840.3 | — | 30.30 | 1,696.9 | 448.3 |
-| vuejs/docs | Dev | 515 | — | 1/1 | 3.903 | 825.8 | — | 5,446.6 | — | 82.5 | — | 6.17 | 612.7 | 272.8 |
-| nuxt/hackernews | Dev | 43 | — | 1/1 | 0.150 | 53.0 | — | 21,305.2 | — | 6,209.5 | — | 13.69 | 914.4 | 292.6 |
-| elk-zone/elk ! | Dev | 576 | — | 1/1 | 4.309 | 935.0 | — | 118,507.0 | — | 399.6 | — | 74.75 | 2,375.6 | 488.5 |
-| sveltejs/realworld | Dev | 62 | — | 1/1 | 0.096 | 43.9 | — | 20,179.2 | — | 7,380.4 | — | 6.97 | 593.0 | 213.3 |
-| solidjs/solid-docs | Dev | 418 | — | 1/1 | 8.168 | 1,696.1 | — | 33,819.6 | — | 12,925.8 | — | 29.01 | 2,151.1 | 341.7 |
-| preactjs/preact-www | Dev | 640 | — | 1/1 | 4.616 | 979.2 | — | 10,568.3 | — | 1,921.9 | — | 9.21 | 623.2 | 245.8 |
-| satnaing/astro-paper | Dev | 153 | — | 1/1 | 5.699 | 1,205.1 | — | 82,292.7 | — | 1,689.7 | — | 11.34 | 845.5 | 214.1 |
-| gothinkster/angular-realworld-example-app ! | Dev | 88 | — | 1/1 | 0.150 | 55.1 | — | 27,731.2 | — | 6,725.6 | — | 21.49 | 1,465.0 | 228.3 |
-
-### Scope and reproduction
-
-Use the [matrix and storage commands](docs/evaluation.md#measure-first-workspace-startup-and-remote-reads). Run the cacheable apps one at a time with `node bench/load.mjs node bench/matrix.mjs "$CORPUS" owner/project --deps "$DEPS" --mode latency --nfs --logic --preload --edits 20`. Use `--mode cold --nfs --edits 1` for framework projects. For the unrelated-file test, omit `--change` from `bench/storage.mjs` and add the same load wrapper. The NFS model uses local storage. This test did not contact a live object store.
-
-The pool run used the release binary with `bench-nfs` and the managed Chrome settings. The earlier 277.6 ms page and 11.2 ms save used a different load and browser configuration. They are historical reference points. The single-file project used the selected HTML. Excalidraw used its workspace tree. The React examples kept their monorepo lockfiles and React Redux used its installed Bun lock.
-
-Dev and SDK checks used the prior release on unchanged project-script and static-serving paths. The Elk and Astro retries used this branch. Both retries overlapped part of the load run. Node was 24.22.2 except for TakeNote's webpack script, which used Node 16.20.2 and Dart Sass. Indie Stack used a generated Prisma client. Offline fixtures included the Preact release, mini-program feed and game canvas host. SDK tests covered web output only.
-
-TodoMVC, Taxonomy, Make Real, Hacker News, Svelte RealWorld and Angular needed a reload to show the edit. The first Astro launch changed ports and timed out. Its retry used the assigned port. Elk failed to fetch a module on its first run. The retry includes a wait and a reload after a dynamic import error. Commerce reported HTTP 500, Make Real an image decode error and Angular an unhandled object. Some pages logged blocked resources. The checks cover specific visible changes with limited backend coverage.
-
----
-
-## Earlier measurements
 
 The sections below preserve the prior results for comparison. Their startup clocks and storage paths differ from the first-workspace test above.
 

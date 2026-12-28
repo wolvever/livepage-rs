@@ -36,13 +36,21 @@ fn context(root: &Path) -> Result<String> {
     Ok(hash.finalize().to_string())
 }
 
-fn read(mut input: impl Read, pin: Option<blake3::Hash>) -> Result<([u8; 32], Vec<u8>)> {
+fn read(input: impl Read, pin: Option<blake3::Hash>) -> Result<([u8; 32], Vec<u8>)> {
+    read_sized(input, pin, 0)
+}
+
+fn read_sized(
+    mut input: impl Read,
+    pin: Option<blake3::Hash>,
+    capacity: usize,
+) -> Result<([u8; 32], Vec<u8>)> {
     let mut expected = [0; 32];
     input.read_exact(&mut expected).context("short cache")?;
     if let Some(pin) = pin {
         ensure!(pin.as_bytes() == &expected, "unexpected cache digest");
     }
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(capacity);
     input.take(LIMIT + 1).read_to_end(&mut bytes)?;
     ensure!(
         u64::try_from(bytes.len())? <= LIMIT && blake3::hash(&bytes).as_bytes() == &expected,
@@ -86,10 +94,21 @@ fn pin() -> Result<Option<blake3::Hash>> {
 
 fn cached(dir: &Path, digest: blake3::Hash) -> Option<Vec<u8>> {
     let local = dir.join(format!("{digest}.lp"));
-    if fs::is_symlink(dir) || !fs::symlink_metadata(&local).ok()?.is_file() {
+    if fs::is_symlink(dir) {
         return None;
     }
-    Some(read(fs::open(&local).ok()?, Some(digest)).ok()?.1)
+    let meta = fs::symlink_metadata(&local).ok()?;
+    let len = meta.len().checked_sub(32)?;
+    if !meta.is_file() || len > LIMIT {
+        return None;
+    }
+    // Leave room for the EOF probe without another growth allocation.
+    let capacity = usize::try_from(len + 1).ok()?;
+    Some(
+        read_sized(fs::open(&local).ok()?, Some(digest), capacity)
+            .ok()?
+            .1,
+    )
 }
 
 fn store(dir: &Path, digest: blake3::Hash, bytes: &[u8]) -> Result<()> {
@@ -344,15 +363,7 @@ impl Project {
             }
         }
         let mut graph = Graph::new(pack.entry);
-        graph.apply(&Edit {
-            base: 0,
-            changes: pack
-                .sources
-                .into_iter()
-                .map(|(name, text)| (name, Some(Change::Set(Arc::unwrap_or_clone(text)))))
-                .collect(),
-        })?;
-        graph.draft.revision = 0;
+        graph.draft = livepage_rs::Draft::from_sources(pack.sources)?;
         let mut project = Self::from_parts(root, graph, pack.inputs, pack.assets);
         project.objects = Arc::new(objects::Objects::new(pack.objects)?);
         project.cache_digest = Some(expected);

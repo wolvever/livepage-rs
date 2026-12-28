@@ -39,8 +39,18 @@ export function previewSlot(container, initialUrl) {
 
     let cancel;
     const loaded = new Promise(resolve => {
-      cancel = () => { frame.onload = null; resolve(false); };
-      frame.onload = () => { frame.onload = null; resolve(true); };
+      const origin = new URL(src).origin;
+      const finish = ok => {
+        view.removeEventListener('message', ready);
+        frame.onload = null;
+        resolve(ok);
+      };
+      function ready(event) {
+        if (event.origin === origin && event.source === frame.contentWindow && event.data === 'livepage:ready') finish(true);
+      }
+      view.addEventListener('message', ready);
+      cancel = () => finish(false);
+      frame.onload = () => finish(true);
     });
     spare = {src, frame, cover, loaded, cancel};
     view.addEventListener('pagehide', cancelPending);

@@ -136,7 +136,7 @@ openButton.onclick = () => preview.open();
 closeButton.onclick = () => preview.close();
 ```
 
-The optional second argument starts navigation immediately. Use `warm(nextUrl)` for another selection. Call `open()` to show the pending preview, or `open(url)` to select a specific URL. The slot keeps at most one pending frame beside the active one. A new selection or a `pagehide` event drops any unused frame. Selecting the active preview keeps its state. Calling `open` during loading reveals the same frame. `warm` resolves on the frame load event or returns false if cancelled. Apps can still be waiting for data. Check the rendered content separately when the task requires it.
+The optional second argument starts navigation immediately. Use `warm(nextUrl)` for another selection. Call `open()` to show the pending preview, or `open(url)` to select a specific URL. The slot keeps at most one pending frame beside the active one. A new selection or a `pagehide` event drops any unused frame. Selecting the active preview keeps its state. Calling `open` during loading reveals the same frame. `warm` resolves when the prepared Vite page has run its initial modules or the frame loads. It returns false if cancelled. Apps can still be waiting for data. Check the rendered content separately when the task requires it.
 
 Preload only for the current user. The page runs scripts, uses storage and makes requests immediately. Cross-origin embedding requires the app to permit framing. Closing the frame releases the document. The host must also delete its workspace. Skip preloading if there is no likely next page or the sandbox has little free memory.
 

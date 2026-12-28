@@ -65,7 +65,39 @@ pub fn valid_name(path: &str) -> bool {
         )
 }
 
+fn check_size(bytes: usize, count: usize) -> Result<()> {
+    ensure!(
+        bytes <= MAX_BYTES && count <= MAX_FILES,
+        "draft limit exceeded"
+    );
+    Ok(())
+}
+
 impl Draft {
+    /// Adopt decoded source buffers at revision zero without an intermediate edit.
+    pub fn from_sources(sources: BTreeMap<String, Arc<String>>) -> Result<Self> {
+        let count = sources.len();
+        let bytes = sources.values().map(|text| text.len()).sum();
+        check_size(bytes, count)?;
+        let mut files = BTreeMap::new();
+        for (path, text) in sources {
+            ensure!(valid_name(&path), "invalid source path: {path}");
+            files.insert(
+                path,
+                Some(File {
+                    text,
+                    ..File::default()
+                }),
+            );
+        }
+        Ok(Self {
+            files,
+            count,
+            bytes,
+            ..Self::default()
+        })
+    }
+
     pub(crate) fn freeze(&mut self) -> Result<()> {
         ensure!(
             self.base.is_empty() && !self.is_open(),
@@ -124,10 +156,7 @@ impl Draft {
                 None => 0,
             };
         }
-        ensure!(
-            bytes <= MAX_BYTES && count <= MAX_FILES,
-            "draft limit exceeded"
-        );
+        check_size(bytes, count)?;
         for (path, change) in &edit.changes {
             match change {
                 None => {
