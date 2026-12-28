@@ -423,3 +423,118 @@ test('text guides the agent from a preview to an inspectable page and a deployme
   assert(zip.includes(join(app,'site.zip')),zip);
   assert.doesNotMatch(zip,/--dist/);
 });
+
+test('subcommand help does not need a session',async t=>{
+  const {app}=await setup(t);
+  for(const cmd of ['preview','lint','build','dev','cache','serve','stop','mcp'])
+    assert.match(run(app,cmd,'--help'),new RegExp(cmd));
+  assert.match(run(app,'preview','-h'),/--mobile/);
+  assert.doesNotMatch(run(app,'-C',app,'preview','--help'),/--template/);
+});
+
+test('inspect by role after a write, keep action receipts and screenshot fields',async t=>{
+  const {app}=await setup(t);
+  const path=join(app,'index.html');
+  const html=label=>`<button aria-label="Add" onclick="document.querySelector('h1').textContent='Saved'">+</button><h1>${label}</h1>`;
+  await writeFile(path,html('Before'));
+  raw(app,'dev','-d');
+  await writeFile(path,html('After'));
+  const state=raw(app,'preview','--after','index.html','--mobile','--role','heading','--expect','After','--screenshot','mobile.png');
+  assert.equal(state.text,'After');
+  assert.equal(state.environment.width,390);
+  assert.equal(state.savedRevision,state.revision);
+  assert.equal(state.output,'mobile.png');
+  assert.ok(state.bytes>0&&!state.png);
+  const action=raw(app,'preview','--viewport','480x720','--steps',JSON.stringify([{click:'role:button=Add'}]),'--expect','Saved');
+  assert.equal(action.completed,1);
+  assert.equal(action.started,true);
+  assert.equal(action.environment.width,480);
+  assert.match(fail(app,'preview','--viewport','99999x0'),/viewport/);
+  assert.match(fail(app,'preview','--after','../file'),/project|path/);
+});
+
+test('template creates private source with shared packages and rejects a used destination',async t=>{
+  const {app,blank,dir}=await setup(t);
+  await mkdir(join(app,'node_modules','a'),{recursive:true});
+  await writeFile(join(app,'index.html'),'<h1>Source</h1>');
+  await writeFile(join(app,'.env'),'PRIVATE=1');
+  await rm(blank,{recursive:true});
+  raw(dir,'dev','--template',app,blank,'-d');
+  await assert.rejects(stat(join(blank,'.env')));
+  assert.equal((await stat(join(blank,'node_modules/a'))).ino,(await stat(join(app,'node_modules/a'))).ino);
+  await writeFile(join(blank,'index.html'),'changed');
+  assert.equal(await readFile(join(app,'index.html'),'utf8'),'<h1>Source</h1>');
+  assert.match(fail(dir,'dev','--template',app,blank,'-d'),/exist|unused/);
+});
+
+test('lint --changed narrows a clean run and resets after rule changes',async t=>{
+  const {app}=await setup(t);
+  const bin=join(app,'node_modules/miaoda-react-devkit/node_modules/.bin');
+  await mkdir(bin,{recursive:true});
+  await writeFile(join(app,'index.html'),'<h1>Ready</h1>');
+  await mkdir(join(app,'src'));
+  await writeFile(join(app,'src/a.js'),'one');
+  await writeFile(join(app,'src/b.js'),'two');
+  await writeFile(join(app,'biome.json'),'{}');
+  await writeFile(join(bin,'biome'),`#!/bin/sh
+echo "$@" > flags
+echo '{"diagnostics":[]}'
+`,{mode:0o755});
+  raw(app,'dev','-d');
+  const args=()=>readFile(join(app,'flags'),'utf8');
+  raw(app,'lint','--changed');
+  assert.match(await args(),/ src\s*$/);
+  await writeFile(join(app,'src/a.js'),'new');
+  raw(app,'lint','--changed');
+  assert.match(await args(),/ src\/a.js\s*$/);
+  await writeFile(join(app,'biome.json'),'{"linter":{}}');
+  raw(app,'lint','--changed');
+  assert.match(await args(),/ src\s*$/);
+});
+
+test('a covered control is rejected before click and a mid-click edit reports completion once',async t=>{
+  const {app}=await setup(t);
+  const {createServer}=await import('node:http');
+  const {promisify}=await import('node:util');
+  const {execFile}=await import('node:child_process');
+  const path=join(app,'index.html');
+  let clicks=0;
+  const server=createServer(async(_,response)=>{
+    clicks++;
+    await writeFile(path,'<h1>Changed</h1>');
+    response.writeHead(204).end();
+  });
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  t.after(()=>server.close());
+  await writeFile(path,`<button id="covered">Hidden</button>
+    <button id="add" onclick="fetch('http://127.0.0.1:${server.address().port}/',{mode:'no-cors'})">Add</button>
+    <div style="position:fixed;top:0;left:0;width:55px;height:50px"></div>`);
+  raw(app,'dev','-d');
+  const step=id=>JSON.stringify([{click:'#'+id}]);
+  const blocked=JSON.parse(fail(app,'preview','--steps',step('covered'),'--json'));
+  assert.match(blocked.error,/covered/);
+  assert.equal(blocked.started,false);
+  assert.equal(blocked.completed,0);
+  const action=promisify(execFile)(bin,['preview','--steps',step('add'),'--expect','Never','--wait','2000','--json'],{cwd:app});
+  await assert.rejects(action,error=>{
+    const receipt=JSON.parse(error.stdout);
+    assert.equal(receipt.code,'stale_revision');
+    assert.equal(receipt.started,true);
+    assert.equal(receipt.completed,1);
+    return true;
+  });
+  assert.equal(clicks,1);
+});
+
+test('the active sandbox retains edits across an agent pause and a reload',async t=>{
+  const {app}=await setup(t);
+  await writeFile(join(app,'index.html'),`<button onclick="localStorage.note='Saved';this.textContent='Edited'">Add</button>
+    <h1></h1><script>document.querySelector('h1').textContent=localStorage.note||'New'</script>`);
+  raw(app,'dev','-d');
+  raw(app,'preview','--steps','[{"click":"button"}]','--expect','Edited');
+  await new Promise(resolve=>setTimeout(resolve,4000));
+  assert.equal(raw(app,'preview','--sandbox','button').text,'Edited');
+  const refreshed=raw(app,'preview','--reload','--expect','Saved');
+  assert.match(refreshed.text,/Add/);
+  assert.doesNotMatch(refreshed.text,/Edited/);
+});

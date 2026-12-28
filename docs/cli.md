@@ -2,6 +2,20 @@
 
 Run `livepage` or `livepage dev` in a trusted project. Open the printed URL and edit files directly. The [migration guide](migration.md) covers removed commands.
 
+## Start from a prepared folder
+
+Install dependencies once in a trusted starter and leave it in place.
+
+```sh
+livepage cache ./starter --vite
+livepage dev --template ./starter ./shop --vite -d
+livepage -C ./shop preview --after src/App.tsx --role heading --expect Welcome --wait 5000
+```
+
+Use a new folder outside the starter. For a short name such as `miaoda-react`, set `LIVEPAGE_TEMPLATES` to the parent directory. An existing local path takes precedence. The new project gets its own source files, session and build directories. Copy-on-write depends on the filesystem. LivePage skips Git metadata, dependency folders, dist, environment files and npmrc files. Source symlinks are rejected. Check other files for secrets before publishing.
+
+On Unix, package links point to the starter's installed packages. Treat the starter as read-only. To change dependencies, stop the preview, move the generated node_modules aside, install privately with the project's package manager, then restart. Other platforms need a private install. Local Vite reads the starter's default prepared page only if the inputs and Vite path still match. Prepare a new version after dependency changes.
+
 ## One process, several projects
 
 ```sh
@@ -76,6 +90,10 @@ Run a step only when the task calls for it. Use the reference from the current i
 
 A plain preview uses the current session. Add a selector to inspect the first match, `--viewer ID` to select one open tab, or `--expect TEXT` to wait for a substring. Use `--wait MS` up to 5,000 ms. A screenshot captures the sandbox page. It may differ from a user's signed-in tab. Use `--json` for structured results. Failed checks exit with a nonzero status.
 
+After a direct edit use `--after FILE` with the relative source path. LivePage hashes the current text and waits for that revision. Use `--mobile` for 390×844 or `--viewport 1440x900` to check responsive layouts. These options set the sandbox viewport. They leave the browser identity and input devices unchanged. Each call defaults to 1280×720. After actions, run `preview --reload --expect TEXT` within 30 seconds to check persistence. Switching workspaces or memory pressure can discard sandbox state earlier. Screenshots with `--json` include the path, byte count and inspection fields.
+
+For quick feedback use `lint --changed` after a clean lint. A live worker can narrow Biome and ESLint to changed scripts under src. Full checks run on a cold worker, after errors, deletions or rule changes, and for large trees. TypeScript checks the project and reuses incremental state with installed tsgo. Project tools take precedence over nested Miaoda devkit tools. Run `lint` before release.
+
 ## Actions and project development
 
 ```sh
@@ -88,7 +106,11 @@ livepage -C ./shop build --zip site.zip
 
 Use `--vite` for a trusted local project with an installed Vite and `index.html`. This starts the project development server. The [engine table](web-preview.md) explains how the automatic choice works. Stop the running session before switching to Vite development.
 
-`--steps` runs in the sandbox. It accepts a unique CSS selector or an `@` reference from a recent sandbox inspection. If the reference expired, inspect again. Avoid repeating a click when checking the result of a previous action. Use `--expect` or `--route` on a read.
+`--steps` runs in the sandbox. It accepts a unique CSS selector, a visible role such as `role:button=Save` or an `@` reference from a recent sandbox inspection. If the reference expired, inspect again. Avoid repeating a click when checking the result of a previous action. Use `--expect` or `--route` on a read.
+
+Inspect `started` and `completed` even on `stale_revision`. A click may have run before a later edit arrived. Null means the outcome is unknown. Check the current page before retrying. Role matching covers common HTML controls, headings, strong text and explicit roles in the app document. It does not implement the full accessibility tree.
+
+A local Vite production builder stays available for up to 20 idle seconds. Edits to existing scripts, Vue components and CSS under src can reuse its working directory and builder. Vite still runs a build. New files and configuration changes require fresh setup. Repeat the same build on an unchanged revision to reuse the release. Use `build --vite --zip site.zip` for the current release. Use `build --dist dist --zip site.zip` to include every file already in the output folder, including earlier hashed assets.
 
 ### Cached previews
 

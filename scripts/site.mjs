@@ -42,7 +42,7 @@ function changes(previous,next){
   const edits=Object.create(null);
   for(const [name,data] of Object.entries(next)){
     if(previous[name]===data)continue;
-    if(!Object.hasOwn(previous,name)||!/^src\/.*\.(?:[jt]sx?|vue)$/.test(name))return;
+    if(!Object.hasOwn(previous,name)||!/^src\/.*\.(?:[mc]?[jt]sx?|vue|css)$/.test(name))return;
     edits[name]=data;
   }
   return edits;

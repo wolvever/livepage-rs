@@ -126,6 +126,25 @@ function observe(win){
   };
 }
 const doc=()=>document.querySelector('iframe[data-livepage]')?.contentDocument??document;
+// Resolve against the app document for both the viewer and the private browser.
+function rendered(node){
+  const style=node.ownerDocument.defaultView.getComputedStyle(node);
+  return !!node.getClientRects().length&&style.visibility==='visible'&&style.opacity!=='0'&&!node.closest('[hidden],[inert],[aria-hidden=true]');
+}
+function controlName(node){
+  const ids=node.getAttribute('aria-labelledby');
+  const label=ids?.split(/\s+/).map(id=>node.ownerDocument.getElementById(id)?.textContent).join(' ').trim();
+  return (label||node.getAttribute('aria-label')||node.labels?.[0]?.innerText||node.placeholder||node.innerText||'').trim();
+}
+function appMatches(root,key){
+  if(!key.startsWith('role:'))return root.querySelectorAll(key);
+  const [,role,label]=/^role:([a-z-]+)(?:=([\s\S]*))?$/.exec(key)??[];
+  if(!role)throw Error('Use role:ROLE or role:ROLE=LABEL');
+  const native={heading:'h1,h2,h3,h4,h5,h6',button:'button,input[type=submit]',textbox:'input:not([type]),input[type=text],textarea',
+    searchbox:'input[type=search]',link:'a[href]',checkbox:'input[type=checkbox]',strong:'strong,[data-streamdown=strong]'};
+  const selectors=['[role="'+role+'"]',Object.hasOwn(native,role)&&native[role]].filter(Boolean);
+  return Array.from(root.querySelectorAll(selectors.join(','))).filter(n=>rendered(n)&&(!n.hasAttribute('role')||n.getAttribute('role')===role)&&(label==null||controlName(n)===label));
+}
 const controls=sandbox?sandboxControls():null;
 const route=()=>doc().location.href==='about:srcdoc'?site.dataset.path:doc().location.pathname;
 if(viewer || sandbox){
@@ -137,17 +156,21 @@ if(viewer || sandbox){
     try{
       if(query.route && query.route!==result.route)throw Error('Wrong route');
       if(attempted!==mounted)throw Error('Render failed');
-      const matches=query.selector?root.querySelectorAll(query.selector):[root.body];
+      const matches=query.selector?appMatches(root,query.selector):[root.body];
       result.matches=matches.length;
-      if(!matches.length)throw Error('No matching element');
+      if(!matches.length){
+        result.text=root.body.innerText.trim().slice(0,240);
+        throw Error('No matching element');
+      }
       const el=matches[0],rect=el.getBoundingClientRect();
       const style=root.defaultView.getComputedStyle(el);
       result.text=(el.innerText??el.textContent).trim().slice(0,4096);
-      result.visible=!!el.getClientRects().length && style.visibility!=='hidden';
+      result.visible=rendered(el);
       result.bounds={x:rect.x,y:rect.y,width:rect.width,height:rect.height};
       result.style={color:style.color,background:style.backgroundColor,fontSize:style.fontSize};
-      result.controls=Array.from(el.querySelectorAll('a,button,input,textarea,select,[role=button]')).slice(0,40)
-        .map(node=>({ref:controls?.ref(node),tag:node.localName,label:(node.getAttribute('aria-label')||node.placeholder||node.innerText||'').trim().slice(0,100),disabled:!!node.disabled}));
+      result.controls=Array.from(el.querySelectorAll('a,button,input,textarea,select,[role=button]')).filter(rendered).slice(0,40)
+        .map(node=>({ref:controls?.ref(node),tag:node.localName,label:controlName(node).slice(0,100),disabled:!!node.disabled}));
+      if(query.expect!=null&&!result.visible)throw Error('Matching element is hidden');
       if(query.expect!=null&&!result.text.includes(query.expect))throw Error('Expected text missing');
       result.ok=!issues.length;
     }catch(e){result.ok=false;result.error=e.message}
@@ -397,6 +420,7 @@ if(sandbox)globalThis.livepageCheck=async (q,patch)=>{
   if(q==null)return {revision:attempted};
   const deadline=performance.now()+10000;
   while(attempted==null&&performance.now()<deadline)await pause(10);
+  if(q.steps&&q.base!==attempted)return {...livepageInspect(),started:false,completed:0,ok:false,error:'Revision changed before actions'};
   const actions=q.steps?await controls.run(q.steps):null;
   if(actions?.error)return {...livepageInspect(),...actions};
   if(q.waitMs && q.expect==null)await pause(q.waitMs);
@@ -407,13 +431,13 @@ if(sandbox)globalThis.livepageCheck=async (q,patch)=>{
     await pause(16);
     result=livepageInspect(q);
   }
-  if(actions)result.completed=actions.completed;
+  if(actions)Object.assign(result,actions);
   if(q.screenshot&&!result.error){
     const root=doc();
     await root.fonts.ready;
     const win=root.defaultView;
     if(q.selector){
-      const box=root.querySelector(q.selector).getBoundingClientRect();
+      const box=appMatches(root,q.selector)[0].getBoundingClientRect();
       const frame=win.frameElement?.getBoundingClientRect();
       result.clip={x:box.x+(frame?.x??win.scrollX),y:box.y+(frame?.y??win.scrollY),width:box.width,height:box.height};
     }else{

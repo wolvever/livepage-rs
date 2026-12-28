@@ -36,9 +36,22 @@ fn conflict(msg: &str) -> Response {
     (StatusCode::CONFLICT, Json(json!({"error":msg}))).into_response()
 }
 fn stale(app: &App, base: u64) -> Response {
+    stale_receipt(app, base, None)
+}
+
+fn stale_receipt(app: &App, base: u64, actions: Option<&Value>) -> Response {
     let s = app.status();
-    (StatusCode::CONFLICT,Json(json!({"code":"stale_revision","error":format!("Expected r{base}, found r{}. Run livepage preview.",s.revision),
-        "base":base,"revision":s.revision,"savedRevision":s.saved}))).into_response()
+    let mut value = json!({"code":"stale_revision","error":format!("Expected r{base}, found r{}. Run livepage preview.",s.revision),
+        "base":base,"revision":s.revision,"savedRevision":s.saved,"started":false,"completed":0});
+    if let Some(receipt) = actions {
+        value["started"] = receipt["started"].clone();
+        value["completed"] = receipt["completed"].clone();
+        value["error"] = json!(format!(
+            "Preview changed from r{base} to r{}. Inspect state before repeating actions.",
+            s.revision
+        ));
+    }
+    (StatusCode::CONFLICT, Json(value)).into_response()
 }
 
 async fn read(Extension(app): Extension<Shared>, uri: Uri) -> Response {
@@ -86,7 +99,12 @@ async fn preview(Extension(app): Extension<Shared>, Json(input): Json<Value>) ->
     let Ok(q) = Preview::deserialize(&input) else {
         return bad("invalid preview parameters");
     };
-    let sandbox = q.sandbox == Some(true);
+    let sandbox = q.sandbox == Some(true) || q.viewport.is_some() || q.reload == Some(true);
+    if let Some([w, h]) = q.viewport
+        && (w == 0 || h == 0 || w > 4096 || h > 4096 || w * h > 8_000_000)
+    {
+        return bad("viewport requires 1-4096 pixels per side and at most 8 MP");
+    }
     if let Some(steps) = &q.steps
         && (!sandbox || steps.is_empty() || steps.len() > 16 || steps.iter().any(|s| !s.valid()))
     {
@@ -166,6 +184,9 @@ async fn preview(Extension(app): Extension<Shared>, Json(input): Json<Value>) ->
         }
     }
     let mut query = input;
+    if sandbox {
+        query["sandbox"] = json!(true);
+    }
     loop {
         let live = !sandbox && app.status().clients > 0;
         let receipt = if (!inspect && q.after.is_none())
@@ -202,6 +223,9 @@ async fn preview(Extension(app): Extension<Shared>, Json(input): Json<Value>) ->
             return result;
         }
         query = json!(q);
+        if sandbox {
+            query["sandbox"] = json!(true);
+        }
     }
 }
 
@@ -235,6 +259,7 @@ async fn examine(app: Shared, mut query: Value, summary: Option<Value>) -> Respo
             .into_response();
     }
     query["base"] = json!(revision);
+    let steps = query.get("steps").is_some();
     let result = if summary.is_some() {
         let live = app.viewers.lock().is_ok_and(|v| !v.is_empty());
         if query["sandbox"] != true
@@ -296,7 +321,12 @@ async fn examine(app: Shared, mut query: Value, summary: Option<Value>) -> Respo
             }
             Json(value).into_response()
         }
-        Ok(_) => stale(&app, revision),
+        Ok(value) => stale_receipt(&app, revision, steps.then_some(&value)),
+        Err(e) if steps => {
+            let message = format!("{e}. Inspect before repeating actions.");
+            let body = json!({"error":message, "started":null, "completed":null});
+            (StatusCode::CONFLICT, Json(body)).into_response()
+        }
         Err(e) => conflict(&e.to_string()),
     }
 }

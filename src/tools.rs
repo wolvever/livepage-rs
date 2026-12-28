@@ -175,29 +175,16 @@ fn batch(
         if job.reply.send(result).is_err() || stopped {
             break None;
         }
-        let Some(next) = (if script == "vite-dev.mjs" {
-            if job.input["warm"] == true {
-                let mut next = None;
-                for _ in 0..60 {
-                    if crate::limits::pressure() {
-                        break;
-                    }
-                    match rx.recv_timeout(Duration::from_millis(250)) {
-                        Ok(j) => {
-                            next = Some(j);
-                            break;
-                        }
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                        Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    }
-                }
-                next
-            } else {
-                rx.recv().ok()
+        let idle_ms = match script {
+            "vite-dev.mjs" if job.input["warm"] != true => None,
+            "vite-dev.mjs" => Some(15000),
+            "check.mjs" => Some(60000),
+            "tools.mjs" if job.input["owner"].is_string() && job.input["preview"] == false => {
+                Some(20000)
             }
-        } else {
-            rx.recv_timeout(Duration::from_millis(1500)).ok()
-        }) else {
+            _ => Some(1500),
+        };
+        let Some(next) = next_job(rx, idle_ms) else {
             break None;
         };
         first = false;
@@ -210,6 +197,23 @@ fn batch(
         slot.recycle();
     }
     Ok(pending)
+}
+
+fn next_job(rx: &mpsc::Receiver<Job>, idle_ms: Option<u64>) -> Option<Job> {
+    let Some(ms) = idle_ms else {
+        return rx.recv().ok();
+    };
+    for _ in 0..ms / 250 {
+        if crate::limits::pressure() {
+            break;
+        }
+        match rx.recv_timeout(Duration::from_millis(250)) {
+            Ok(j) => return Some(j),
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+    None
 }
 
 // Keep one source index beside the live Vite worker. Most entries are shared
