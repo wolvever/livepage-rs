@@ -933,7 +933,7 @@ impl Project {
                 })?;
             self.waiting = false;
         }
-        if let Some(pending) = self.pending.take()
+        if let Some(mut pending) = self.pending.take()
             && let Some(frame) = &self.frame
             && frame.revision + 1 == self.graph.draft.revision
             && !self.graph.draft.is_open()
@@ -949,12 +949,16 @@ impl Project {
             self.pending = Some(pending);
             return Ok(frame);
         }
-        if self.dev.is_none()
-            && let Some(layers) = &self.layers
+        if let Some(layers) = self
+            .layers
+            .as_ref()
+            .or_else(|| self.dev.as_ref().map(|dev| &dev.layers))
             && let Some(frame) = &self.frame
             && frame.dev_port.is_none()
             && let Some(site) = &frame.site
-            && crate::prepared::component::standalone(&self.graph.draft, &layers.files)
+            && (crate::prepared::rewrite::unreferenced(&self.graph.draft, site, &layers.files)
+                || self.dev.is_none()
+                    && crate::prepared::component::standalone(&self.graph.draft, &layers.files))
         {
             return self.site(Backend::Prepared(Arc::clone(site)));
         }

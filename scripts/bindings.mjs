@@ -1,5 +1,6 @@
 // Only the prepared preview has live bindings. Deployment builds always
 // consume the unmodified app. Keep the binding inside the framework tree.
+import {catalog} from './precompile.mjs';
 import {createHash} from 'node:crypto';
 import {relative} from 'node:path';
 import {parse as jsx} from '@babel/parser';
@@ -10,6 +11,48 @@ const runtime={
   react:`import * as React from 'react';
     import * as jsx from 'react/jsx-runtime';
     const {useSyncExternalStore}=React;
+    // Only sandbox Chrome warms installed browser libraries. User components
+    // and non-sandbox previews always load on demand.
+    globalThis.__lpWarm=()=>Promise.allSettled(['lucide-react','streamdown','date-fns']
+      .filter(id=>Object.hasOwn(optional,id)).map(id=>optional[id]()));
+    globalThis.__lpStyle=(path,version)=>new Promise((resolve,reject)=>{
+      const old=[...document.querySelectorAll('link[rel=stylesheet]')].find(el=>new URL(el.href).pathname.endsWith('/'+path));
+      if(!old)return reject(Error('No stylesheet for '+path));
+      const link=old.cloneNode();
+      link.onload=()=>{old.remove();resolve()};
+      link.onerror=()=>{link.remove();reject(Error('Failed to update '+path))};
+      link.href=old.href.split('?')[0]+'?lp='+version;
+      old.after(link);
+    });
+    const load=async change=>{
+      const loaded=globalThis.__lpVersion===change.version?[]:await Promise.all(Object.keys(change.imports).map(async id=>{
+        const mod=await optional[id]();
+        for(const name of change.imports[id])
+          if(!Object.hasOwn(mod,name))throw Error(id+' has no export '+name);
+        return [id,mod];
+      }));
+      if(change!==globalThis.__lpEdit)return;
+      let style=document.querySelector('style[data-lp-edit]');
+      if(!style){
+        style=document.createElement('style');
+        style.dataset.lpEdit='';
+        document.head.append(style);
+      }
+      if(style.textContent!==change.css)style.textContent=change.css;
+      if(globalThis.__lpVersion!==change.version){
+        globalThis.__lpVersion=change.version;
+        const modules=Object.fromEntries(loaded);
+        globalThis.__lpComponents={[change.key]:lookup=>change.factory(id=>{
+          if(!Object.hasOwn(modules,id))return lookup(id);
+          const exports=Object.create(modules[id]);
+          Object.defineProperty(exports,'__esModule',{value:true});
+          return exports;
+        })};
+        dispatchEvent(new Event('lp:value'));
+      }
+    };
+    globalThis.__lpApply=()=>globalThis.__lpReady=load(globalThis.__lpEdit);
+    if(globalThis.__lpEdit)globalThis.__lpApply();
     export function component(key,original,imports){
       let current=original,version;
       const snapshot=()=>{
@@ -118,8 +161,9 @@ function boundary(body,src,name,changes,used){
     'export default __LpComponent("'+key+'",'+local+',()=>({'+refs.join(',')+'}));'});
 }
 
-export function bindings(root,files,project){
+export function bindings(root,files,project,automatic=true){
   const supported=new Set();
+  const imports=automatic?catalog(root,files):null;
   for(const [name,min] of [['vue',3],['react',18]]){
     try{if(parseInt(project(name+'/package.json').version)>=min)supported.add(name)}catch{}
   }
@@ -160,18 +204,28 @@ export function bindings(root,files,project){
     return {code:src,map:null};
   }
   return {
-    name:'livepage-bindings',enforce:'pre',
+    name:'livepage-bindings',enforce:'pre',api:imports,
     // Only prepared previews run in the modern viewer. Preserve explicit
     // project settings and leave deployment builds alone.
     config({build={}}){
       return {build:{
+        ...(imports&&supported.has('react')&&build.cssMinify==null?{cssMinify:false}:{}),
         ...(build.target==null?{target:'es2022'}:{}),
         ...(build.modulePreload==null?{modulePreload:{polyfill:false}}:{})
       }};
     },
+    configResolved(config){if(supported.has('react'))imports?.configure(config)},
+    generateBundle(){imports?.emit(this)},
+    transform(code,id){
+      if(!imports||!supported.has('react')||!id.endsWith('.css')||id.endsWith('.module.css'))return;
+      const name=relative(root,id).replaceAll('\\','/');
+      if(!name.startsWith('src/')||files[name]!==code||code.length>131072||/@(?:import|charset|tailwind|apply|layer)|url\(/i.test(code))return;
+      const mark='/*lp-'+createHash('sha256').update(name).digest('hex')+'*/';
+      return {code:mark+'\n'+code+'\n'+mark,map:null};
+    },
     resolveId(id){if(id==='livepage:react'||id==='livepage:vue')return '\0'+id},
     load(id){
-      if(id==='\0livepage:react')return prepareImports(files)+runtime.react;
+      if(id==='\0livepage:react')return (imports?.code()??'const optional={};')+prepareImports(files)+runtime.react;
       if(id==='\0livepage:vue')return runtime.vue;
       // A project's React compiler may also run in the first transform
       // phase. Match immutable snapshot bytes before it rewrites the JSX.

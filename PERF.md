@@ -2,7 +2,83 @@
 
 28 December 2026 · Apple M1, 16 GiB, external T7, Chrome 159.0.8154.113. Seven Miaoda projects and [30 pinned public projects](bench/projects.json).
 
-## Field Notes first edit and shared installs
+## Four-file Field Notes rewrite with fresh Chrome
+
+28 December 2026 · Miaoda React release/1217, React 18.3.1, Vite 8.3.8, Node 24.22.2. A four-file rewrite starts at the sample page. A separate first-edit test starts with the finished app. Both caches use the installed starter dependencies and **no** `livepage.imports` hints.
+
+### Where the 9.82 seconds went
+
+The earlier 9,819 ms result included a switch from the cached page to Vite development. The new page imported two new helpers, local UI, icons, Markdown and a new stylesheet. Sharing the install saved package work, but the previous preview could only replace a component using known exports.
+
+A [replay on the previous main](https://github.com/wolvever/livepage-rs/tree/33233ad16196f8143948e7d8fce097215cfc5fd4) took 9,509 ms, including 191 ms writing the files. The first server render took 2,434 ms. It included importing Vite (364 ms), preparing files (16 ms) and creating the server (1,668 ms, including 791 ms for configuration). Background graph work took 1,343 ms and overlapped subsequent work. The first journal sync took 0.58 ms. The total also includes Chrome loading the development page and the DOM check. These spans overlap. They do not explain every millisecond. Sampled CPU was 12.22 s and peak footprint was 1,219 MiB in that single replay.
+
+Vite now prepares split chunks for selected installed libraries and UI components. The project's own Tailwind scan includes common utilities. Rust compiles the changed component and eligible helpers. A new plain stylesheet can change without remounting React. Existing linked stylesheets can update in place when the source region is intact. LivePage can also append plain rules after compiled CSS. Unsupported changes still use Vite. Production builds read the actual sources.
+
+This shifts work into cache creation. The starter cache grew from 421,342 to 6,964,405 bytes. One refresh spent 5,958 ms in Vite compilation. An early on-demand trial fetched 18 resources (1.39 MB decoded) when the page first used the new imports. Sandbox Chrome now warms Lucide, Streamdown and date-fns when available on the prepared starter. Ordinary browsers load optional imports on demand.
+
+### Timed replay on the release binary
+
+Times are milliseconds. Each of the 80 trials started a new project, daemon and full Chrome process with an empty profile. The first edit followed the first DOM check immediately. The rewrite trials also have two later edits. Every check required the expected DOM, the prepared engine and matching saved and visible revisions. CSS checks also required the new computed color.
+
+| Edit through checked result | Trials | Median | p95 | Max | Under 100 ms |
+|---|---:|---:|---:|---:|---:|
+| First edit, four-file rewrite | 40 | 228.1 | 430.0 | 519.6 | 3/40 |
+| Four source writes only | 40 | 92.5 | 232.6 | 305.0 | 24/40 |
+| Last write return to check | 40 | 137.4 | 245.8 | 250.0 | 10/40 |
+| Later caption change | 40 | 64.9 | 146.1 | 217.4 | 31/40 |
+| Later CSS change | 40 | 30.9 | 155.2 | 232.8 | 37/40 |
+| First edit, existing app CSS | 20 | 60.0 | 139.0 | 182.5 | 14/20 |
+| First edit, automatic date-fns import | 20 | 115.5 | 192.4 | 266.4 | 8/20 |
+
+| Launch and service footprint | Median URL (ms) | Initial check (ms), median / p95 | CPU (s), median / p95 | Peak MiB, median / p95 / max |
+|---|---:|---:|---:|---:|
+| Starter to Field Notes | 972 | 1,506 / 13,012 | 1.41 / 1.60 | 224 / 248 / 252 |
+| Field Notes, first CSS | 1,128 | 1,652 / 6,788 | 1.43 / 1.53 | 229 / 236 / 238 |
+| Field Notes, first import | 740 | 1,221 / 4,064 | 1.41 / 1.52 | 232 / 241 / 241 |
+
+**The 100 ms p95 goal was missed.** All 80 first edits stayed on the prepared page. The four-file median fell to 228 ms versus one previous 9,819 ms observation. That comparison has no previous p95. In 16 of the 40 rewrites the direct writes alone took at least 100 ms. Time after the last write also exceeded the budget at p95. It includes remaining watcher work, persistence, the CLI, Chrome imports, rendering and verification. These timings do not isolate Chrome. The two parts of each individual rewrite sum to the total. Their percentiles do not.
+
+The launch clock starts before `dev --template STARTER NEW_DIR --vite -d`. URL time ends when the command returns. The initial check includes launch and the first successful sandbox DOM query. For the rewrite, the edit clock starts before creating the first directory. It includes writing 35,371 bytes in two TS helpers, one CSS file and the page component, in that order. Source bytes were already in memory. It stops when `preview --sandbox .brand-caption --after src/pages/SamplePage.tsx --expect "Personal notebook" --wait 5000 --json` returns. Display scanout is outside this measurement. The caption edit changes Personal to Private. The CSS edit adds a color rule. On the finished app the first edit alternates between appending the same CSS rule and importing `format` from date-fns to render a year.
+
+The tests set `LIVEPAGE_VITE_WARM=0` and `LIVEPAGE_BROWSER_WARM=1`. Two LivePage workers, V8 old space 512 MiB, semi-space 4 MiB. The runs kept all samples. No sleeps, separate builds or test suites ran during measurement. The host was busy. Its one-minute load averages were 24.59, 41.05 and 33.08 at the start, between groups and at the end. Percentiles use nearest rank. CPU sums the latest observed user and system CPU times per process. Peak memory is the largest simultaneous sum of macOS physical footprints. Sampling every 200 ms after the command returned covered LivePage and its children, including Chrome. Sampling can miss short-lived processes. It excludes Codex and separate CLI processes. The rewrite resource row covers all three edits. The other rows cover one first edit each.
+
+### One durable batch against a shared cache
+
+A separate 20-run test opened a fresh daemon, Chrome profile and private store with `serve STARTER --cache FILE.lp`. After the sample page check, one `POST /v2/editor/draft` sent the same four sources as `changes` with `base: 0`. The next `POST /v2/preview` checked the caption and saved revision 1. All 20 passed. This uses a private SQLite overlay with FULL sync. It avoids creating a checkout and running the CLI for each check. Agents that require physical source files should use the checkout results above.
+
+| Shared-cache operation | Median (ms) | p95 (ms) |
+|---|---:|---:|
+| Launch through initial check | 1,088.3 | 16,448.3 |
+| Four-file commit | 92.5 | 171.2 |
+| Preview after commit | 55.5 | 64.8 |
+| Commit through verified preview | 151.8 | 236.0 |
+
+6/20 total edits finished under 100 ms. All 20 post-commit preview checks took less than 100 ms. The slowest launch took 26.48 s. Median sampled CPU was 1.36 s. Median peak footprint was 208.6 MiB.
+
+### One new Codex Desktop chat
+
+The chat used the local LivePage skill, the same four fixed files and isolated browser storage. It created and edited a Markdown note, reloaded it, checked the rendered text and took desktop and mobile screenshots. I reviewed the 1440×900 and 390×844 images. All three lint passes were clean. All 406 ZIP entries matched a fresh directory export byte for byte. The ZIP was 15,474,265 bytes.
+
+| Step | Time or count |
+|---|---:|
+| Turn elapsed | 152.03 s |
+| Launch / initial sample page check | 156 / 1,066 ms |
+| Four-file rewrite, including 204 ms of writes | 326 ms |
+| Create / edit / reload note | 70 / 42 / 171 ms |
+| Desktop / mobile screenshots | 124 / 100 ms |
+| Caption / CSS edit through check | 379 / 96 ms |
+| Full / changed / final lint | 1,904 / 1,455 / 952 ms |
+| First / second directory build | 5,968 / 3,049 ms |
+| ZIP / separate export / compare | 370 / 450 / 74 ms |
+| Sampled service CPU / peak footprint | 18.64 s / 1,552 MiB |
+| Preview commands / command retries | 9 / 0 |
+| Codex tool calls | 16 |
+| Input tokens / cached input / uncached input | 373,919 / 358,366 / 15,553 |
+| Output / total tokens | 4,625 / 378,544 |
+
+The Desktop token counter includes repeated context reads. The call count uses recorded tool invocations. One initial environment check returned a nonzero status. All LivePage commands succeeded. Internal browser retries were not reported. This single session includes lint, builds and model time. It is separate from the latency distribution.
+
+## Earlier Field Notes first edit and shared installs
 
 28 December 2026 · Miaoda React release/1217, React 18.3.1, Vite 8.3.8, Node 24.22.2. The app uses Tailwind, Streamdown and local note storage. The tests used separate projects and browser storage. No private app source is included.
 
@@ -42,7 +118,7 @@ The clock starts before writing `src/pages/SamplePage.tsx` and stops when `previ
 | Previous main, new import | 10,516 ms | 10.21 s | 1,284 MiB | Vite dev |
 | New shared pnpm install, starter to full app | 9,819 ms | 11.39 s | 1,245 MiB | Vite dev |
 
-**The four-file rewrite still takes seconds.** It replaced the placeholder page and added two TypeScript files, a stylesheet, new imports and new class names. LivePage used Vite for that graph. A shared install removes package installation work. Prepared React updates cover eligible components and known exports. Keep the import list short because those modules load with the preview. The [CLI guide](docs/cli.md#prepare-imports-for-future-react-edits) gives the setup.
+**The previous four-file rewrite took seconds.** It replaced the placeholder page and added two TypeScript files, a stylesheet, new imports and new class names. LivePage used Vite for that graph. A shared install removes package installation work. Prepared React updates cover eligible components and known exports. Keep the import list short because those modules load with the preview. The [CLI guide](docs/cli.md#prepare-imports-for-future-react-edits) gives the setup.
 
 ### Codex Desktop check
 

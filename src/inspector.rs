@@ -288,7 +288,8 @@ impl Tab {
             crate::limits::available_mib() >= crate::limits::browser_budget(reserve),
             "insufficient memory for Chrome"
         );
-        let dir = tempfile::tempdir()?;
+        // Keep disposable Chrome profile churn out of the macOS search index.
+        let dir = tempfile::Builder::new().suffix(".noindex").tempdir()?;
         let (parent, child) = UnixStream::pair()?;
         parent.set_read_timeout(Some(Duration::from_secs(12)))?;
         parent.set_write_timeout(Some(Duration::from_secs(3)))?;
@@ -328,6 +329,7 @@ impl Tab {
                 "--enable-automation",
                 "--disable-extensions",
                 "--disable-default-apps",
+                "--incognito",
                 "--disable-sync",
                 "--no-startup-window",
                 "--renderer-process-limit=1",

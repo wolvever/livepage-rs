@@ -2,6 +2,7 @@
 // Do not put /site/ URLs into a release archive.
 pub mod binding;
 pub mod component;
+pub(crate) mod rewrite;
 use crate::project::{Project, Site};
 use crate::volume as fs;
 use anyhow::{Result, ensure};
@@ -14,6 +15,7 @@ pub(crate) fn key(root: &Path, files: &Site) -> Option<blake3::Hash> {
     hash.update(&fs::read(root.join("node_modules/vite/package.json")).ok()?);
     hash.update(include_bytes!("../scripts/site.mjs"));
     hash.update(include_bytes!("../scripts/bindings.mjs"));
+    hash.update(include_bytes!("../scripts/precompile.mjs"));
     hash.update(include_bytes!("../scripts/vite-api.mjs"));
     hash.update(std::env::var("NODE_ENV").unwrap_or_default().as_bytes());
     hash.update(include_bytes!("../scripts/snapshot.mjs"));

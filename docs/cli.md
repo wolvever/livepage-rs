@@ -32,7 +32,11 @@ Each key includes the manifest, lockfile, project npmrc and pnpm settings, Node 
 
 ### Prepare imports for future React edits
 
-If agents often add the same named imports, list them in the starter's `package.json` before running `cache --vite`.
+Run `livepage cache DIR --vite` once on the installed starter. The prepared React preview includes split chunks for common installed packages such as Lucide, date-fns and Streamdown. It also looks for UI components in `src/components/ui` and `src/components/common` and their direct package imports. Sandbox Chrome warms selected libraries on the starter. A user's browser loads optional imports on demand. This increases cache size and preparation time. If optional modules break the build, LivePage retries without them.
+
+Save new private JS or TS helpers and a plain CSS file under `src/` first. Save the default React component that imports them last. Relative paths work, as does `@/` when Vite maps it to `src/`. Helpers can use React and type imports. A change to the new stylesheet keeps the component mounted. For an existing stylesheet, LivePage can swap a linked asset if Vite preserved its source. If PostCSS added prefixes, it can append plain rules after a complete block. LivePage uses Vite for CSS modules, URLs, `@import`, new Tailwind utilities outside the prepared set, or deeper import graphs. Apps with glob imports skip automatic preparation.
+
+To include specific named exports on the initial page, list them in the starter's `package.json` before running `cache --vite`.
 
 ```json
 {
@@ -45,7 +49,7 @@ If agents often add the same named imports, list them in the starter's `package.
 }
 ```
 
-Choose installed, side-effect-free exports. Vite resolves them during the prepared preview build. They add to the initial page, so keep the list short. An eligible default React component can then add these imports and change its logic in one edit. Missing exports fail preparation. Unplanned imports, new CSS and changes outside the supported boundary use normal Vite development. Production builds use the actual app imports. Vue and plain HTML retain their existing preview behavior.
+Choose installed, side-effect-free exports. Vite resolves them during the prepared preview build. They add to the initial page, so keep the list short. An eligible default React component can then add these imports and change its logic in one edit. Missing exports fail preparation. An import outside the prepared set can start Vite development. Production builds use the actual app imports. Vue and plain HTML retain their existing preview behavior.
 
 ## One process, several projects
 

@@ -140,3 +140,85 @@ test -f "${dir}/success"
   assert.throws(()=>run(...args));
   assert.equal(await readFile(join(app,'node_modules','local'),'utf8'),'keep');
 });
+
+test('prepared React discovers UI imports and keeps new helpers and CSS live',async t=>{
+  const {dir,run}=await fixture(t);
+  const root=join(dir,'app');
+  const put=(name,text)=>writeFile(join(root,'src',name),text);
+  await mkdir(join(root,'src/components/ui'),{recursive:true});
+  await symlink(resolve('node_modules'),join(root,'node_modules'));
+  await writeFile(join(root,'package.json'),'{"type":"module","dependencies":{"scheduler":"*"}}');
+  await writeFile(join(root,'package-lock.json'),'{}');
+  await writeFile(join(root,'index.html'),'<div id="root"></div><script type="module" src="/src/main.tsx"></script>');
+  await writeFile(join(root,'vite.config.js'),"import path from 'node:path';export default {resolve:{alias:{'@':path.resolve('src')}}}");
+  await put('main.tsx',"import {createRoot} from 'react-dom/client';import Page from './Page';createRoot(document.getElementById('root')).render(<Page/>);");
+  await put('Page.tsx',"export default function Page(){return <h1>Initial</h1>}");
+  await put('components/ui/title.tsx',"export {unstable_NormalPriority} from 'scheduler';export const Title=({children})=><h1 className='title'>{children}</h1>");
+  run('cache','app','--vite');
+  run('dev','app','--vite','-d');
+  const check=(file,expect,...args)=>run('-C','app','preview','--sandbox','h1','--after','src/'+file,'--expect',expect,'--wait','4000',...args);
+  await put('data.ts',"export const caption:string='Page';");
+  assert.equal(check('data.ts','Initial').engine,'vite');
+  await put('count.ts',"import {useState} from 'react';export function useCount(){return useState(4)[0]}");
+  await put('page.css','.title {color: rgb(1, 2, 3)}');
+  const page="import {unstable_NormalPriority} from 'scheduler';import {Title} from '@/components/ui/title';import {caption} from '@/data';import {useCount} from './count';import './page.css';export default function Page(){return <><Title>{unstable_NormalPriority>0&&caption} {useCount()}</Title><input id='note' placeholder='Type'/></>}";
+  await put('Page.tsx',page);
+  const first=check('Page.tsx','Page 4');
+  assert.equal(first.engine,'vite');
+  assert.equal(first.savedRevision,first.revision);
+  assert.equal(first.style.color,'rgb(1, 2, 3)');
+  run('-C','app','preview','--steps','[{"fill":"#note","value":"unsaved"}]');
+  await put('page.css','.title {color: rgb(4, 5, 6)}');
+  const styled=check('page.css','Page 4');
+  assert.equal(styled.engine,'vite');
+  assert.equal(styled.style.color,'rgb(4, 5, 6)');
+  assert.equal(run('-C','app','preview','--sandbox','#note:not(:placeholder-shown)').matches,1);
+  await put('data.ts',"export const caption:string='New';");
+  assert.equal(check('data.ts','New 4').engine,'vite');
+  assert.equal(check('data.ts','New 4','--reload').style.color,'rgb(4, 5, 6)');
+  await put('more.css',".title{color:green}");
+  await put('page.css',"@import './more.css';");
+  assert.equal(check('page.css','New 4').engine,'vite-dev');
+});
+
+test('unused broken UI dependencies do not prevent preparing a working page',async t=>{
+  const {dir,run}=await fixture(t);
+  const app=join(dir,'app');
+  await mkdir(join(app,'src/components/ui'),{recursive:true});
+  await symlink(resolve('node_modules'),join(app,'node_modules'));
+  await writeFile(join(app,'package.json'),'{"type":"module"}');
+  await writeFile(join(app,'package-lock.json'),'{}');
+  await writeFile(join(app,'index.html'),'<div id="root"></div><script type="module" src="/src/main.tsx"></script>');
+  await writeFile(join(app,'src/main.tsx'),"import {createRoot} from 'react-dom/client';import Page from './Page';createRoot(document.getElementById('root')).render(<Page/>);");
+  await writeFile(join(app,'src/Page.tsx'),"export default function Page(){return <h1>Working</h1>}");
+  await writeFile(join(app,'src/components/ui/unused.tsx'),"export {Missing} from './does-not-exist'");
+  assert.equal(run('cache','app','--vite').vendor,'vite');
+  assert.equal(run('cache','app','--vite').hit,true);
+});
+
+test('a plain stylesheet already in the React cache updates in place',async t=>{
+  const {dir,run}=await fixture(t);
+  const app=join(dir,'app');
+  await mkdir(join(app,'src'),{recursive:true});
+  await symlink(resolve('node_modules'),join(app,'node_modules'));
+  await writeFile(join(app,'package.json'),'{"type":"module"}');
+  await writeFile(join(app,'package-lock.json'),'{}');
+  await writeFile(join(app,'index.html'),'<div id="root"></div><script type="module" src="/src/main.tsx"></script>');
+  await writeFile(join(app,'src/main.tsx'),"import {createRoot} from 'react-dom/client';import Page from './Page';import './card.css';createRoot(document.getElementById('root')).render(<Page/>);");
+  await writeFile(join(app,'src/Page.tsx'),"export default function Page(){return <><input placeholder='type'/><h1>Card</h1></>}");
+  const css=join(app,'src/card.css');
+  await writeFile(css,'h1 { color: red; }');
+  run('cache','app','--vite');
+  run('dev','app','--vite','-d');
+  const check=(...args)=>run('-C','app','preview','--sandbox','h1','--after','src/card.css','--expect','Card','--wait','4000',...args);
+  assert.equal(check().style.color,'rgb(255, 0, 0)');
+  run('-C','app','preview','--steps','[{"fill":"input","value":"unsaved"}]');
+  for(const color of [15,30]){
+    await writeFile(css,'h1 { color: rgb('+color+', 2, 3); }');
+    const result=check();
+    assert.equal(result.engine,'vite');
+    assert.equal(result.style.color,'rgb('+color+', 2, 3)');
+    assert.equal(run('-C','app','preview','--sandbox','input:not(:placeholder-shown)').matches,1);
+  }
+  assert.equal(check('--reload').style.color,'rgb(30, 2, 3)');
+});

@@ -670,7 +670,7 @@ pub(crate) fn update(
         let binding = prev.is_some() && crate::prepared::binding::active(site);
         let patch = site
             .get(crate::prepared::binding::SCRIPT)
-            .filter(|code| binding && code.len() <= 32 * 1024);
+            .filter(|code| binding && code.len() <= 128 * 1024);
         return json!({"revision":frame.revision,"incomplete":frame.incomplete,"site":entry,
             "root":frame.root_route,"hmr":frame.dev_port.is_some(),"vite":frame.vite,
             "scripts":scripts,"document":inline,"binding":binding,"patch":patch})

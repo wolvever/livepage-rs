@@ -74,8 +74,8 @@ async function display(frame){
   }
   if(!error)mounted=frame.revision;
   // Give post-mount errors one frame to arrive. Repeated inspections of
-  // an already settled page do not need a new delay.
-  if(sandbox)settleUntil=performance.now()+16;
+  // a settled page and awaited binding updates need no new delay.
+  if(sandbox)settleUntil=performance.now()+(frame.binding?0:16);
   if(!error&&frame.vite&&!frame.hmr&&parent!==window&&frame.revision===0)
     parent.postMessage('livepage:ready','*');
   publish();
@@ -320,6 +320,7 @@ async function showSite(frame){
       if(frame.patch&&!document.querySelector('meta[http-equiv="Content-Security-Policy" i]')){
         script.text=frame.patch;
         document.head.append(script);
+        await site.contentWindow.__lpReady;
         return;
       }
       script.src='/site/__lp_value.js?r='+frame.revision;
@@ -328,6 +329,7 @@ async function showSite(frame){
         script.onerror=()=>reject(Error('Failed to update the compiled preview'));
         document.head.append(script);
       });
+      await site.contentWindow.__lpReady;
     }finally{script.remove()}
     return;
   }
@@ -361,6 +363,11 @@ async function showSite(frame){
       else site.src=url;
     });
     if(viewer||sandbox)observe(site.contentWindow);
+    if(frame.vite&&!frame.hmr){
+      const win=site.contentWindow;
+      if(sandbox&&frame.revision===0)await win.__lpWarm?.();
+      await win.__lpReady;
+    }
     // A live Vite server owns all subsequent updates. No DOM diff is needed.
     lastHTML=frame.hmr?true:frame.vite?'compiled':site.contentDocument.cloneNode(true);
     return;
