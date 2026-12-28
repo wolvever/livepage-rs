@@ -159,10 +159,14 @@ impl Pending {
         let mut pending = previous
             .filter(|p| !p.added.is_empty() || edit.changes.contains_key(&p.name))
             .cloned();
-        let mut added = BTreeSet::new();
+        let mut added: BTreeSet<_> = draft
+            .local_names()
+            .filter(|p| draft.template_text(p).is_none())
+            .map(str::to_owned)
+            .collect();
         for (key, value) in &edit.changes {
             value.as_ref()?;
-            if let Some(old) = draft.shared_text(key) {
+            if let Some(old) = draft.shared_text(key).filter(|_| !added.contains(key)) {
                 if let Some(p) = &pending {
                     if key != &p.name && !p.added.contains(key) {
                         return None;
@@ -184,7 +188,7 @@ impl Pending {
     }
 
     pub fn patch(
-        &self,
+        &mut self,
         tools: &crate::tools::Tools,
         site: &Site,
         draft: &Draft,
@@ -194,6 +198,11 @@ impl Pending {
         let old = &self.old;
         let new = draft.text(name)?;
         if self.added.is_empty() {
+            if name.ends_with(".css") {
+                let page = super::rewrite::stylesheet(site, name, old, &new)?;
+                self.old = draft.shared_text(name)?;
+                return Some(page);
+            }
             if let Some(page) = binding::patch(site, name, old, &new) {
                 return Some(page);
             }
@@ -212,7 +221,9 @@ impl Pending {
         let key = format!("lp-module-{}", &hash[..32]);
         if let Some(script) = site.get(binding::SCRIPT)
             && (!binding::active(site)
-                || !script.starts_with(&format!("globalThis.__lpComponents={{\"{key}\":")))
+                || (!script.starts_with("/*lp-css*/")
+                    && !script.starts_with(&format!("globalThis.__lpComponents={{\"{key}\":"))
+                    && !script.starts_with(&format!("globalThis.__lpEdit={{key:\"{key}\""))))
         {
             return None;
         }
@@ -230,14 +241,28 @@ impl Pending {
             || new.contains("import(")
             || new.contains("import.meta")
             || new.contains("require(")
-            || !old
+        {
+            return None;
+        }
+        if let Some(page) = (super::rewrite::Replacement {
+            name,
+            key: &key,
+            added: &self.added,
+            before: &before,
+            after: &after,
+        })
+        .patch(site, draft)
+        {
+            return Some(page);
+        }
+        if !old
+            .split("className=")
+            .skip(1)
+            .map(|x| x.split(['>', '\n']).next())
+            .eq(new
                 .split("className=")
                 .skip(1)
-                .map(|x| x.split(['>', '\n']).next())
-                .eq(new
-                    .split("className=")
-                    .skip(1)
-                    .map(|x| x.split(['>', '\n']).next()))
+                .map(|x| x.split(['>', '\n']).next()))
         {
             return None;
         }

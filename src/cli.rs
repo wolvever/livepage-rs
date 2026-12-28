@@ -425,17 +425,21 @@ pub fn run(mut args: Vec<String>) -> Result<bool> {
             return Ok(true);
         }
         "dev" => {
+            if flag(&mut args, "-d") {
+                daemon(&args, machine)?;
+                return Ok(true);
+            }
             if let Some(from) = option(&mut args, "--template")? {
                 let dest = args.first().context("--template DIR NEW_DIR")?;
                 ensure!(
                     !dest.starts_with('-'),
                     "use dev --template DIR NEW_DIR [-d]"
                 );
+                // The daemon owns Chrome. Start its private profile while the
+                // checkout and package links are being created.
+                #[cfg(unix)]
+                crate::inspector::warm();
                 template::create(&from, dest)?;
-            }
-            if flag(&mut args, "-d") {
-                daemon(&args, machine)?;
-                return Ok(true);
             }
             let seed = option(&mut args, "--cache")?;
             let engine = if flag(&mut args, "--vite") || seed.is_some() {

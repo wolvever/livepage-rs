@@ -96,7 +96,18 @@ export async function buildSite(files,base='./',preset=false,binary=[],preview=f
       },
       plugins:preset?webPreset(project,files):preview?[(await import('./bindings.mjs')).bindings(root,files,project)]:[],
     };
-    if(!context)return collect(await build(config),mark);
+    if(!context){
+      try{return collect(await build(config),mark)}
+      catch(error){
+        // An unused component can have missing imports. Retry only speculative
+        // preparation. Normal source errors still fail the regular build.
+        const catalog=preview&&!preset&&config.plugins[0].api;
+        if(!catalog?.active)throw error;
+        catalog.cleanup();
+        const {bindings}=await import('./bindings.mjs');
+        return collect(await build({...config,plugins:[bindings(root,files,project,false)]}),mark);
+      }
+    }
     const builder=await createBuilder(config,true);
     const environment=Object.values(builder.environments)[0];
     mark('config');

@@ -23,6 +23,7 @@ fn context(root: &Path) -> Result<String> {
     hash.update(b"livepage-vite-pack-v1");
     hash.update(include_bytes!("../../scripts/site.mjs"));
     hash.update(include_bytes!("../../scripts/bindings.mjs"));
+    hash.update(include_bytes!("../../scripts/precompile.mjs"));
     hash.update(include_bytes!("../../scripts/vite-api.mjs"));
     hash.update(include_bytes!("../../scripts/snapshot.mjs"));
     hash.update(
