@@ -176,6 +176,32 @@ To export an exact Vite revision from the same disk, NFS or object address, use 
 
 Use `livepage cache DIR --build` to include the default Vite production output. Run this once where the dependencies are installed. It can reuse a matching preview and adds time and space for the production build. The CLI prints an export command. With `--json`, check for `"build":true` and use the returned `path`. An imported file retains its production output. Use `--from` separately, without `--build`. After a dependency replacement, run `livepage cache DIR --build --refresh`.
 
+### Build after preview
+
+Choose when Vite should compile the production files.
+
+| Goal | Command | When compilation runs |
+| --- | --- | --- |
+| Preview and edit | `livepage dev ./shop -d` | On the first export if production output is missing |
+| Export an unchanged starter | `livepage cache ./starter --build` | Once on the builder. A matching `dev --template` session can reuse it |
+| Export after local edits | `livepage dev ./shop --build -d` | After a saved Vite preview settles |
+| Export after edits in a pool | `livepage serve ./shop --pool --cache FILE.lp --build` | After the user or agent previews the saved workspace |
+
+```sh
+livepage dev ./shop --build -d
+livepage -C ./shop preview --sandbox body
+livepage -C ./shop preview --json
+livepage -C ./shop build --zip ../site.zip
+```
+
+Use `--build` only with trusted projects. Vite can run project code on each displayed revision. A user opening the preview or an agent inspecting it starts a 750 ms quiet period. A newer revision cancels pending work. A status query alone cannot start a build. Saving a displayed draft makes it eligible. Native rendering and `--project` scripts have separate build paths.
+
+`buildReady: true` means the default relative-base Vite release is in memory. You can request a ZIP at any time. A request during the quiet period starts immediately. A request during compilation shares its result. A new revision, another base URL or the web preset can require another build. An explicit `--cache FILE.lp` on the build command selects the original cache contents, even after edits.
+
+LivePage runs at most one background compiler per service and leaves capacity for a foreground worker. It skips work under memory pressure. Unclaimed output has a shared 48 MiB budget. A background compiler times out after 30 seconds. A failed or skipped attempt leaves the ordinary export available.
+
+### Private workspaces
+
 For private edits against the default cache, run `livepage cache DIR` once and open a workspace.
 
 ```sh

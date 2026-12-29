@@ -15,6 +15,8 @@ pub(super) async fn actions(
     }
     ws.max_message_size(128 * 1024)
         .max_frame_size(128 * 1024)
+        .read_buffer_size(1024)
+        .write_buffer_size(0)
         .on_upgrade(move |socket| async move {
             let (tx, rx) = tokio::sync::mpsc::channel::<Probe>(4);
             {

@@ -1,5 +1,6 @@
 use crate::store::{Origin, Session, Storage};
 mod access;
+pub(crate) mod builds;
 mod control;
 pub mod dev;
 mod downloads;
@@ -26,6 +27,7 @@ use axum::{
     http::{HeaderMap, StatusCode, Uri, header},
     response::{Html, IntoResponse, Response},
     routing::{delete, get, post},
+    serve::ListenerExt,
 };
 use livepage_rs::{Change, Edit, MAX_BYTES, valid_name};
 use serde::{Deserialize, Serialize};
@@ -47,6 +49,10 @@ struct Status {
     waiting: bool,
     revision: u64,
     displayed: Option<u64>,
+    #[serde(skip)]
+    scheduled: Option<u64>,
+    #[serde(skip)]
+    previewed_draft: Option<u64>,
     error: Option<String>,
     clients: usize,
     #[serde(skip)]
@@ -362,6 +368,14 @@ impl App {
                         "ready":ready,"revision":status.revision,"displayed":status.displayed,
                         "clients":status.clients,"heading":status.heading,"error":status.error});
                     if let Some(f) = frame.as_ref() {
+                        if f.vite
+                            && f.revision == status.saved
+                            && status.revision == status.saved
+                            && status.error.is_none()
+                            && f.build_ready()
+                        {
+                            result["buildReady"] = Value::Bool(true);
+                        }
                         result["engine"] = json!(if f.dev_port.is_some() {
                             "vite-dev"
                         } else if f.vite {
@@ -404,7 +418,7 @@ impl App {
         }
     }
 
-    fn change(&self, op: EditorOp, mut body: Value) -> Result<Value> {
+    fn change(self: &Arc<Self>, op: EditorOp, mut body: Value) -> Result<Value> {
         let mut w = self
             .project
             .lock()
@@ -417,7 +431,13 @@ impl App {
             w.save(Origin::Agent)?;
             let mut status = self.status();
             status.saved = w.saved;
-            return Ok(json!(*status));
+            let schedule = status.previewed_draft.take() == Some(base);
+            let response = json!(*status);
+            drop(status);
+            if schedule {
+                builds::schedule(self, base);
+            }
+            return Ok(response);
         }
         let mode = edit::Mode::take(&mut body)?;
         let edit = if op == EditorOp::Locate || body.get("target").is_some() {
@@ -724,7 +744,7 @@ pub(crate) fn update(
 const INLINE_LIMIT: usize = 256 * 1024;
 
 async fn stream(
-    app: &App,
+    app: &Shared,
     mut socket: WebSocket,
     runtime_limit: usize,
     seen: Option<u64>,
@@ -770,6 +790,9 @@ async fn stream(
         let receipt: Receipt = serde_json::from_str(&reply)?;
         if receipt.revision != frame.revision {
             break;
+        }
+        if receipt.error.is_none() && frame.vite && !frame.incomplete {
+            builds::schedule(app, frame.revision);
         }
         let mut status = app.status();
         if receipt.error.is_none() {
@@ -1239,6 +1262,13 @@ fn preview(router: Router) -> Router {
         .layer(axum::middleware::from_fn(access::guard))
 }
 
+// A small frame can follow the WebSocket upgrade before Chrome acknowledges it.
+fn preview_socket(socket: &mut tokio::net::TcpStream) {
+    if let Err(error) = socket.set_nodelay(true) {
+        eprintln!("preview TCP_NODELAY: {error}");
+    }
+}
+
 fn listen(
     start: impl FnOnce(String, String, &mut Value) -> Result<(Router, Option<Shared>)>,
 ) -> Result<()> {
@@ -1265,6 +1295,7 @@ fn listen(
             files::local(a, &source_root(&w.project.root, &a.entry))
         })
         .transpose()?;
+    let has_preview = app.is_some();
     if let Some(app) = app {
         app.prime();
         credentials["agentToken"] = json!(app.agent_token);
@@ -1274,7 +1305,12 @@ fn listen(
     }
     println!("{credentials}");
     runtime.block_on(async move {
-        axum::serve(tokio::net::TcpListener::from_std(listener)?, router).await
+        let listener = tokio::net::TcpListener::from_std(listener)?.tap_io(move |socket| {
+            if has_preview {
+                preview_socket(socket);
+            }
+        });
+        axum::serve(listener, router).await
     })?;
     Ok(())
 }
@@ -1557,7 +1593,7 @@ impl Pool {
         let service = Extension(Arc::clone(&app)).layer(self.router.clone());
         let router = axum::ServiceExt::<axum::extract::Request>::into_make_service(service);
         tokio::spawn(async move {
-            if let Err(err) = axum::serve(listener, router)
+            if let Err(err) = axum::serve(listener.tap_io(preview_socket), router)
                 .with_graceful_shutdown(async move {
                     app.shutdown().await;
                 })

@@ -117,19 +117,17 @@ pub(crate) fn materialize(root: &Path, sources: &Site) -> Result<()> {
     Ok(())
 }
 
-pub fn read(root: &Path, entry: &str, files: &Site) -> Option<Site> {
-    Project::cached_page(root, &crate::cache::configured(root).ok()?, entry, files)
-        .or_else(|| {
-            let starter =
-                std::path::PathBuf::from(fs::read_to_string(root.join(".livepage/starter")).ok()?);
-            if fs::canonicalize(root.join("node_modules/vite")).ok()?
-                != fs::canonicalize(starter.join("node_modules/vite")).ok()?
-            {
-                return None;
-            }
-            Project::cached_page(&starter, &starter.join(".livepage/cache"), entry, files)
-        })
-        .map(|page| page.site)
+pub fn read(root: &Path, entry: &str, files: &Site) -> Option<crate::project::CachedPage> {
+    Project::cached_page(root, &crate::cache::configured(root).ok()?, entry, files).or_else(|| {
+        let starter =
+            std::path::PathBuf::from(fs::read_to_string(root.join(".livepage/starter")).ok()?);
+        if fs::canonicalize(root.join("node_modules/vite")).ok()?
+            != fs::canonicalize(starter.join("node_modules/vite")).ok()?
+        {
+            return None;
+        }
+        Project::cached_page(&starter, &starter.join(".livepage/cache"), entry, files)
+    })
 }
 
 // Opt in by preparing the checkout. Never persist per-workspace edits or

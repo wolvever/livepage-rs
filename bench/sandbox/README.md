@@ -33,11 +33,21 @@ node sandbox.mjs fixture.mjs private/app result-baseline --vite-sandbox private/
 STEPS=prebuilt node sandbox.mjs fixture.mjs app result-prepared ./livepage prepared.lp
 STARTS=1 SAMPLES=100 STEPS=preview node sandbox.mjs fixture.mjs app more ./livepage preview.lp
 node sandbox-slot.mjs fixture.mjs app editor ./livepage preview.lp
+# Run each export against the same service that served its preview.
+STEPS=immediate node sandbox.mjs fixture.mjs app direct ./livepage preview.lp
+STEPS=immediate node sandbox.mjs fixture.mjs app packed ./livepage prepared.lp
+STEPS=idle node sandbox.mjs fixture.mjs app idle ./livepage preview.lp
+STEPS=toolbar node sandbox.mjs fixture.mjs app toolbar ./livepage prepared.lp
+STEPS=pool node sandbox.mjs fixture.mjs app pool ./livepage prepared.lp
 ```
 
 The vite-sandbox command requires a separate installed copy of the comparison server with `index.js` and an expendable copy of the application. It starts the proxy in development mode on port 18082 and uses the installed launcher. The proxy may modify the project's configuration. The harness replaces the selected source file and restores its original bytes after editing.
 
 Set `STEPS=preview,edit` for only navigations and edits or `STEPS=build` for ordinary production exports. The default runs all three. For a quick check, set `STARTS=1 SAMPLES=1`. Set `CHROME` to the browser executable if the command is not `chromium`.
+
+## Exports from the visible workspace
+
+Except for `pool`, each sample starts a new service with an empty journal and release directory. `immediate` requests a ZIP as soon as the expected label is visible. `idle` starts the service with `--build`, polls for `buildReady` every 50 ms, downloads the ZIP, saves one text change, checks the result in Chrome and repeats the wait and download. `toolbar` reads the actual link from the viewer and downloads it with an HTTP GET after preparation. `pool` repeats the toolbar test with one service. It closes the previous workspace and creates a new one for each download. The first download uses an empty journal. The other two modes use the authenticated ZIP API. The timer includes the transfer to a Node buffer and excludes validation. Use a fixture whose initial label and edited text are literals in the production JavaScript. The driver verifies the ZIP CRC, index and expected label. Compare the SHA-256 values of the unedited ZIPs before publishing only the numeric samples.
 
 ## Interpretation
 

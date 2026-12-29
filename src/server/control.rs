@@ -386,6 +386,12 @@ async fn examine(app: Shared, mut query: Value, summary: Option<Value>) -> Respo
             value["revision"] = json!(revision);
             value["savedRevision"] = json!(saved);
             if let Some(mut summary) = summary {
+                if value["ok"] == true {
+                    super::builds::schedule(&app, revision);
+                }
+                if summary["buildReady"] == true {
+                    value["buildReady"] = Value::Bool(true);
+                }
                 for key in ["url", "ready", "clients", "viewers", "heading", "engine"] {
                     value[key] = summary[key].take();
                 }

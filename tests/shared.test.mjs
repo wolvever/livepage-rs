@@ -390,6 +390,16 @@ test('optional precompilation keeps named imports tree-shakable',async t=>{
   const initial=await code("import {Pencil as Edit} from 'lucide-react';export default ()=> <Edit/>");
   assert.doesNotMatch(initial,/import\("lucide-react"\)/);
   assert.match(initial,/import\("date-fns"\)/);
+  for(const name of ['react-router','react-router-dom']){
+    await mkdir(join(dir,'node_modules',name),{recursive:true});
+    const modules=catalog(dir,{
+      'package.json':JSON.stringify({dependencies:{[name]:'*'}}),
+      'src/components/common/Guard.tsx':"import {Navigate} from '"+name+"';export default ()=> <Navigate/>"
+    });
+    const loaders=await modules.code();
+    assert.ok(loaders.includes('import("/src/components/common/Guard.tsx")'));
+    assert.ok(!loaders.includes('import("'+name+'")'));
+  }
 });
 
 test('automatic Lucide imports use its single-file distribution only when unused',async t=>{

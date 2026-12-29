@@ -1,7 +1,6 @@
 use anyhow::Result;
 use axum::body::Bytes;
 use base64::{Engine, engine::general_purpose::STANDARD};
-use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -11,15 +10,21 @@ use std::{
 use tokio::sync::{Semaphore, SemaphorePermit};
 use zip::{ZipWriter, write::SimpleFileOptions};
 
-#[derive(Clone, Serialize)]
+#[derive(Clone)]
 struct Asset {
-    #[serde(skip)]
     data: Arc<String>,
     bytes: usize,
-    hash: String,
+    hash: OnceLock<String>,
 }
 
 impl Asset {
+    // ZIP exports need sizes and CRCs. Compute a content hash only when a
+    // caller needs one. Binary assets already have a hash of the decoded bytes.
+    fn hash(&self) -> &str {
+        self.hash
+            .get_or_init(|| blake3::hash(self.data.as_bytes()).to_hex().to_string())
+    }
+
     // SQLite deduplicates by the decoded content hash. The first file with
     // those bytes may have supplied either UTF-8 or Base64, even in old pins.
     fn restore(name: &str, hash: String, mut data: String) -> Result<Self> {
@@ -42,7 +47,7 @@ impl Asset {
         Ok(Self {
             data: Arc::new(data),
             bytes,
-            hash,
+            hash: hash.into(),
         })
     }
 }
@@ -104,10 +109,7 @@ impl Release {
                 let old = previous
                     .and_then(|release| release.files.get(&name))
                     .filter(|item| Arc::ptr_eq(&item.data, &data));
-                let hash = old.map_or_else(
-                    || blake3::hash(data.as_bytes()).to_hex().to_string(),
-                    |item| item.hash.to_owned(),
-                );
+                let hash = old.map_or_else(OnceLock::new, |item| item.hash.to_owned());
                 (
                     name,
                     Asset {
@@ -148,11 +150,17 @@ impl Release {
             let std::collections::btree_map::Entry::Vacant(slot) = files.entry(name.clone()) else {
                 continue;
             };
-            let raw = crate::assets::bytes(name, data)?;
+            let (bytes, hash) = match crate::assets::bytes(name, data)? {
+                std::borrow::Cow::Borrowed(text) => (text.len(), OnceLock::new()),
+                std::borrow::Cow::Owned(raw) => (
+                    raw.len(),
+                    OnceLock::from(blake3::hash(&raw).to_hex().to_string()),
+                ),
+            };
             slot.insert(Asset {
                 data: Arc::clone(data),
-                hash: blake3::hash(&raw).to_hex().to_string(),
-                bytes: raw.len(),
+                hash,
+                bytes,
             });
         }
         Ok(())
@@ -201,7 +209,7 @@ impl Release {
     }
     pub fn hash(&self, name: &str) -> Result<&str> {
         self.lookup(name)
-            .map(|v| v.hash.as_str())
+            .map(Asset::hash)
             .ok_or_else(|| anyhow::anyhow!("missing asset {name}"))
     }
 
@@ -210,12 +218,14 @@ impl Release {
     }
 
     pub fn manifest(&self) -> Value {
-        json!(self.entries().collect::<BTreeMap<_, _>>())
+        self.entries()
+            .map(|(name, asset)| (name, json!({"bytes":asset.bytes,"hash":asset.hash()})))
+            .collect()
     }
 
     pub fn delta(&self, known: &BTreeMap<String, String>) -> BTreeMap<&str, &str> {
         self.entries()
-            .filter(|(name, asset)| known.get(*name) != Some(&asset.hash))
+            .filter(|(name, asset)| known.get(*name).is_none_or(|hash| hash != asset.hash()))
             .map(|(name, asset)| (name.as_str(), asset.data.as_str()))
             .collect()
     }
@@ -302,7 +312,7 @@ impl Release {
     }
 
     pub fn pin(&self, db: &Database, id: &str, rev: u64, mode: &str) -> Result<()> {
-        let index: BTreeMap<_, _> = self.entries().map(|(k, v)| (k, &v.hash)).collect();
+        let index: BTreeMap<_, _> = self.entries().map(|(k, v)| (k, v.hash())).collect();
         let manifest = serde_json::to_string(&index)?;
         let mut conn = crate::store::build_lock(db)?;
         let tx = conn.transaction()?;
@@ -315,10 +325,10 @@ impl Release {
             let mut stored = tx.prepare_cached("SELECT 1 FROM assets WHERE hash=?")?;
             for (_, asset) in self.entries() {
                 // Binding a large value copies it even if SQLite ignores the insert.
-                if asset.bytes >= 256 * 1024 && stored.exists([&asset.hash])? {
+                if asset.bytes >= 256 * 1024 && stored.exists([asset.hash()])? {
                     continue;
                 }
-                insert.execute(params![asset.hash, asset.data.as_str()])?;
+                insert.execute(params![asset.hash(), asset.data.as_str()])?;
             }
         } else {
             let existing: String = tx.query_row(
@@ -471,6 +481,36 @@ mod tests {
             }
         });
         assert_eq!(builds.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn zip_defers_text_hashes_until_a_consumer_needs_them() -> Result<()> {
+        let files = BTreeMap::from([
+            (
+                "app.js".into(),
+                Arc::new("const message='🎨';".repeat(65536)),
+            ),
+            ("index.html".into(), Arc::new("hello".into())),
+            ("icon.png".into(), Arc::new("AQI=".into())),
+        ]);
+        let release = Release::site(&files)?;
+        assert_eq!(release.archive()?.as_ref(), Release::zip(&files)?);
+        assert!(release.files["app.js"].hash.get().is_none());
+        assert!(release.files["index.html"].hash.get().is_none());
+        let expected = blake3::hash(files["app.js"].as_bytes())
+            .to_hex()
+            .to_string();
+        assert_eq!(release.hash("app.js")?, expected);
+        assert!(release.files["app.js"].hash.get().is_some());
+        assert!(release.files["index.html"].hash.get().is_none());
+        assert_eq!(release.manifest()["app.js"]["hash"], expected);
+        assert_eq!(
+            release.manifest()["icon.png"]["hash"],
+            blake3::hash(&[1, 2]).to_hex().as_str()
+        );
+        let known = BTreeMap::from([("app.js".into(), expected)]);
+        assert_eq!(release.delta(&known).len(), 2);
+        Ok(())
     }
 
     #[test]

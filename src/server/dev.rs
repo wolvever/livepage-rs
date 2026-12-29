@@ -256,7 +256,7 @@ pub fn run(
                 app.prime();
                 servers.spawn(async move {
                     let _resources = (watcher, session);
-                    axum::serve(listener, router)
+                    axum::serve(listener.tap_io(preview_socket), router)
                         .with_graceful_shutdown(async move { app.shutdown().await })
                         .await
                 });

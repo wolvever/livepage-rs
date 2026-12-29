@@ -36,6 +36,8 @@ Recycling is conservative. New or removed files, edits outside loaded source mod
 * The selected source entry is part of the cache key. Run `livepage cache --vite` once after upgrading. On the same revision, exporting to several base URLs keeps the default relative build available. LivePage can retain a ZIP after its second request. The process shares a 4 MiB limit across workspaces. The CLI compares existing output bytes and skips unchanged files.
 * To test bundled development on Vite 8.1 or later, set `LIVEPAGE_VITE_BUNDLED=1` and request editing mode. This is experimental. LivePage discards the server after each lease in this mode.
 
+For repeated exports of one starter, include production output with `livepage cache ./shop --build`. Recreate the cache after upgrading LivePage. The preparation code is part of its identity. A private checkout started with `dev --template` can reuse that output while the starter and dependencies match. To prepare new builds as the app changes, see [build after preview](cli.md#build-after-preview).
+
 ## Create a reusable cache
 
 Use one source folder with installed dependencies and a lockfile. LivePage detects a standard Vite project. Use `--vite` on both commands for a custom Vite setup.

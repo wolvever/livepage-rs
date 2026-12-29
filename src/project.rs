@@ -10,6 +10,7 @@ use crate::volume as fs;
 use crate::volume::Checkout;
 use anyhow::{Result, ensure};
 use livepage_rs::{Change, Edit, Graph, MAX_BYTES, MAX_FILES, Snapshot, valid_name};
+pub(crate) use pack::CachedPage;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
@@ -36,7 +37,21 @@ pub const HTML: &str = r#"<!DOCTYPE html><html><head><meta charset="utf-8"><meta
 type Styles = Arc<Mutex<std::collections::VecDeque<(u64, Arc<String>)>>>;
 pub type Site = BTreeMap<String, Arc<String>>;
 
-type ViteOutput = (ViteConfig, String, Arc<Release>);
+enum BuildIntent {
+    Export,
+    Prepare,
+}
+
+struct ViteOutput {
+    preset: ViteConfig,
+    base: String,
+    release: Arc<Release>,
+    reservation: Option<tokio::sync::SemaphorePermit<'static>>,
+}
+
+// Unclaimed builds share a process-wide allowance. A real export uses
+// the normal frame lifetime and gives its reservation back to the pool.
+static SPARES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(48 << 20);
 
 pub struct Frame {
     pub entry: String,
@@ -54,6 +69,16 @@ pub struct Frame {
     pub prepared: Option<Arc<Prepared>>,
     release: Mutex<Option<(String, Arc<Release>)>>,
     vite_output: Mutex<Vec<ViteOutput>>,
+}
+
+impl Frame {
+    pub(crate) fn build_ready(&self) -> bool {
+        self.vite_output.try_lock().is_ok_and(|items| {
+            items
+                .iter()
+                .any(|item| item.preset == ViteConfig::Project && item.base == "./")
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -780,11 +805,12 @@ impl Project {
         let files = if let Backend::Prepared(site) = backend {
             site
         } else if self.cached_vite && self.frame.is_none() {
-            Arc::new(
-                crate::prepared::read(&self.root, &self.graph.entry, &self.checkout()).ok_or_else(
-                    || anyhow::anyhow!("missing or stale page, run livepage cache --vite"),
-                )?,
-            )
+            let page = crate::prepared::read(&self.root, &self.graph.entry, &self.checkout())
+                .ok_or_else(|| {
+                    anyhow::anyhow!("missing or stale page, run livepage cache --vite")
+                })?;
+            self.production = page.production;
+            Arc::new(page.site)
         } else if let Some(dev) = &self.dev {
             let draft = &self.graph.draft;
             let changes = draft
@@ -798,13 +824,16 @@ impl Project {
             );
             if self.frame.is_none()
                 && changes.is_empty()
-                && let Some(site) =
+                && let Some(page) =
                     crate::prepared::read(&self.root, &self.graph.entry, &dev.layers.files)
             {
-                if crate::limits::can_warm(&site) {
+                if crate::limits::can_warm(&page.site) {
                     dev.warm(changes);
                 }
-                Arc::new(site)
+                // A starter's pack may have no local reference in this checkout.
+                // Retain its verified release for the initial revision only.
+                self.production = page.production;
+                Arc::new(page.site)
             } else {
                 let host = self
                     .host
@@ -860,6 +889,26 @@ impl Project {
     }
 
     pub fn vite_release(&self, base: &str, preset: ViteConfig) -> Result<Arc<Release>> {
+        self.vite_output(base, preset, BuildIntent::Export)
+    }
+
+    pub(crate) fn prepare_build(mut self) -> Result<()> {
+        if SPARES.available_permits() < 1 << 20 {
+            return Ok(());
+        }
+        // Never queue editor operations behind a speculative compiler.
+        self.tools = Tools::temporary(&self.root);
+        self.host = None;
+        self.vite_output("./", ViteConfig::Project, BuildIntent::Prepare)?;
+        Ok(())
+    }
+
+    fn vite_output(
+        &self,
+        base: &str,
+        preset: ViteConfig,
+        intent: BuildIntent,
+    ) -> Result<Arc<Release>> {
         let assemble = |files| -> Result<Arc<Release>> {
             let mut release = Release::site(&files)?;
             if let Some(frame) = self.frame.as_ref() {
@@ -892,11 +941,14 @@ impl Project {
             .vite_output
             .lock()
             .map_err(|_| anyhow::anyhow!("build unavailable"))?;
-        if let Some((_, _, release)) = slot
-            .iter()
-            .find(|(kind, url, _)| *kind == preset && url == base)
+        if let Some(found) = slot
+            .iter_mut()
+            .find(|item| item.preset == preset && item.base == base)
         {
-            return Ok(Arc::clone(release));
+            if matches!(intent, BuildIntent::Export) {
+                found.reservation = None;
+            }
+            return Ok(Arc::clone(&found.release));
         }
         let release = if frame.vite
             && self.dev.is_none()
@@ -915,13 +967,30 @@ impl Project {
         } else {
             build()?
         };
+        let reservation = if matches!(intent, BuildIntent::Prepare) {
+            let bytes = release.files().map(|(_, data)| data.len()).sum::<usize>();
+            let Some(space) = u32::try_from(bytes.max(1 << 20))
+                .ok()
+                .and_then(|n| SPARES.try_acquire_many(n).ok())
+            else {
+                return Ok(release);
+            };
+            Some(space)
+        } else {
+            None
+        };
         // The frame owns one revision. Keep both its relative export and
         // one alternate base, without evicting either on each switch.
         if slot.len() == 2 {
-            let keep_first = slot[0].0 == ViteConfig::Project && slot[0].1 == "./";
+            let keep_first = slot[0].preset == ViteConfig::Project && slot[0].base == "./";
             slot.remove(usize::from(keep_first));
         }
-        slot.push((preset, base.to_owned(), Arc::clone(&release)));
+        slot.push(ViteOutput {
+            preset,
+            base: base.to_owned(),
+            release: Arc::clone(&release),
+            reservation,
+        });
         Ok(release)
     }
 

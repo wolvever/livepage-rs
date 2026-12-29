@@ -63,6 +63,13 @@ struct Reply {
 }
 
 impl Reply {
+    fn checked(self) -> Result<Self> {
+        if let Some(error) = self.error {
+            bail!("{error}")
+        }
+        Ok(self)
+    }
+
     fn read(reader: &mut impl BufRead) -> Result<Self> {
         let mut line = String::new();
         reader.read_line(&mut line)?;
@@ -71,7 +78,9 @@ impl Reply {
             let mut site = Site::new();
             for (path, size) in std::mem::take(&mut reply.site_bytes) {
                 // Keep the same buffered reader for the header, files and next reply.
-                let mut text = String::with_capacity(size.min(1024 * 1024));
+                // Avoid doubling the allocation for 1–4 MiB chunks. Cap the
+                // initial reservation so a truncated frame cannot claim a huge buffer.
+                let mut text = String::with_capacity(size.min(4 << 20));
                 let read = (&mut *reader).take(size as u64).read_to_string(&mut text)?;
                 if read != size {
                     bail!("truncated Vite output for {path}");
@@ -104,7 +113,16 @@ impl Tools {
         }))
     }
 
-    fn start(&self) -> SyncSender<Job> {
+    pub(crate) fn temporary(root: &Path) -> Self {
+        let tools = Self::new(root);
+        tools
+            .0
+            .sender
+            .get_or_init(|| tools.start(Some(Duration::from_secs(30))));
+        tools
+    }
+
+    fn start(&self, deadline: Option<Duration>) -> SyncSender<Job> {
         let (tx, rx) = mpsc::sync_channel::<Job>(0);
         let dir = self.0.dir.to_owned();
         let script = self.0.script;
@@ -112,7 +130,7 @@ impl Tools {
         thread::spawn(move || {
             let mut pending = None;
             while let Some(first) = pending.take().or_else(|| rx.recv().ok()) {
-                match batch(&dir, script, first, &rx, layers.as_deref()) {
+                match batch(&dir, script, first, &rx, layers.as_deref(), deadline) {
                     Ok(next) => pending = next,
                     Err(err) => eprintln!("tools: {err}"),
                 }
@@ -206,7 +224,7 @@ impl Tools {
         let sender = if input.get("vue").is_some() && crate::vue::available() {
             self.0.vue.get_or_init(Self::start_vue)
         } else {
-            self.0.sender.get_or_init(|| self.start())
+            self.0.sender.get_or_init(|| self.start(None))
         };
         sender
             .send(Job {
@@ -225,6 +243,7 @@ fn batch(
     mut job: Job,
     rx: &mpsc::Receiver<Job>,
     layers: Option<&Layers>,
+    deadline: Option<Duration>,
 ) -> Result<Option<Job>> {
     // An idle eviction invalidates the graph. Never spawn a new process
     // to handle a speculative edit or load a new project configuration.
@@ -314,16 +333,32 @@ fn batch(
     let mut build = build::Build::default();
     let mut first = true;
     let pending = loop {
-        let mut request = || -> Result<Reply> {
+        let request = |input: &mut std::process::ChildStdin,
+                       reader: &mut BufReader<std::process::ChildStdout>|
+         -> Result<Reply> {
             let mut line = match &job.files {
                 Some(files) => build.encode(&job.input, files)?,
                 None => serde_json::to_vec(&job.input)?,
             };
             line.push(b'\n');
             input.write_all(&line)?;
-            Reply::read(&mut reader)
+            Reply::read(reader)
         };
-        let reply = request();
+        if let Some(timeout) = deadline {
+            // A private build sends exactly one job. Reap the child before
+            // releasing the compiler slot, even if the config left timers.
+            let result = build::bounded(child, timeout, move || {
+                let reply = request(&mut input, &mut reader);
+                drop(input);
+                drop(reader);
+                reply
+            });
+            job.reply
+                .send(result.and_then(Reply::checked))
+                .map_err(|_| anyhow!("caller left"))?;
+            return Ok(None);
+        }
+        let reply = request(&mut input, &mut reader);
         // The worker can decline a new build before loading its config. Send
         // that job to a fresh process before accepting the next request.
         if !first && script == "tools.mjs" && reply.as_ref().is_ok_and(|r| r.restart) {
@@ -331,12 +366,7 @@ fn batch(
         }
         let stopped = reply.is_err()
             || (script == "vite-dev.mjs" && reply.as_ref().is_ok_and(|r| r.error.is_some()));
-        let result = reply.and_then(|reply| {
-            if let Some(error) = reply.error {
-                bail!("{error}")
-            }
-            Ok(reply)
-        });
+        let result = reply.and_then(Reply::checked);
         let idle_ms = match script {
             "vite-dev.mjs" if job.input["warm"] != true => None,
             "vite-dev.mjs" => Some(15000),
@@ -523,6 +553,18 @@ mod tests {
             .site
             .context("missing next site")?;
         assert_eq!(*next["small"], "OK");
+        Ok(())
+    }
+
+    #[test]
+    fn vite_output_avoids_doubling_large_chunks() -> Result<()> {
+        let size = (1 << 20) + 1;
+        let mut input = format!("{}\n", serde_json::json!({"siteBytes":[["app.js",size]]}));
+        input.push_str(&"x".repeat(size));
+        let mut reader = BufReader::new(input.as_bytes());
+        let site = Reply::read(&mut reader)?.site.context("missing site")?;
+        assert_eq!(site["app.js"].len(), size);
+        assert!(site["app.js"].capacity() < 2 << 20);
         Ok(())
     }
 

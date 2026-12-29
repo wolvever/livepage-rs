@@ -39,7 +39,7 @@ export function catalog(root,files){
   // for those libraries and leave explicit livepage.imports to the caller.
   for(const path of paths){
     if(!/\.[jt]sx?$/.test(path))continue;
-    for(const [,id] of files[path].matchAll(/\bimport\s*\{[^{}]*\}\s*from\s*['"](lucide-react|date-fns)['"]/g))
+    for(const [,id] of files[path].matchAll(/\bimport\s*\{[^{}]*\}\s*from\s*['"](lucide-react|date-fns|react-router(?:-dom)?)['"]/g))
       packages.delete(id);
   }
   return {

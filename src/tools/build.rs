@@ -2,7 +2,43 @@
 // Its index shares the project's source bytes and dies with the process.
 use crate::project::Site;
 use serde_json::Value;
-use std::sync::Arc;
+use std::{
+    process::Child,
+    sync::{Arc, mpsc},
+    thread,
+    time::Duration,
+};
+
+// The caller can block on a full pipe in either direction. Keep the Child
+// handle on a separate thread so a stalled hook cannot hold the build lock.
+pub(super) fn bounded<T>(
+    mut child: Child,
+    timeout: Duration,
+    request: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let (done, wait) = mpsc::channel::<()>();
+    let supervisor = thread::spawn(move || {
+        let timed_out = wait.recv_timeout(timeout) == Err(mpsc::RecvTimeoutError::Timeout);
+        if !timed_out {
+            for _ in 0..20 {
+                if child.try_wait()?.is_some() {
+                    return Ok(());
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        child.kill()?;
+        child.wait()?;
+        anyhow::ensure!(!timed_out, "background build timed out");
+        Ok::<_, anyhow::Error>(())
+    });
+    let reply = request();
+    drop(done);
+    supervisor
+        .join()
+        .map_err(|_| anyhow::anyhow!("build supervisor stopped"))??;
+    reply
+}
 
 #[derive(Default)]
 pub(super) struct Build {
@@ -72,6 +108,29 @@ fn changes(previous: &Site, next: &Site) -> Option<Site> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    #[cfg(unix)]
+    fn stalled_background_worker_cannot_block_exports() -> anyhow::Result<()> {
+        use std::{
+            io::Read,
+            process::{Command, Stdio},
+        };
+        let mut child = Command::new("sleep")
+            .arg("10")
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let mut pipe = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("missing pipe"))?;
+        let result = bounded(child, Duration::from_millis(20), move || {
+            pipe.read_to_end(&mut Vec::new())?;
+            Ok(())
+        });
+        assert!(result.is_err_and(|e| e.to_string().contains("timed out")));
+        Ok(())
+    }
 
     #[test]
     fn only_matching_builds_send_changed_files() -> anyhow::Result<()> {

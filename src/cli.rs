@@ -25,6 +25,7 @@ use std::{
 
 const HELP: &str = "livepage dev [DIR...] [-d]    Watch and warm projects. -d runs in background
     --template DIR NEW_DIR    Start a private copy with shared dependencies
+    --build                   Prepare a Vite build after a saved preview settles
     --cache FILE              Seed local Vite from a file, s3:// or bos://
     --vite                    Use local Vite development and hot updates
     --project [-- BIN ARGS]   Run the dev script or a local frontend tool
@@ -35,6 +36,7 @@ const HELP: &str = "livepage dev [DIR...] [-d]    Watch and warm projects. -d ru
     --from FILE               Import a Vite cache from a file, s3://, bos:// or stdin (-)
   serve [DIR] --workspace     Open a workspace from the default cache
     --pool                    Start without assigning a workspace
+    --build                   Prepare a Vite build after a saved preview settles
     --cache PATH              Open a workspace from a cache directory, file, s3:// or bos://
   preview [CSS]               URL and revision, or inspect matching elements
     --expect TEXT [--wait MS] Wait up to 5000 ms for rendered text
@@ -474,6 +476,9 @@ pub fn run(mut args: Vec<String>) -> Result<bool> {
                 crate::inspector::warm();
                 template::create(&from, dest)?;
             }
+            if flag(&mut args, "--build") {
+                server::builds::enable();
+            }
             let seed = option(&mut args, "--cache")?;
             let engine = if flag(&mut args, "--vite") || seed.is_some() {
                 server::dev::Engine::Vite
@@ -585,6 +590,9 @@ pub fn run(mut args: Vec<String>) -> Result<bool> {
             return output::cache(&app, &value, machine, entry.as_deref());
         }
         "serve" => {
+            if flag(&mut args, "--build") {
+                server::builds::enable();
+            }
             let workspace = flag(&mut args, "--workspace");
             let pool = flag(&mut args, "--pool");
             let cache = option(&mut args, "--cache")?;
@@ -661,10 +669,19 @@ pub fn run(mut args: Vec<String>) -> Result<bool> {
             if changed {
                 q["changed"] = json!(true);
             }
-            if cwd == env::current_dir()? && url.is_some() {
-                client()?.call("lint", &q)?
-            } else if let Some(local) = running(&cwd) {
-                local.call("lint", &q)?
+            let session = if cwd == env::current_dir()? && url.is_some() {
+                Some(client()?)
+            } else {
+                running(&cwd)
+            };
+            if let Some(session) = session {
+                let result = session.call("lint", &q)?;
+                // A direct save can finish while a read-only check is running.
+                if changed && q.get("base").is_none() && result["code"] == "stale_revision" {
+                    session.call("lint", &q)?
+                } else {
+                    result
+                }
             } else {
                 diagnostics::check(&cwd, None, &q)?
             }
