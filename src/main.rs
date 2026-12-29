@@ -9,7 +9,6 @@ mod inputs;
 mod inspector;
 mod interface;
 mod limits;
-mod manifest;
 #[cfg(feature = "bench-nfs")]
 #[path = "../bench/nfs.rs"]
 mod nfs;

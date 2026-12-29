@@ -3,11 +3,11 @@ mod pack;
 use crate::assets::document;
 use crate::cache::{Cache, Stats, Usage, uses_tailwind};
 use crate::inputs::Scope;
-use crate::manifest::Manifest;
 use crate::release::Release;
 use crate::styles::{Index, Prepared};
 use crate::tools::{ROOT, Tools};
 use crate::volume as fs;
+use crate::volume::Checkout;
 use anyhow::{Result, ensure};
 use livepage_rs::{Change, Edit, Graph, MAX_BYTES, MAX_FILES, Snapshot, valid_name};
 use serde_json::json;
@@ -159,9 +159,9 @@ fn load_import(root: &Path, graph: &mut Graph, name: &str) -> Result<bool> {
 fn load(
     root: &Path,
     dir: &Path,
-    edit: &mut Edit,
+    files: &mut Site,
     size: &mut usize,
-    index: &mut Manifest,
+    index: &mut Checkout,
 ) -> Result<()> {
     for item in index.entries(dir)? {
         let (file_name, kind) = item?;
@@ -179,7 +179,7 @@ fn load(
                 Some("node_modules" | "target" | "dist" | "public")
             )
         {
-            load(root, &path, edit, size, index)?;
+            load(root, &path, files, size, index)?;
         } else if kind.is_file()
             && valid_name(name)
             && !name.ends_with(".d.ts")
@@ -191,17 +191,10 @@ fn load(
             }
             *size += usize::try_from(meta.len())?;
             ensure!(
-                *size <= MAX_BYTES && edit.changes.len() < MAX_FILES,
+                *size <= MAX_BYTES && files.len() < MAX_FILES,
                 "source limit exceeded"
             );
-            edit.changes.insert(
-                name.into(),
-                Some(Change::Set(Arc::unwrap_or_clone(index.get(
-                    name,
-                    &meta,
-                    || fs::read_to_string(&path),
-                )?))),
-            );
+            files.insert(name.into(), index.read(&path, name, &meta)?);
         }
     }
     Ok(())
@@ -278,16 +271,16 @@ pub(crate) fn detect(mut exists: impl FnMut(&str) -> bool) -> Option<String> {
 
 // A simple Vue shell can use the same native SFC graph as a standalone App.vue.
 // An explicit HTML entry always retains document and project-config semantics.
-fn disk_entry(root: &Path) -> Option<String> {
+fn disk_entry(root: &Path, index: &mut Checkout) -> Option<String> {
     let entry = detect(|name| fs::is_file(root.join(name)))?;
     if entry != "index.html" || !fs::is_file(root.join("src/App.vue")) {
         return Some(entry);
     }
-    let small_text = |name: &str| {
+    let mut small_text = |name: &str| {
         let path = root.join(name);
         let meta = fs::symlink_metadata(&path).ok()?;
         (meta.is_file() && meta.len() <= 16384)
-            .then(|| fs::read_to_string(path).ok())
+            .then(|| index.read(&path, name, &meta).ok())
             .flatten()
     };
     let html = small_text("index.html").unwrap_or_default();
@@ -357,26 +350,53 @@ impl Project {
     }
 
     pub fn discover_in(root: PathBuf, entry: Option<String>, dir: Option<&Path>) -> Result<Self> {
-        let selected = entry.or_else(|| disk_entry(&root));
+        Self::scan(root, entry, dir).map(|(project, _)| project)
+    }
+
+    pub fn for_dev(root: PathBuf, entry: Option<String>) -> Result<Self> {
+        let dir = crate::cache::configured(&root).ok();
+        // Only the local checkout may learn implicitly. Shared template
+        // directories belong to the builder, never to an editing session.
+        let (project, index) = Self::scan(root, entry, dir.as_deref())?;
+        if !project.waiting
+            && std::env::var_os("LIVEPAGE_CACHE_DIR").is_none()
+            && let Some(path) = dir
+            && let Err(error) = project.save_checkout(index, &path)
+        {
+            eprintln!("checkout cache: {error}");
+        }
+        Ok(project)
+    }
+
+    fn save_checkout(&self, index: Checkout, dir: &Path) -> Result<bool> {
+        index.save(dir, |key| {
+            self.inputs.contains_key(key) || self.graph.draft.contains(key)
+        })
+    }
+
+    fn scan(root: PathBuf, entry: Option<String>, dir: Option<&Path>) -> Result<(Self, Checkout)> {
+        let mut index = dir
+            .map(|path| Checkout::open(path, None))
+            .unwrap_or_default();
+        let selected = entry.or_else(|| disk_entry(&root, &mut index));
         let waiting = selected.is_none();
-        let (mut project, _) = Self::indexed(
+        let mut project = Self::load_checkout(
             root,
             selected.unwrap_or_else(|| "index.html".to_owned()),
-            dir,
-            None,
+            &mut index,
         )?;
         project.waiting = waiting;
         if waiting && let Some(path) = project.graph.draft.names().find(|p| document(p)) {
             project.graph.entry = path.to_owned();
             project.waiting = false;
         }
-        Ok(project)
+        Ok((project, index))
     }
 
     // Build and warm need the entry graph, not a writable snapshot of every
     // file. HTML documents can refer to arbitrary paths and still need a scan.
     pub fn for_build(root: PathBuf, entry: Option<String>) -> Result<Self> {
-        let Some(entry) = entry.or_else(|| disk_entry(&root)) else {
+        let Some(entry) = entry.or_else(|| disk_entry(&root, &mut Checkout::default())) else {
             let project = Self::discover(root, None)?;
             ensure!(
                 !project.waiting,
@@ -392,28 +412,22 @@ impl Project {
             root,
             Graph::new(entry),
             Scope::Graph,
-            &mut Manifest::default(),
+            &mut Checkout::default(),
         )?;
         project.imports_only = true;
         project.graph.imports_only();
         let tasks = project.root.join("tasks");
         if fs::is_dir(&tasks) && !fs::is_symlink(&tasks) {
-            let mut edit = Edit {
-                base: 0,
-                changes: BTreeMap::new(),
-            };
+            let mut files = Site::new();
             load(
                 &project.root,
                 &tasks,
-                &mut edit,
+                &mut files,
                 &mut 0,
-                &mut Manifest::default(),
+                &mut Checkout::default(),
             )?;
-            edit.changes.retain(|path, _| document(path));
-            if !edit.changes.is_empty() {
-                project.graph.apply(&edit)?;
-                project.graph.draft.revision = 0;
-            }
+            files.retain(|path, _| document(path));
+            project.graph.draft = livepage_rs::Draft::from_sources(files)?;
         }
         let name = project.graph.entry.to_owned();
         ensure!(
@@ -435,7 +449,7 @@ impl Project {
         usage: &Usage,
     ) -> Result<Self> {
         let entry = entry
-            .or_else(|| disk_entry(&root))
+            .or_else(|| disk_entry(&root, &mut Checkout::default()))
             .unwrap_or_else(|| "index.html".into());
         Ok(Self::indexed(root, entry, Some(dir), Some(usage))?.0)
     }
@@ -446,7 +460,7 @@ impl Project {
         dir: &Path,
         usage: Usage,
     ) -> Result<serde_json::Value> {
-        let entry = entry.or_else(|| disk_entry(&root));
+        let entry = entry.or_else(|| disk_entry(&root, &mut Checkout::default()));
         let (mut project, unchanged) = match entry {
             Some(name) if document(&name) => Self::indexed(root, name, Some(dir), Some(&usage))?,
             other => (Self::for_build(root, other)?, false),
@@ -470,39 +484,38 @@ impl Project {
         usage: Option<&Usage>,
     ) -> Result<(Self, bool)> {
         let mut index = cache
-            .map(|dir| Manifest::open(dir, usage))
+            .map(|dir| Checkout::open(dir, usage))
             .unwrap_or_default();
-        ensure!(valid_name(&entry), "invalid entry");
-        let mut graph = Graph::new(entry);
-        let mut edit = Edit {
-            base: 0,
-            changes: BTreeMap::new(),
-        };
-        let dir = source_root(&root, &graph.entry);
-        ensure!(!fs::is_symlink(&dir), "symlinked source root");
-        if fs::is_dir(&dir) {
-            let mut size = 0;
-            load(&root, &dir, &mut edit, &mut size, &mut index)?;
-            let tasks = root.join("tasks");
-            if dir != root && fs::is_dir(&tasks) && !fs::is_symlink(&tasks) {
-                load(&root, &tasks, &mut edit, &mut size, &mut index)?;
-            }
-        }
-        if !edit.changes.is_empty() {
-            graph.apply(&edit)?;
-        }
-        graph.draft.revision = 0;
-        let project = Self::empty(root, graph, Scope::Checkout, &mut index)?;
-        index.profile();
+        let project = Self::load_checkout(root, entry, &mut index)?;
         let unchanged = if let (Some(dir), Some(_)) = (cache, usage) {
-            index.save(dir, &project.checkout())?
+            project.save_checkout(index, dir)?
         } else {
             false
         };
         Ok((project, unchanged))
     }
 
-    fn empty(root: PathBuf, graph: Graph, scope: Scope, index: &mut Manifest) -> Result<Self> {
+    fn load_checkout(root: PathBuf, entry: String, index: &mut Checkout) -> Result<Self> {
+        ensure!(valid_name(&entry), "invalid entry");
+        let mut graph = Graph::new(entry);
+        let mut files = Site::new();
+        let dir = source_root(&root, &graph.entry);
+        ensure!(!fs::is_symlink(&dir), "symlinked source root");
+        if fs::is_dir(&dir) {
+            let mut size = 0;
+            load(&root, &dir, &mut files, &mut size, index)?;
+            let tasks = root.join("tasks");
+            if dir != root && fs::is_dir(&tasks) && !fs::is_symlink(&tasks) {
+                load(&root, &tasks, &mut files, &mut size, index)?;
+            }
+        }
+        graph.draft = livepage_rs::Draft::from_sources(files)?;
+        let project = Self::empty(root, graph, Scope::Checkout, index)?;
+        index.profile();
+        Ok(project)
+    }
+
+    fn empty(root: PathBuf, graph: Graph, scope: Scope, index: &mut Checkout) -> Result<Self> {
         let mut inputs = crate::inputs::capture(&root, &graph.entry, scope, index)?;
         let (assets, public) = crate::assets::load(&root, &graph.entry, index)?;
         inputs.extend(public);
@@ -668,7 +681,8 @@ impl Project {
             self.graph.freeze()?;
             return Ok(self);
         }
-        let mut cache = Cache::open_in(&self.root, dir, &mut self.graph, Usage::Reuse)?;
+        let mut cache =
+            Cache::open_in(&self.root, dir, &mut self.graph, &self.inputs, Usage::Reuse)?;
         self.render_inner(Some(&mut cache))?;
         self.graph.freeze()?;
         Ok(self)
@@ -679,7 +693,7 @@ impl Project {
             self.render()?;
             return Ok(Stats::default());
         }
-        let mut cache = Cache::open_in(&self.root, dir, &mut self.graph, usage)?;
+        let mut cache = Cache::open_in(&self.root, dir, &mut self.graph, &self.inputs, usage)?;
         let frame = self.render_inner(Some(&mut cache))?;
         if frame.site.is_some() {
             return Ok(Stats::default());
@@ -851,9 +865,9 @@ impl Project {
             .keys()
             .filter(|p| crate::assets::mime(p).is_some())
             .collect::<Vec<_>>();
-        let site: Site = serde_json::from_str(&self.tools.run(
+        let site = self.tools.site(
             json!({"vite":files,"binary":binary,"entry":self.graph.entry,"base":base,"preset":preset==ViteConfig::Web,"preview":preset==ViteConfig::Prepared,"owner":self.host}),
-        )?)?;
+        )?;
         ensure!(
             site.contains_key("index.html"),
             "Vite emitted no index.html"
@@ -1022,7 +1036,7 @@ impl Project {
             return self.render_inner(None);
         }
         // An unavailable cache must never prevent previews or exports.
-        let mut cache = match Cache::open(&self.root, &mut self.graph, Usage::Reuse) {
+        let mut cache = match Cache::open(&self.root, &mut self.graph, &self.inputs, Usage::Reuse) {
             Ok(cache) => cache,
             Err(e) => {
                 eprintln!("cache: {e}");

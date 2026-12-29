@@ -1,4 +1,7 @@
-// Template I/O only. Normal builds use the standard library directly.
+// Checkout reads and cache publication share the same storage boundary.
+// Journal and session writes must bypass the cache.
+mod checkout;
+pub use checkout::Checkout;
 pub use std::fs::{File, FileType, Metadata, copy};
 #[cfg(not(feature = "bench-nfs"))]
 pub use std::fs::{
@@ -32,6 +35,16 @@ pub fn is_symlink(path: impl AsRef<Path>) -> bool {
 }
 pub fn present(path: &Path) -> bool {
     try_exists(path).unwrap_or(false)
+}
+
+// Cache files are replaceable. Treat a missing, oversized or non-regular
+// entry as a miss. Each consumer still verifies its own digest and format.
+pub fn cache_bytes(path: &Path, limit: u64) -> Option<Vec<u8>> {
+    let meta = symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > limit {
+        return None;
+    }
+    read(path).ok()
 }
 
 pub fn open(path: &Path) -> io::Result<impl io::Read + '_> {

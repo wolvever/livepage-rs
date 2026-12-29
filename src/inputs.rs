@@ -2,8 +2,7 @@
 use crate::volume as fs;
 use crate::{assets, project::Site};
 use anyhow::{Result, ensure};
-use base64::{Engine, engine::general_purpose::STANDARD};
-use std::{path::Path, sync::Arc};
+use std::path::Path;
 
 pub fn project_file(name: &str) -> bool {
     matches!(
@@ -43,7 +42,7 @@ pub fn capture(
     root: &Path,
     entry: &str,
     scope: Scope,
-    index: &mut crate::manifest::Manifest,
+    index: &mut crate::volume::Checkout,
 ) -> Result<Site> {
     fn read(
         root: &Path,
@@ -51,7 +50,7 @@ pub fn capture(
         entry: &str,
         files: &mut Site,
         size: &mut u64,
-        index: &mut crate::manifest::Manifest,
+        index: &mut crate::volume::Checkout,
     ) -> Result<()> {
         for item in index.entries(dir)? {
             let (name, kind) = item?;
@@ -116,13 +115,7 @@ pub fn capture(
                 "project input limit exceeded"
             );
             let key = relative.to_string_lossy().replace('\\', "/");
-            let data = index.get(&key, &meta, || {
-                if binary {
-                    fs::read(&path).map(|bytes| STANDARD.encode(bytes))
-                } else {
-                    fs::read_to_string(&path)
-                }
-            })?;
+            let data = index.read(&path, &key, &meta)?;
             files.insert(key, data);
         }
         Ok(())
@@ -136,7 +129,7 @@ pub fn capture(
                 && meta.is_file()
                 && meta.len() <= 4 << 20
             {
-                files.insert(name.into(), Arc::new(fs::read_to_string(path)?));
+                files.insert(name.into(), index.read(&path, name, &meta)?);
             }
         }
         for tool in ["vite", "postcss"] {
@@ -147,7 +140,7 @@ pub fn capture(
                     && meta.is_file()
                 {
                     ensure!(meta.len() <= 4 << 20, "{tool} config exceeds 4 MiB");
-                    files.insert(name, Arc::new(fs::read_to_string(path)?));
+                    files.insert(name.clone(), index.read(&path, &name, &meta)?);
                     break;
                 }
             }
@@ -285,6 +278,7 @@ pub fn transforms(files: &Site) -> Transforms {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
     #[test]
     fn script_transforms_require_project_compilation() {
         for config in [

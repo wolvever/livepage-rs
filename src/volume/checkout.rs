@@ -3,6 +3,7 @@
 use crate::volume as fs;
 use crate::{cache::Usage, project::Site};
 use anyhow::Result;
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
@@ -17,44 +18,38 @@ struct Scan {
     outputs: BTreeMap<std::path::PathBuf, bool>,
     count: usize,
     hits: usize,
+    loads: usize,
+    reused: usize,
     reads: usize,
 }
 
 #[derive(Default, Serialize, Deserialize)]
-pub struct Manifest {
+pub struct Checkout {
     stamps: BTreeMap<String, [u64; 7]>,
     contents: Site,
-    #[serde(skip)]
-    learning: bool,
     #[serde(skip)]
     changed: bool,
     #[serde(skip)]
     scan: Scan,
 }
 
-impl Manifest {
+impl Checkout {
     pub fn open(dir: &Path, usage: Option<&Usage>) -> Self {
-        fn read(dir: &Path) -> Option<Manifest> {
+        fn read(dir: &Path) -> Option<Checkout> {
             let path = dir.join(".sources");
-            let meta = fs::symlink_metadata(&path).ok()?;
-            if !meta.is_file() || meta.len() > 80 << 20 {
-                return None;
-            }
-            let bytes = fs::read(path).ok()?;
+            let bytes = fs::cache_bytes(&path, 80 << 20)?;
             let (sum, data) = bytes.split_at_checked(32)?;
             if sum != blake3::hash(data).as_bytes() {
                 return None;
             }
-            serde_json::from_slice(data).ok()
+            postcard::from_bytes(data).ok()
         }
-        let mut cache = if usage == Some(&Usage::Refresh) {
+        if usage == Some(&Usage::Refresh) {
             None
         } else {
             read(dir)
         }
-        .unwrap_or_default();
-        cache.learning = usage.is_some();
-        cache
+        .unwrap_or_default()
     }
 
     pub fn entries(&mut self, dir: &Path) -> std::io::Result<Listing> {
@@ -103,44 +98,48 @@ impl Manifest {
     pub fn profile(&self) {
         if std::env::var_os("LIVEPAGE_PROFILE").as_deref() == Some("1".as_ref()) {
             eprintln!(
+                "livepage checkout read={} reused={}",
+                self.scan.loads, self.scan.reused
+            );
+            eprintln!(
                 "livepage directories read={} reused={}",
                 self.scan.reads, self.scan.hits
             );
         }
     }
 
-    pub fn get(
-        &mut self,
-        key: &str,
-        meta: &fs::Metadata,
-        load: impl FnOnce() -> std::io::Result<String>,
-    ) -> Result<Arc<String>> {
-        if let Some(stamp) = stamp(meta) {
-            if self.stamps.get(key) == Some(&stamp)
-                && let Some(data) = self.contents.get(key)
-            {
-                return Ok(Arc::clone(data));
-            }
-            if self.learning {
-                let data = Arc::new(load()?);
-                self.stamps.insert(key.into(), stamp);
-                self.contents.insert(key.into(), Arc::clone(&data));
-                self.changed = true;
-                return Ok(data);
-            }
+    pub fn read(&mut self, path: &Path, key: &str, meta: &fs::Metadata) -> Result<Arc<String>> {
+        let stamp = stamp(meta);
+        if let Some(id) = stamp
+            && self.stamps.get(key) == Some(&id)
+            && let Some(data) = self.contents.get(key)
+        {
+            self.scan.reused += 1;
+            return Ok(Arc::clone(data));
         }
-        Ok(Arc::new(load()?))
+        self.scan.loads += 1;
+        let data = Arc::new(if crate::assets::mime(key).is_some() {
+            STANDARD.encode(fs::read(path)?)
+        } else {
+            fs::read_to_string(path)?
+        });
+        if let Some(id) = stamp {
+            self.stamps.insert(key.into(), id);
+            self.contents.insert(key.into(), Arc::clone(&data));
+            self.changed = true;
+        }
+        Ok(data)
     }
 
-    pub fn save(mut self, dir: &Path, files: &Site) -> Result<bool> {
+    pub fn save(mut self, dir: &Path, contains: impl Fn(&str) -> bool) -> Result<bool> {
         let old = self.stamps.len();
-        self.stamps.retain(|key, _| files.contains_key(key));
+        self.stamps.retain(|key, _| contains(key));
         if !self.changed && old == self.stamps.len() {
             return Ok(old > 0);
         }
         self.contents.retain(|key, _| self.stamps.contains_key(key));
         fs::create_dir_all(dir)?;
-        let bytes = serde_json::to_vec(&self)?;
+        let bytes = postcard::to_stdvec(&self)?;
         if bytes.len() <= 80 << 20 {
             fs::publish(
                 &dir.join(".sources"),

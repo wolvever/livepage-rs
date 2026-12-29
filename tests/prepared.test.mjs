@@ -61,7 +61,13 @@ test('prepared page starts without Node and rejects changed source, lock and cor
   assert.throws(()=>run(['cache',app,'--vite','--refresh'],{env:{...env,PATH:''}}));
   const launchNoNode=()=>launch(app,['--vite'],{PATH:''});
   const cached=await launchNoNode();
-  try {assert.equal((await fetch(new URL('/site/',cached.url))).status,200)}
+  try {
+    const [again]=run(['dev',app,'--vite','-d']);
+    assert.equal(again.url,cached.url);
+    assert.equal(again.prepared,true);
+    assert.match(await (await fetch(cached.url)).text(),/<iframe data-livepage/);
+    assert.equal((await fetch(new URL('/site/',cached.url))).status,200);
+  }
   finally{await cached.stop()}
   for(const path of [file,join(app,'package-lock.json'),reused.path]){
     const bytes=await readFile(path);
@@ -643,7 +649,7 @@ test('a production builder reuses its root across source edits and replaces it f
     'vite.config.mjs':"export default {define:{ROOT:JSON.stringify(process.cwd())}}"};
   const build=async text=>{
     const js={...files,'src/app.ts':'console.log(ROOT,"'+text+'")'};
-    const output=JSON.parse(await buildSite(js,'/site/',false,[],false,'one'));
+    const output=await buildSite(js,'/site/',false,[],false,'one');
     const chunk=Object.values(output).find(part=>part.includes(text));
     assert(chunk);
     assert(!chunk.includes('__lpValues'));

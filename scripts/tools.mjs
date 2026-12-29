@@ -2,11 +2,15 @@
 import {respond} from './worker-output.mjs';
 import {createInterface} from "node:readline";
 import {existsSync,mkdirSync,writeFileSync} from 'node:fs';
-import {createRequire} from 'node:module';
+import * as modules from 'node:module';
+const {createRequire}=modules;
 import {resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 
 console.log = console.error;
+// Enable bytecode reuse before loading any project compiler.
+if(process.argv[2]==='--worker'&&!process.env.NODE_COMPILE_CACHE&&!process.env.NODE_DISABLE_COMPILE_CACHE)
+  modules.enableCompileCache?.();
 const project = createRequire(resolve('package.json'));
 
 async function bundle(packages) {
@@ -163,12 +167,13 @@ if(process.argv[2]==='--runtimes'){
   }
 }else for await (const line of createInterface({input:process.stdin})) {
   try {
-    const output=await run(JSON.parse(line));
+    const request=JSON.parse(line);
+    const output=await run(request);
     if(output===restart){
       respond({restart:true},()=>process.exit(0));
       break;
     }
-    respond({output});
+    respond(request.vite?{site:output}:{output});
   } catch (e) {
     respond({error:String(e)});
   }

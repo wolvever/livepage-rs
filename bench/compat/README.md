@@ -4,7 +4,7 @@ The [source archive and prompt](../../dataset/README.md) and [per-app results](r
 
 ## Results
 
-Measured on an Apple M1 with Node 24.22.2, Chrome 159.0.8154.113, Electron 40.0.0, Vite 8.4.0, React 18.3.1 and Vue 3.5.48. Each pass requires a working preview, a verified live edit, and a working production build. The table includes retries. See [first attempts and failing cases](../../PERF.md#100-react-and-vue-applications). The last two columns break down how LivePage served the preview after the edit.
+Measured on an Apple M1 with Node 24.22.2, Chrome 159.0.8154.113, Electron 40.0.0, Vite 8.4.0, React 18.3.1 and Vue 3.5.48. Each pass requires a working preview, a verified live edit, and a working production build. The final run passed on the first attempt. See [timings and limits](../../PERF.md#100-react-and-vue-applications). The last two columns break down how LivePage served the preview after the edit.
 
 | Round | Stock Vite | LivePage Rust entry | LivePage optimized Vite | Rust preview | Prepared after edit |
 |---|---:|---:|---:|---:|---:|
@@ -26,7 +26,7 @@ All 100 explicit entries stayed on Rust. All 100 optimized Vite sessions stayed 
 - A prepared React edit could lose a Vite constant or a custom transform. LivePage applies supported static rules when it recompiles the component. Unrecognized hooks stay with the project compiler.
 - React could replace server-rendered controls during hydration. The live component and text wrappers now supply the original value to React during hydration. A regression test checks the identity of the original button.
 
-The stock server runs in its own Node process with the app as its working directory, so relative Tailwind paths and Less workers use the same environment as a normal Vite project. The browser can display a new revision while storage is still synchronizing. The harness waits for the final receipt before judging persistence.
+Stock Vite means the unmodified project Vite server and build CLI, with no LivePage process. The [stock server](stock.mjs) runs in its own Node process with the app as its working directory, so relative Tailwind paths and Less workers use the same environment as a normal Vite project. The browser can display a new revision while storage is still synchronizing. The harness waits for the final receipt before judging persistence.
 
 ## Repeat the comparison
 
@@ -54,7 +54,22 @@ done
 node bench/compat/report.mjs "$out"/*.jsonl > "$out/results.csv"
 ```
 
+### Repeat with CPU and disk load
+
+In a separate terminal on the same disk, set `TMPDIR` to the benchmark scratch directory and run `python3 -B bench/compat/load.py`. Wait for `ready`. This helper overwrites and syncs one private 64 KiB file, then uses one CPU for the rest of each 50 ms period. Disk stalls can reduce both rates. Its CPU and memory stay outside the measured process tree. Stop it with Ctrl+C after the five rounds to see actual counts.
+
+Run the loop above with `PERF=1 LIVEPAGE_BROWSER_WARM=0 LIVEPAGE_WORKERS=2 RAYON_NUM_THREADS=2 GOMAXPROCS=2` exported, a local `LIVEPAGE_STORE` under `TMPDIR` and the same Electron executable for the desktop checks. Keep one timed worker. Record failures before retrying individual cases.
+
 Use `node bench/compat/run.mjs 3 1 2` for just the two Express cases. Set `ENGINES=rust,optimized` to run only LivePage. The report expects all five complete rounds and all three engines. The runner returns a nonzero status on failed checks. Keep the JSON lines for diagnostics.
+
+### Count source I/O
+
+With the same installed dependencies, run these commands from the repository root on Unix. The probe uses Python 3.9 or later. It creates an isolated checkout with one entry and 1,000 inactive files. It checks for zero reads under `src/` on unchanged restarts, one read after one edit, and zero metadata operations for the pinned pool. It does not simulate delay or count SQLite, dependencies or other processes.
+
+```sh
+cargo build --release --locked --features bench-nfs
+python3 -B bench/compat/restart.py
+```
 
 To repeat the six slow cases from the prior report, keep `PERF=1` and run the following block five times. Keep these measurements separate from the full comparison.
 

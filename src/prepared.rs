@@ -150,11 +150,10 @@ pub fn production(project: &Project, build: impl FnOnce() -> Result<Site>) -> Re
 
 pub(crate) fn read_bytes(dir: &Path, name: &str, id: blake3::Hash) -> Option<Site> {
     let path = dir.join(name);
-    let meta = fs::symlink_metadata(&path).ok()?;
-    if !meta.is_file() || meta.len() > LIMIT + 64 || fs::is_symlink(dir) {
+    if fs::is_symlink(dir) {
         return None;
     }
-    let data = fs::read(path).ok()?;
+    let data = fs::cache_bytes(&path, LIMIT + 64)?;
     let (header, bytes) = data.split_at_checked(64)?;
     if header[..32] != *id.as_bytes() || header[32..] != *blake3::hash(bytes).as_bytes() {
         return None;

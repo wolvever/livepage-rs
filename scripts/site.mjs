@@ -57,10 +57,6 @@ export async function buildSite(files,base='./',preset=false,binary=[],preview=f
     start=now;
   }
   const project=modules.createRequire(resolve('package.json'));
-  // Reuse Vite's parsed modules between cold preparation and production.
-  // Node keys bytecode by runtime and source and uses local TMPDIR by default.
-  if(!process.env.NODE_COMPILE_CACHE&&!process.env.NODE_DISABLE_COMPILE_CACHE)
-    modules.enableCompileCache?.();
   const {build,createBuilder}=await projectVite(project);
   mark('import');
   const reuse=owner&&!preview&&!preset&&createBuilder&&process.env.LIVEPAGE_BUILD_REUSE!=='0';
@@ -97,7 +93,7 @@ export async function buildSite(files,base='./',preset=false,binary=[],preview=f
         ...(preset?{target:'es2022',...(input.length>1?{rollupOptions:{input}}:{})}:{}),
         // Let the project and Vite decide which preview assets to inline.
         // A large optional image should not delay parsing the entry script.
-        write:false,copyPublicDir:false,...(preview?{}:{assetsInlineLimit:()=>true})
+        write:false,copyPublicDir:false,reportCompressedSize:false,...(preview?{}:{assetsInlineLimit:()=>true})
       },
       plugins:preset?webPreset(project,files):previewTools?[previewTools.bindings(root,files,project),previewTools.vueComponents(root,files)]:[],
     };
@@ -135,7 +131,5 @@ function collect(results,mark){
       output[file.fileName]=typeof file.source==='string'?file.source:new TextDecoder('utf-8',{fatal:true}).decode(file.source);
     else output[file.fileName]=Buffer.from(file.source).toString('base64');
   }
-  const json=JSON.stringify(output);
-  mark('encode');
-  return json;
+  return output;
 }

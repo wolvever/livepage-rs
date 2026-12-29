@@ -133,6 +133,27 @@ fn daemon(args: &[String], json_output: Format) -> Result<()> {
     started(&data, json_output)
 }
 
+// The HTTP response can arrive before a FULL commit releases the directory.
+// Let the kernel wake us on release. Bound the wait if the server is stuck.
+#[cfg(unix)]
+fn wait_for_release(root: &Path) -> Result<()> {
+    let lease = fs::File::open(root)?;
+    match lease.try_lock_shared() {
+        Ok(()) => return Ok(()),
+        Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+        Err(fs::TryLockError::WouldBlock) => {}
+    }
+    let (done, wait) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let result = lease.lock_shared();
+        drop(lease);
+        let _ = done.send(result);
+    });
+    wait.recv_timeout(std::time::Duration::from_secs(30))
+        .with_context(|| format!("preview is still stopping in {}", root.display()))??;
+    Ok(())
+}
+
 fn running(path: &Path) -> Option<Client> {
     Client::local(path).ok()
 }
@@ -657,22 +678,7 @@ pub fn run(mut args: Vec<String>) -> Result<bool> {
                 // owns its directory until the last connection has drained.
                 #[cfg(unix)]
                 if status["stopped"] == true {
-                    let lease = fs::File::open(&dir)?;
-                    let start = std::time::Instant::now();
-                    loop {
-                        match lease.try_lock_shared() {
-                            Ok(()) => break,
-                            Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
-                            Err(std::fs::TryLockError::WouldBlock) => {
-                                ensure!(
-                                    start.elapsed() < std::time::Duration::from_secs(5),
-                                    "preview is still stopping in {}",
-                                    dir.display()
-                                );
-                                std::thread::sleep(std::time::Duration::from_millis(2));
-                            }
-                        }
-                    }
+                    wait_for_release(&dir)?;
                 }
                 status
             }
@@ -680,4 +686,20 @@ pub fn run(mut args: Vec<String>) -> Result<bool> {
         _ => bail!("unknown command {name}. Run livepage --help"),
     };
     output::show(name, &value, machine)
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn stop_waits_for_the_last_journal_owner_and_releases_its_own_lock() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let owner = fs::File::open(root.path())?;
+    owner.try_lock()?;
+    let path = root.path().to_owned();
+    let waiting = std::thread::spawn(move || wait_for_release(&path));
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    assert!(!waiting.is_finished());
+    drop(owner);
+    waiting.join().unwrap()?;
+    fs::File::open(root.path())?.try_lock()?;
+    Ok(())
 }

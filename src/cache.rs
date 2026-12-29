@@ -1,16 +1,15 @@
 // A single bounded snapshot per entry. Only the initial disk revision can read or write it.
-use crate::project::Frame;
+use crate::project::{Frame, Site};
+use crate::volume as fs;
 use anyhow::{Context, Result, ensure};
 use livepage_rs::{Graph, Snapshot, Unit};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    fs,
     io::Write,
     path::{Path, PathBuf},
     sync::Arc,
 };
-use tempfile::NamedTempFile;
 
 const LIMIT: usize = 32 << 20;
 
@@ -71,6 +70,7 @@ pub enum Usage {
 }
 
 pub struct Cache {
+    inputs: Arc<Site>,
     file: PathBuf,
     stamp: blake3::Hasher,
     previous: Option<blake3::Hash>,
@@ -111,11 +111,7 @@ fn stamp() -> blake3::Hasher {
 }
 
 fn read(file: &Path, stamp: &blake3::Hasher) -> Option<(Image, blake3::Hash)> {
-    let meta = fs::symlink_metadata(file).ok()?;
-    if !meta.is_file() || meta.len() > u64::try_from(LIMIT).ok()? {
-        return None;
-    }
-    let bytes = fs::read(file).ok()?;
+    let bytes = fs::cache_bytes(file, u64::try_from(LIMIT).ok()?)?;
     let (checksum, payload) = bytes.split_at_checked(32)?;
     let digest = stamp.clone().update(payload).finalize();
     if checksum != digest.as_bytes() {
@@ -125,7 +121,7 @@ fn read(file: &Path, stamp: &blake3::Hasher) -> Option<(Image, blake3::Hash)> {
 }
 
 // Package output assumes a frozen install. Without a lock, keep only source transforms.
-fn dependencies(root: &Path) -> Option<blake3::Hasher> {
+fn dependencies(root: &Path, inputs: &Site) -> Option<blake3::Hasher> {
     let mut hash = blake3::Hasher::new();
     // A local install may replace a parent preset without touching the lockfile.
     if let Some(dir) = root
@@ -151,12 +147,20 @@ fn dependencies(root: &Path) -> Option<blake3::Hasher> {
             "bun.lock",
             "bun.lockb",
         ] {
-            let path = dir.join(name);
-            if !path.try_exists().ok()? {
-                continue;
-            }
-            hash.update(name.as_bytes())
-                .update(blake3::hash(&fs::read(path).ok()?).as_bytes());
+            // The checkout already validated and loaded root package files.
+            // Graph-only builds and parent installations can still fall back to disk.
+            let digest = if dir == root
+                && let Some(data) = inputs.get(name)
+            {
+                blake3::hash(data.as_bytes())
+            } else {
+                let path = dir.join(name);
+                if !fs::try_exists(&path).ok()? {
+                    continue;
+                }
+                blake3::hash(&fs::read(path).ok()?)
+            };
+            hash.update(name.as_bytes()).update(digest.as_bytes());
             locked |= name != "package.json";
         }
         if locked {
@@ -174,11 +178,17 @@ fn processed(path: &str, unit: &Unit, graph: &Graph) -> bool {
 }
 
 impl Cache {
-    pub fn open(root: &Path, graph: &mut Graph, usage: Usage) -> Result<Self> {
-        Self::open_in(root, &configured(root)?, graph, usage)
+    pub fn open(root: &Path, graph: &mut Graph, inputs: &Arc<Site>, usage: Usage) -> Result<Self> {
+        Self::open_in(root, &configured(root)?, graph, inputs, usage)
     }
 
-    pub fn open_in(root: &Path, dir: &Path, graph: &mut Graph, usage: Usage) -> Result<Self> {
+    pub fn open_in(
+        root: &Path,
+        dir: &Path,
+        graph: &mut Graph,
+        inputs: &Arc<Site>,
+        usage: Usage,
+    ) -> Result<Self> {
         ensure!(!dir.is_symlink(), "symlinked cache directory");
         let file = dir.join(digest(graph.entry.as_bytes()));
         let mut stamp = stamp();
@@ -197,7 +207,7 @@ impl Cache {
         }
         let mut installed = None;
         if image.processors.is_some() {
-            installed = dependencies(root);
+            installed = dependencies(root, inputs);
             if installed
                 .as_ref()
                 .map(|h| h.finalize().to_hex().to_string())
@@ -209,6 +219,7 @@ impl Cache {
             }
         }
         let cache = Self {
+            inputs: Arc::clone(inputs),
             file,
             stamp,
             previous,
@@ -272,7 +283,9 @@ impl Cache {
             .iter()
             .any(|(path, unit)| processed(path, unit, graph));
         let deps = if utilities || !view.packages.is_empty() || processed {
-            self.installed.take().or_else(|| dependencies(root))
+            self.installed
+                .take()
+                .or_else(|| dependencies(root, &self.inputs))
         } else {
             None
         };
@@ -299,7 +312,16 @@ impl Cache {
             hash.update(source.finalize().as_bytes())
                 .update(view.css.as_bytes());
             if let Some(path) = config {
-                hash.update(b"frozen-config").update(&fs::read(path)?);
+                hash.update(b"frozen-config");
+                if let Some(data) = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(|n| self.inputs.get(n))
+                {
+                    hash.update(data.as_bytes());
+                } else {
+                    hash.update(&fs::read(path)?);
+                }
                 Some(hash.finalize().to_hex().to_string())
             } else {
                 Some(hash.finalize().to_hex().to_string())
@@ -375,10 +397,11 @@ impl Cache {
                     Err(e) => return Err(e.into()),
                 }
             }
-            let mut temp = NamedTempFile::new_in(dir)?;
-            temp.write_all(digest.as_bytes())?;
-            temp.write_all(&payload)?;
-            temp.persist(&self.file)?;
+            fs::publish(
+                &self.file,
+                &[digest.as_bytes(), &payload],
+                fs::Publish::Cache,
+            )?;
         }
         Ok(self.stats)
     }

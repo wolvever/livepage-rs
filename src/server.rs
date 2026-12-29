@@ -531,7 +531,7 @@ impl App {
             .as_ref()
             .map_or(project.root.as_path(), |c| c.path());
         let mut changes = BTreeMap::new();
-        let mut outputs = crate::manifest::Manifest::default();
+        let mut outputs = crate::volume::Checkout::default();
         let mut sources = BTreeSet::new();
         let mut timing = crate::profile::Startup::start();
         for path in &batch.paths {
@@ -654,6 +654,14 @@ struct Receipt {
     error: Option<String>,
 }
 
+fn site_entry<'a>(entry: &'a str, site: &crate::project::Site) -> &'a str {
+    if site.contains_key(entry) {
+        entry
+    } else {
+        "index.html"
+    }
+}
+
 pub(crate) fn update(
     entry: &str,
     frame: &Frame,
@@ -672,11 +680,7 @@ pub(crate) fn update(
                 (p.ends_with(".js") || p.ends_with(".mjs")) && old.get(p) != site.get(p)
             })
         });
-        let entry = if site.contains_key(entry) {
-            entry
-        } else {
-            "index.html"
-        };
+        let entry = site_entry(entry, site);
         // Small standalone documents can render in srcdoc. Keep ordinary
         // navigation for scripts, links, assets and full documents.
         let inline = site.get(entry).filter(|html| {
@@ -968,9 +972,9 @@ fn inline_document(frame: &Frame) -> Option<Bytes> {
     };
     // Start the inner document while the browser is parsing the viewer.
     // The initial frame is selected by the server, never by a user path.
-    let early = if frame.entry == "index.html"
-        && (frame.vite || frame.site.as_ref().is_some_and(|files| files.len() > 1))
-    {
+    let early = if frame.site.as_ref().is_some_and(|files| {
+        site_entry(&frame.entry, files) == "index.html" && (frame.vite || files.len() > 1)
+    }) {
         let src = if !frame.vite {
             "/site/index.html"
         } else if frame.root_route {

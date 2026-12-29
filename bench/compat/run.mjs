@@ -123,6 +123,13 @@ async function run(app,engine,window){
   const root=await mkdtemp(join(tmpdir(),'lp-compat-'));
   const result={engine,dev:false,edit:false,build:false};
   let server,local=false,metering=false;
+  // A timed-out shutdown can already have removed its session file.
+  // A second stop would replace the original failure with "no preview".
+  const stop=async()=>{
+    if(!local)return;
+    local=false;
+    await cli(root,'stop');
+  };
   try{
     const files={'package.json':JSON.stringify(pkg),'package-lock.json':lock,...app.files};
     for(const [file,content] of Object.entries(files)){
@@ -182,7 +189,7 @@ async function run(app,engine,window){
         await visit(app,url,result,cold?'cold':'dev',edit,null,
           timing?{context,page,start,ready}:null);
         if(cold){
-          if(local){await cli(root,'stop');local=false}
+          await stop();
           await server?.close();server=null;
         }
       }
@@ -202,7 +209,7 @@ async function run(app,engine,window){
       }
     }
     if(!updated){
-      if(local){await cli(root,'stop');local=false}
+      await stop();
       await change();
     }
     try{
@@ -225,7 +232,7 @@ async function run(app,engine,window){
   }finally{
     if(metering)await measure('end');
     await server?.close();
-    if(local)await cli(root,'stop');
+    await stop();
     await rm(root,{recursive:true,force:true,maxRetries:5});
   }
 }
