@@ -53,17 +53,13 @@ pub fn bytes<'a>(name: &str, data: &'a str) -> Result<Cow<'a, [u8]>> {
     Ok(Cow::Borrowed(data.as_bytes()))
 }
 
-pub fn load(
-    root: &Path,
-    entry: &str,
-    index: &mut crate::manifest::Manifest,
-) -> Result<(Site, Site)> {
+pub fn load(root: &Path, entry: &str, index: &mut crate::volume::Checkout) -> Result<(Site, Site)> {
     fn scan(
         root: &Path,
         dir: &Path,
         files: &mut Site,
         total: &mut u64,
-        index: &mut crate::manifest::Manifest,
+        index: &mut crate::volume::Checkout,
     ) -> Result<()> {
         if fs::is_symlink(dir) || !fs::is_dir(dir) {
             return Ok(());
@@ -107,13 +103,7 @@ pub fn load(
             } else {
                 key.clone()
             };
-            let content = index.get(&name, &meta, || {
-                if binary {
-                    fs::read(&path).map(|bytes| STANDARD.encode(bytes))
-                } else {
-                    fs::read_to_string(&path)
-                }
-            })?;
+            let content = index.read(&path, &name, &meta)?;
             files.insert(key, content);
         }
         Ok(())

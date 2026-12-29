@@ -1,8 +1,9 @@
+import {once} from 'node:events';
 import {test} from 'node:test';
-import {execFileSync,spawnSync} from 'node:child_process';
-import {mkdtemp,mkdir,writeFile,readFile,rm,symlink,stat} from 'node:fs/promises';
+import {execFileSync,spawn,spawnSync} from 'node:child_process';
+import {mkdtemp,mkdir,writeFile,readFile,rename,rm,symlink,stat} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
-import {join,resolve} from 'node:path';
+import {dirname,join,resolve} from 'node:path';
 import assert from 'node:assert/strict';
 import {chromium} from 'playwright-core';
 
@@ -577,4 +578,66 @@ test('Rust warms the local journal on first view and recovers the confirmed edit
   raw(app,'dev','--entry',file,'-d');
   assert.equal(raw(app,'preview').savedRevision,saved.savedRevision);
   assert.equal(await readFile(join(app,file),'utf8'),next);
+});
+
+test('cached restart reuses source bytes and validates changes made while stopped',async t=>{
+  const {app}=await setup(t);
+  const entry='src/main.ts',path=join(app,entry);
+  await mkdir(dirname(path));
+  await writeFile(path,'export default (root:HTMLElement)=>root.textContent="alpha"');
+  await writeFile(join(app,'package.json'),'{}');
+  await writeFile(join(app,'package-lock.json'),'{}');
+  const restart=async()=>{
+    const child=spawn(bin,['dev','--entry',entry,'--json'],{cwd:app,
+      env:{...process.env,LIVEPAGE_BROWSER_WARM:'0',LIVEPAGE_PROFILE:'1'}});
+    let log='';
+    child.stderr.on('data',chunk=>log+=chunk);
+    const exit=once(child,'exit');
+    try{
+      const [s]=JSON.parse((await once(child.stdout,'data',{signal:AbortSignal.timeout(30000)}))[0]);
+      assert.equal(s.error,null);
+      const script=await (await fetch(new URL('/app.js',s.url))).text();
+      raw(app,'stop');
+      await exit;
+      return {script,log};
+    }finally{if(child.exitCode===null)child.kill()}
+  };
+  await restart();
+  const cache=join(app,'.livepage/cache/.sources');
+  const initial=await stat(cache,{bigint:true});
+  const same=await restart();
+  assert.match(same.log,/checkout read=0 reused=3/);
+  const current=await stat(cache,{bigint:true});
+  assert.equal(current.ino,initial.ino);
+  assert.equal(current.mtimeNs,initial.mtimeNs);
+  await writeFile(path,'export default (root:HTMLElement)=>root.textContent="bravo"');
+  const edited=await restart();
+  assert.match(edited.log,/checkout read=1 reused=2/);
+  assert.match(edited.script,/bravo/);
+  await writeFile(join(app,'src/added.ts'),'export const value=1');
+  await rm(join(app,'package-lock.json'));
+  assert.match((await restart()).log,/checkout read=1 reused=2/);
+});
+
+test('repeated dev reuses an explicit entry and rejects switching entries',async t=>{
+  const {app}=await setup(t);
+  await writeFile(join(app,'App.tsx'),'export default ()=> <h1>Active</h1>');
+  const start=()=>raw(app,'dev','--entry','App.tsx','-d')[0];
+  const first=start(),second=start();
+  assert.equal(second.pid,first.pid);
+  assert.equal(second.url,first.url);
+  if(process.platform!=='win32'){
+    // The lease can precede publication of the session file.
+    const file=join(app,'.livepage/session.json');
+    await rename(file,file+'.pending');
+    const child=spawn(bin,['dev','--entry','App.tsx','--json'],{cwd:app});
+    const exit=once(child,'exit');
+    let output='';
+    child.stdout.on('data',data=>output+=data);
+    await new Promise(done=>setTimeout(done,100));
+    await rename(file+'.pending',file);
+    assert.equal((await exit)[0],0,output);
+    assert.equal(JSON.parse(output)[0].pid,first.pid);
+  }
+  assert.match(fail(app,'dev','--entry','Other.tsx','-d'),/switching entries/);
 });

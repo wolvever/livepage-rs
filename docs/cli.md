@@ -71,6 +71,14 @@ The text output gives each folder its own URL, preview command and stop command.
 
 `-C DIR` selects a local project and makes output paths relative to that directory. Without it, `LIVEPAGE_URL` and `LIVEPAGE_TOKEN` select a service workspace for remote requests. See [the reference](reference.md#cli) for all seven commands.
 
+### Restart a preview
+
+Repeat the same `dev -d` command to get the running URL. This also works with a matching `--entry` or a prepared `--vite` session. Use `stop` before changing the entry or switching from Rust to Vite.
+
+After a stop, `dev` checks the editable checkout for changes. On Unix, the local index in `.livepage/cache/.sources` can supply unchanged source, config and public file contents. Keep it private. Removing it forces a new scan. An explicit `LIVEPAGE_CACHE_DIR` keeps automatic index updates out of the shared cache. To measure reuse, start in the foreground with `LIVEPAGE_PROFILE=1 livepage dev DIR`. The checkout line counts content reads and hits, excluding directory checks, compiled caches, dependencies and session recovery.
+
+For many independent previews of one fixed revision, keep `livepage serve DIR --pool` running. New workspaces reuse the in-memory source and first page. Reopening a saved ID also checks the journal.
+
 ## Check a page in the sandbox
 
 ```sh

@@ -17,7 +17,7 @@ pub const ROOT: &str = env!("CARGO_MANIFEST_DIR");
 
 struct Job {
     input: Value,
-    reply: SyncSender<Result<String>>,
+    reply: SyncSender<Result<Reply>>,
 }
 
 #[derive(Clone)]
@@ -32,8 +32,9 @@ struct Worker {
     sender: std::sync::OnceLock<SyncSender<Job>>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct Reply {
+    site: Option<crate::project::Site>,
     output: Option<String>,
     error: Option<String>,
     #[serde(default)]
@@ -70,7 +71,10 @@ impl Tools {
                 // process or JS context is needed in a React-only workspace.
                 let mut vue = crate::vue::Compiler::default();
                 while crate::vue::available() && first.input.get("vue").is_some() {
-                    let result = vue.compile(&first.input);
+                    let result = vue.compile(&first.input).map(|output| Reply {
+                        output: Some(output),
+                        ..Reply::default()
+                    });
                     if first.reply.send(result).is_err() {
                         return;
                     }
@@ -90,6 +94,14 @@ impl Tools {
     }
 
     pub fn run(&self, input: Value) -> Result<String> {
+        self.request(input)?.output.context("missing output")
+    }
+
+    pub fn site(&self, input: Value) -> Result<crate::project::Site> {
+        self.request(input)?.site.context("missing site")
+    }
+
+    fn request(&self, input: Value) -> Result<Reply> {
         let (reply, result) = mpsc::sync_channel(1);
         self.0
             .sender
@@ -192,7 +204,7 @@ fn batch(
             if let Some(error) = reply.error {
                 bail!("{error}")
             }
-            reply.output.context("missing output")
+            Ok(reply)
         });
         if job.reply.send(result).is_err() || stopped {
             break None;

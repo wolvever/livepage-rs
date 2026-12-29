@@ -303,12 +303,8 @@ fn install(dir: &Path, digest: blake3::Hash, bytes: &[u8]) -> Result<serde_json:
 }
 
 fn reference(index: &Path) -> Option<blake3::Hash> {
-    let meta = fs::symlink_metadata(index).ok()?;
-    if !meta.is_file() || meta.len() != 32 {
-        return None;
-    }
     Some(blake3::Hash::from_bytes(
-        fs::read(index).ok()?.try_into().ok()?,
+        fs::cache_bytes(index, 32)?.try_into().ok()?,
     ))
 }
 
