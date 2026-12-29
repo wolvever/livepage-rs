@@ -997,6 +997,20 @@ test('a local Vite session reuses its production builder across source edits',as
   assert.doesNotMatch(second,/first-version/);
   const root=chunk=>chunk.match(/livepage-build-[\w-]+/)[0];
   assert.equal(root(second),root(first));
+  // The temporary checkout disappears when the idle graph is released.
+  const checkout=join(tmpdir(),root(second));
+  await stat(checkout);
+  const deadline=Date.now()+9000;
+  while(Date.now()<deadline){
+    try{await stat(checkout)}
+    catch(error){if(error.code==='ENOENT')break;throw error}
+    await new Promise(done=>setTimeout(done,200));
+  }
+  await assert.rejects(stat(checkout),{code:'ENOENT'});
+  const later=await rpc(session,'PATCH source',{path:'src/main.ts',old:'second-version',new:'third-version'});
+  const third=await release(later.revision);
+  assert.match(third,/third-version/);
+  assert.notEqual(root(third),root(first));
 });
 
 test('Vite cache references distinguish explicit source entries',async t=>{

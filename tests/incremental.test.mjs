@@ -211,3 +211,66 @@ test('an idle worker advances only the exact saved delta of the previous export'
   await site.advanceSite('local',{'src/main.js':"document.title='later'"});
   assert.equal(await build({'src/main.js':"document.title='newest'"}),restart);
 });
+
+test('literal hooks advance, side effects and changed utility sets require an explicit export',async()=>{
+  const pure={
+    'vite.config.mjs':`export default {plugins:[{name:'rewrite',
+      resolveId(path){if(path==='virtual:cost')return '\\0cost'},
+      load(path){if(path==='\\0cost')return 'export default 6'},
+      transform(source,path){if(path.endsWith('main.js'))return source.replace('AMOUNT','7')}
+    }]}`,
+    'postcss.config.mjs':`export default {plugins:[{postcssPlugin:'replace',
+      Declaration(node){if(node.value==='red')node.value='green'}
+    }]}`,
+    'src/style.css':'p{color:red}'
+  };
+  const tailwind={
+    'postcss.config.mjs':"import tw from 'tailwindcss';export default {plugins:[tw({content:['./src/main.js']})]}",
+    'src/style.css':'@tailwind utilities;'
+  };
+  const custom={'vite.config.mjs':`export default {plugins:[{name:'custom',transform(code,id){
+    if(id.endsWith('main.js'))return code.replace('AMOUNT',String(this.meta.watchMode))
+  }}]}`};
+  const dynamic={'postcss.config.mjs':`export default {plugins:[{postcssPlugin:'replace',
+    Declaration(node){if(node.value==='red')node.value=process.env.COLOR}
+  }]}`};
+  for(const spec of [pure,tailwind,custom,dynamic]){
+    const accepts=spec===pure||spec===tailwind;
+    const site=await worker(), restart=Symbol();
+    const code=version=>`import './style.css';${spec===pure?"import cost from 'virtual:cost';document.title=String(cost);":''}
+      document.body.className="pl-4";document.title+='AMOUNT' + ${version}`;
+    const files={'package.json':'{"type":"module"}','index.html':'<script type="module" src="/src/main.js"></script>',
+      'src/main.js':code(1),'src/style.css':'',...spec};
+    const build=(delta,incremental=true)=>site.buildSite(delta,'./',false,[],false,'local',restart,incremental);
+    try{
+      const initial=await build(files,false);
+      assert.equal(site.canAdvance(),accepts);
+      const delta={'src/main.js':code(2)};
+      await site.advanceSite('local',delta);
+      assert.equal(site.canAdvance(),false);
+      const next=await build(delta);
+      assert.equal(site.canAdvance(),accepts);
+      if(spec===tailwind){
+        assert.equal(await build({'src/style.css':'@tailwind base;'}),restart);
+        const changed={'src/main.js':code(3).replace('pl-4','p-8')};
+        await site.advanceSite('local',changed);
+        assert.equal(site.canAdvance(),true);
+        assert.equal(await build(changed),restart);
+      }
+      await site.closeBuilder();
+      assert.deepEqual(initial,await site.buildSite(files));
+      assert.deepEqual(next,await site.buildSite({...files,...delta}));
+    }finally{await site.closeBuilder()}
+  }
+});
+
+test('Tailwind graph checks exclude content outside the private checkout',async()=>{
+  const {productionGraph}=await import('../scripts/incremental.mjs');
+  const vite=await import('vite');
+  const check=path=>productionGraph(vite,process.cwd(),{
+    'postcss.config.mjs':"import tw from 'tailwindcss';export default {plugins:[tw({content:["+JSON.stringify(path)+"]})]}"
+  });
+  assert.ok(check('./src/**/*.{js,tsx}'));
+  for(const path of ['../shared/*.ts','/tmp/shared/*.js','src/../../shared/*.ts','src/{..,ui}/**/*.js'])
+    assert.equal(check(path),undefined,path);
+});

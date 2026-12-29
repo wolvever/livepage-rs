@@ -166,7 +166,7 @@ Use `--vite` for a trusted local project with an installed Vite and `index.html`
 
 Inspect `started` and `completed` even on `stale_revision`. A click may have run before a later edit arrived. Null means the outcome is unknown. Check the current page before retrying. Role matching covers common HTML controls, headings, strong text and explicit roles in the app document. It does not implement the full accessibility tree.
 
-A local Vite production builder stays available for up to 20 idle seconds. Edits to existing scripts, Vue components and CSS under src can reuse its working directory and builder. Vite still runs a build. New files and configuration changes require fresh setup. Repeat the same build on an unchanged revision to reuse the release. Use `build --vite --zip site.zip` for the current release. Use `build --dist dist --zip site.zip` to include every file already in the output folder, including earlier hashed assets.
+A local Vite production builder stays available for up to 5 idle seconds. Edits to existing scripts, Vue components and CSS under src can reuse its working directory and builder. Vite still runs a build. New files and configuration changes require fresh setup. Repeat the same build on an unchanged revision to reuse the release. Use `build --vite --zip site.zip` for the current release. Use `build --dist dist --zip site.zip` to include every file already in the output folder, including earlier hashed assets.
 
 ### Cached previews
 

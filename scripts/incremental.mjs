@@ -1,16 +1,121 @@
 // A single private snapshot is owned by one serial build worker. Only that
 // worker changes it. Never watch the user's checkout or write dist here.
 import {resolve} from 'node:path';
+import {createRequire} from 'node:module';
 
 const adapters=new Set(['vite:vue','vite:react-babel','vite:react-refresh-fbm',
   'vite:react-refresh','vite:react:refresh-wrapper','vite:react:config-post','vite:react-virtual-preamble']);
 const configured=value=>Array.isArray(value)?value.length!==0:!!value;
 
+// Accept only methods whose sole branch operates on their arguments and
+// string literals. No closures, watch-mode reads or extra lifecycle hooks.
+const literal=node=>node?.type==='Literal'&&typeof node.value==='string';
+const member=(node,param,key)=>node?.type==='MemberExpression'&&!node.computed&&
+  node.object.type==='Identifier'&&node.object.name===param&&node.property.name===key;
+const call=(node,param,key,count)=>node?.type==='CallExpression'&&member(node.callee,param,key)&&
+  node.arguments.length===count&&node.arguments.every(literal);
+function pureMethod(method,key){
+  if(!method?.method||method.computed||method.key.name!==key)return false;
+  const {params,body,async,generator}=method.value;
+  if(async||generator||params.some(p=>p.type!=='Identifier')||body.body.length!==1)return false;
+  const [branch]=body.body;
+  if(branch.type!=='IfStatement'||branch.alternate)return false;
+  const {test,consequent}=branch, [a,b]=params.map(p=>p.name);
+  if(key==='transform')return params.length===2&&call(test,b,'endsWith',1)&&
+    consequent.type==='ReturnStatement'&&call(consequent.argument,a,'replace',2);
+  if(params.length!==1||test.type!=='BinaryExpression'||test.operator!=='==='||!literal(test.right))return false;
+  if(key==='Declaration'){
+    const expr=consequent.expression;
+    return member(test.left,a,'value')&&expr?.type==='AssignmentExpression'&&expr.operator==='='&&
+      member(expr.left,a,'value')&&literal(expr.right);
+  }
+  return test.left.type==='Identifier'&&test.left.name===a&&consequent.type==='ReturnStatement'&&literal(consequent.argument);
+}
+function staticHooks(vite,tool){
+  try{
+    return Object.getPrototypeOf(tool)===Object.prototype&&Reflect.ownKeys(tool).every(key=>{
+      if(key==='name')return typeof Object.getOwnPropertyDescriptor(tool,key).value==='string';
+      if(!['resolveId','load','transform'].includes(key))return false;
+      const fn=Object.getOwnPropertyDescriptor(tool,key).value;
+      const method=vite.parseAst('({'+Function.prototype.toString.call(fn)+'})').body[0].expression.properties[0];
+      return pureMethod(method,key);
+    });
+  }catch{return false}
+}
+
+// Only static PostCSS declarations and Tailwind 3 with its stock utilities
+// qualify. A change in generated utilities needs a clean process because
+// Tailwind retains old rules in the same process after class removals.
+const plain={accepts:()=>true};
+function stylePolicy(vite,root,files){
+  if(files['package.json']?.includes('postcss')){
+    try{if(Object.hasOwn(JSON.parse(files['package.json']),'postcss'))return}catch{return}
+  }
+  const configs=Object.keys(files).filter(name=>/^(?:(?:postcss|tailwind)\.config\.|\.postcssrc)/.test(name));
+  if(!configs.length)return plain;
+  if(configs.length!==1||!/^postcss\.config\.m?js$/.test(configs[0]))return;
+  try{
+    const body=vite.parseAst(files[configs[0]]).body;
+    const exported=body.at(-1);
+    if(exported.type!=='ExportDefaultDeclaration')return;
+    const prop=(node,key)=>node?.type==='ObjectExpression'&&node.properties.length===1&&
+      !node.properties[0].computed&&node.properties[0].key?.name===key&&node.properties[0].value;
+    const list=prop(exported.declaration,'plugins');
+    if(list.type!=='ArrayExpression'||list.elements.length!==1)return;
+    const [tool]=list.elements;
+    if(body.length===1&&tool.type==='ObjectExpression'&&tool.properties.length===2&&
+      tool.properties.some(p=>!p.computed&&p.key?.name==='postcssPlugin'&&literal(p.value))&&
+      tool.properties.some(p=>pureMethod(p,'Declaration')))return plain;
+    const [imp]=body;
+    if(body.length!==2||imp.type!=='ImportDeclaration'||imp.source.value!=='tailwindcss'||
+      imp.specifiers.length!==1||imp.specifiers[0].type!=='ImportDefaultSpecifier'||
+      tool.type!=='CallExpression'||tool.callee.type!=='Identifier'||tool.callee.name!==imp.specifiers[0].local.name||
+      tool.arguments.length!==1)return;
+    const content=prop(tool.arguments[0],'content');
+    // Only local content can be checked against this private checkout.
+    if(content.type!=='ArrayExpression'||!content.elements.every(p=>literal(p)&&
+      /^(?:\.\/)?(?:index\.html|src\/[\w.*?/-]+(?:\.\{[\w,]+\})?)$/.test(p.value)&&
+      !p.value.includes('..')))return;
+    // Custom layers, Sass and Vue styles can introduce utilities that the
+    // default compiler cannot identify from the script candidates alone.
+    for(const path in files){
+      if(/\.(?:vue|s[ac]ss|less|styl|pcss|postcss)$/.test(path))return;
+      if(path.endsWith('.css')&&!/^(?:\s*@tailwind\s+(?:base|components|utilities);)*\s*$/.test(files[path]))return;
+    }
+    return tailwindPolicy(root);
+  }catch{return}
+}
+
+function tailwindPolicy(root){
+  const project=createRequire(resolve(root,'package.json'));
+  if(!project('tailwindcss/package.json').version.startsWith('3.4.'))return;
+  const config=project('tailwindcss/resolveConfig')({content:[]});
+  const extract=project('tailwindcss/lib/lib/defaultExtractor').defaultExtractor({tailwindConfig:config});
+  const tokens=src=>new Set(src.split('\n').flatMap(line=>extract(line.trim())));
+  const inputs=new Map();
+  let ctx;
+  function accepts(edits){
+    try{
+      for(const [path,src] of Object.entries(edits)){
+        const previous=inputs.get(resolve(root,path));
+        if(typeof src!=='string'||previous===undefined)return false;
+        const changed=tokens(previous).symmetricDifference(tokens(src));
+        if(!changed.size)continue;
+        ctx??=project('tailwindcss/lib/lib/setupContextUtils').createContext(config);
+        if(ctx.getClassOrder([...changed]).some(([,order])=>order!==null))return false;
+      }
+      return true;
+    }catch{return false}
+  }
+  return {inputs,accepts};
+}
+
 export function productionGraph(vite,root,files){
   // Other Vite/Rolldown pairs use the normal builder. In particular, older
   // watchers can skip generateBundle when skipWrite is set.
-  if(!/^8\.4\./.test(vite.version)||!/^1\.3\./.test(vite.rolldownVersion)||
-    Object.keys(files).some(name=>/^(?:postcss|tailwind)\.config\./.test(name)))return;
+  if(!/^8\.4\./.test(vite.version)||!/^1\.3\./.test(vite.rolldownVersion))return;
+  const styles=stylePolicy(vite,root,files);
+  if(!styles)return;
   let watcher,request,previous,custom=false;
   const seen=new Set();
   const hooks=[{
@@ -18,11 +123,12 @@ export function productionGraph(vite,root,files){
     config(options){
       // A user hook can have different behavior under watch or emit assets
       // after our capture. Keep it on the regular production path.
-      custom=options.plugins.flat(Infinity).some(p=>p&&!hooks.includes(p)&&!adapters.has(p.name));
+      custom=options.plugins.flat(Infinity).some(p=>p&&!hooks.includes(p)&&!adapters.has(p.name)&&!staticHooks(vite,p));
     },
     transform:{order:'pre',filter:{id:/\.[cm]?[jt]sx?$|\.vue$/},handler(code,id){
       if(!request||!id.startsWith(root+'/src/'))return;
       seen.add(id);
+      styles.inputs?.set(id,code);
       if(request.inputs.get(id)===code)request.read.add(id);
     }}
   },{
@@ -86,5 +192,5 @@ export function productionGraph(vite,root,files){
       input.experimental=experimental;
     }
   }
-  return {hooks,close,build,contains:id=>seen.has(id)};
+  return {hooks,close,build,accepts:styles.accepts,contains:id=>seen.has(id)};
 }

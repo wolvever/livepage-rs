@@ -3,7 +3,7 @@ import {snapshot} from './snapshot.mjs';
 import * as modules from 'node:module';
 import {resolve} from 'node:path';
 import {isDeepStrictEqual} from 'node:util';
-import {projectVite} from './vite-api.mjs';
+import {projectVite,buildOptions} from './vite-api.mjs';
 
 // Resolve framework integrations from the installed project. The web preset
 // deliberately ignores vite.config.*. Its options are never supplied by a client.
@@ -40,7 +40,7 @@ export const canAdvance=()=>!!active?.graph&&!active.staged;
 // before the next build request. Keep the Rust transfer baseline unchanged
 // until an explicit export confirms exactly the same delta and options.
 export async function advanceSite(owner,edits){
-  if(!canAdvance()||active.owner!==owner||
+  if(!canAdvance()||active.owner!==owner||!active.graph.accepts(edits)||
     !Object.entries(edits).every(([path,value])=>typeof value==='string'&&
       active.graph.contains(resolve(active.root,path))&&
       /^src\/.*\.(?:[mc]?[jt]sx?|vue)$/.test(path)&&!active.configFiles.has(resolve(active.root,path))))return;
@@ -100,6 +100,7 @@ export async function buildSite(files,base='./',preset=false,binary=[],preview=f
   }
   if(edits&&Object.keys(edits).every(name=>
     /^src\/.*\.(?:[mc]?[jt]sx?|vue|css)$/.test(name)&&!active.configFiles.has(resolve(active.root,name)))){
+    if(active.accepts&&!active.accepts(edits))return restart;
     const cwd=process.cwd();
     try{
       active.sync(edits,binary);
@@ -127,6 +128,7 @@ export async function buildSite(files,base='./',preset=false,binary=[],preview=f
     const graph=context&&restart?productionGraph(vite,root,files):undefined;
     const config={
       root,base,logLevel:'silent',
+      ...(!preset&&(preview||context)?buildOptions(vite,files):{}),
       ...(preset?{configFile:false,resolve:{alias:{'@':resolve('src')}}}:{}),
       build:{
         ...(preset?{target:'es2022',...(input.length>1?{rollupOptions:{input}}:{})}:{}),
@@ -154,6 +156,8 @@ export async function buildSite(files,base='./',preset=false,binary=[],preview=f
     context.configFiles=new Set(deps.map(path=>resolve(root,path)));
     mark('config');
     context.graph=graph;
+    // Tailwind can retain removed utilities even after a watcher closes.
+    context.accepts=graph?.accepts;
     context.compile=async (profile,edits)=>{
       if(context.graph){
         try{

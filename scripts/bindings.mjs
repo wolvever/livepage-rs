@@ -7,9 +7,18 @@ import {relative} from 'node:path';
 
 // These synchronous hooks use LivePage's parsers only for eligible modules.
 const require=createRequire(import.meta.url);
-let babel,compiler;
+let babel;
 const jsx=(src,options)=>(babel??=require('@babel/parser')).parse(src,options);
-const vueCompiler=()=>compiler??=require('@vue/compiler-sfc');
+// Vite normally loads this compiler during configuration. Reuse it only
+// when its version matches ours. Never load a second project dependency.
+function vueCompiler(root){
+  try{
+    const path=require.resolve('vue/compiler-sfc',{paths:[root]});
+    const loaded=require.cache[path]?.exports;
+    if(loaded?.version===require('@vue/compiler-sfc/package.json').version)return loaded;
+  }catch{}
+  return require('@vue/compiler-sfc');
+}
 
 const tags=/^(?:a|b|button|div|em|h[1-6]|label|li|p|small|span|strong|td|th)$/;
 const runtime={
@@ -226,7 +235,7 @@ export function bindings(root,files,project,automatic=true){
     try{return parseInt(project(name+'/package.json').version)>=min}catch{return false}
   }
   const react=supported('react',18);
-  let vueEnabled;
+  let vueEnabled,compiler;
   // Keep the source markers only for React previews with global styles.
   const globalStyles=imports&&react&&Object.keys(files).some(
     path=>path.startsWith('src/')&&path.endsWith('.css')&&!path.endsWith('.module.css'));
@@ -248,7 +257,7 @@ export function bindings(root,files,project,automatic=true){
     };
     try{
       if(vue){
-        const {descriptor,errors}=vueCompiler().parse(src,{filename:name});
+        const {descriptor,errors}=(compiler??=vueCompiler(root)).parse(src,{filename:name});
         if(errors.length||descriptor.template?.lang||descriptor.scriptSetup?.src||descriptor.script?.src)return;
         if(!descriptor.scriptSetup&&(!descriptor.script||descriptor.script.lang))return;
         vueLeaves(descriptor.template?.ast,add);
@@ -289,7 +298,10 @@ export function bindings(root,files,project,automatic=true){
     },
     resolveId(id){if(id==='livepage:react'||id==='livepage:vue')return '\0'+id},
     load(id){
-      if(id==='\0livepage:react')return (imports?.code()??'const optional={};')+prepareImports(files)+runtime.react;
+      if(id==='\0livepage:react'){
+        const source=prepareImports(files)+runtime.react;
+        return imports?imports.code(this).then(code=>code+source):'const optional={};'+source;
+      }
       if(id==='\0livepage:vue')return runtime.vue;
       // A project's React compiler may also run in the first transform
       // phase. Match immutable snapshot bytes before it rewrites the JSX.
@@ -303,26 +315,27 @@ export function bindings(root,files,project,automatic=true){
 // Run after the project's SFC compiler. Retain only the names the compiled
 // component already imports. The preview and the replacement share Vue.
 export function vueComponents(root,files){
+  let compiler;
   return {name:'livepage-vue-components',transform(code,id){
     if(!id.endsWith('.vue'))return;
     const name=relative(root,id).replaceAll('\\','/');
     const src=files[name];
     if(!src||src.length>131072||!src.includes('<script setup')||
         /<script(?! setup)|define(?:Props|Expose|Options|Emits|Slots|Model)|__LpVue/.test(src))return;
+    const {parse,compileScript,babelParse}=compiler??=vueCompiler(root);
     let body;
-    try{body=jsx(code,{sourceType:'module',plugins:['typescript']}).program.body}catch{return}
+    try{body=babelParse(code,{sourceType:'module',plugins:['typescript']}).program.body}catch{return}
     const out=body.find(n=>n.type==='ExportDefaultDeclaration');
     if(!out||out.declaration.type.endsWith('Declaration'))return;
     // A TS SFC may put its entire script in a sibling virtual module.
     // Read the source bindings, then let Vite resolve those exact imports.
     let imports,bound;
     try{
-      const {parse,compileScript}=vueCompiler();
       const {descriptor}=parse(src,{filename:name});
       if(!descriptor.scriptSetup||descriptor.scriptSetup.src||descriptor.template?.lang)return;
       imports=compileScript(descriptor,{id:'livepage'}).imports;
       const body=descriptor.scriptSetup.content;
-      bound=/import\s*[.(]/.test(body)?factories(jsx(body,{sourceType:'module',plugins:['typescript']}).program,body,name):[];
+      bound=/import\s*[.(]/.test(body)?factories(babelParse(body,{sourceType:'module',plugins:['typescript']}).program,body,name):[];
     }catch{return}
     const deps=new Map(),declarations=[];
     for(const binding of Object.values(imports)){
