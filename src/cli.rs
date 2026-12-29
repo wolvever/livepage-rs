@@ -587,6 +587,8 @@ pub fn run(mut args: Vec<String>) -> Result<bool> {
             );
             let path = root(&args)?;
             crate::limits::monitor();
+            #[cfg(unix)]
+            crate::inspector::warm();
             if let Some(file) = cache.as_deref().filter(|p| {
                 *p == "-"
                     || p.ends_with(".lp")
@@ -598,8 +600,6 @@ pub fn run(mut args: Vec<String>) -> Result<bool> {
                 server::pool(Project::unpack(path, file)?, start)?;
                 return Ok(true);
             }
-            #[cfg(unix)]
-            crate::inspector::warm();
             let vite = vite || shared && entry.is_none() && Project::auto_vite(&path);
             let storage = if entry.is_some() {
                 crate::store::Storage::Local

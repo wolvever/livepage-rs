@@ -383,7 +383,8 @@ async function showSite(frame){
     if(viewer||sandbox)observe(site.contentWindow);
     if(frame.vite&&!frame.hmr){
       const win=site.contentWindow;
-      if(sandbox&&frame.revision===0)await win.__lpWarm?.();
+      // Wait for imports used by the current revision only. A text check
+      // does not need every optional library from the prepared catalogue.
       await win.__lpReady;
     }
     // A live Vite server owns all subsequent updates. No DOM diff is needed.

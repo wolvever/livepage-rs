@@ -252,6 +252,7 @@ impl Boundary {
 
 #[derive(Clone)]
 pub struct Pending {
+    pub(crate) base: u64,
     name: String,
     old: Arc<String>,
     boundary: Option<Arc<Boundary>>,
@@ -283,6 +284,7 @@ impl Pending {
                     }
                 } else {
                     pending = Some(Self {
+                        base: draft.revision,
                         name: key.clone(),
                         old,
                         boundary: None,
@@ -294,8 +296,37 @@ impl Pending {
             }
         }
         let mut pending = pending?;
+        pending.base = draft.revision;
         pending.added.extend(added);
         Some(pending)
+    }
+
+    // Only replace a single static JSX child identified by the original
+    // compiled chunk. No new helpers, expressions, styles or component code.
+    pub fn marked_text(&mut self, site: &Site, draft: &Draft) -> Option<Site> {
+        if self.boundary.is_some() || !self.added.is_empty() || self.name.ends_with(".vue") {
+            return None;
+        }
+        let new = draft.shared_text(&self.name)?;
+        binding::eligible(site, &self.name, &self.old)?;
+        // Reopening a saved undo can yield the original template verbatim.
+        if self.old == new {
+            return Some(site.clone());
+        }
+        // Miaoda also rewrites these paths, including .tsx suffixes.
+        if self.name.contains("src/db/supabase.ts") || self.name.contains("src/lib/supabase.ts") {
+            return None;
+        }
+        let (key, text) = binding::leaf(site, &self.name, &self.old, &new)?;
+        if text.is_empty()
+            || text.len() > 512
+            || text.contains(['<', '>', '&', '{', '}', '"', '\'', '\\', '\r', '\n'])
+        {
+            return None;
+        }
+        let next = binding::value(site, &key, &serde_json::json!(text).to_string())?;
+        self.old = new;
+        Some(next)
     }
 
     pub fn patch(

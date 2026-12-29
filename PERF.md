@@ -2,6 +2,32 @@
 
 29 December 2026 · Apple M1, 16 GiB, external T7, Chrome 159.0.8154.113. The native compatibility check uses 18 fixtures. The Vite workflow uses two fixtures. The broader comparison uses 100 generated apps. Earlier results cover seven Miaoda projects and [30 pinned public projects](bench/projects.json).
 
+## Miaoda cached text edits under disk load
+
+29 December 2026 · React 18.3.1 · Vite 8.3.8 · Node 24.22.2 · Chrome 159 · external T7
+
+This is a local reproduction using Field Notes. The original pod and its Vite 8.4.6 app were unavailable. The reported ranges imply a 1.33–1.94× improvement in warm startup to visible text and a 5.75–14.07× improvement in browser navigation alone. Later edits took 1.97–3.11× as long as the reported Vite sandbox baseline. These are bounds from independent ranges. They cannot identify how much of the request time was spent inside Vite.
+
+Compared with `398da62`, the new server accepts the same 6.76 MB Vite cache. The configuration includes React, SVG imports and the Miaoda tagger. Previously the first API edit started a development server and replaced the iframe. Asking for files started Vite before the workspace opened. The updated server kept the compiled page for all 24 text changes. It checked the original JSX context and compiled binding. It still defers unknown transforms and changes outside this text rule to Vite.
+
+| Time in ms, median (min–max) | Previous LivePage | Updated LivePage |
+| --- | ---: | ---: |
+| Process to visible text, empty workspace request | 655 (134–2,066) | 285 (131–3,036) |
+| First saved API edit to visible text | 14,867 (10,159–16,179) | 61 (47–2,623) |
+| Later saved API edits to visible text | 121 (114–333) | 2.3 (1.9–93) |
+| Process to visible text, one writable file | 5,183 (4,296–5,839) | 293 (281–307) |
+| First direct write to visible text | 158 (134–331) | 22 (19–30) |
+| Later direct writes to visible text | 121 (112–548) | 33 (16–34) |
+| Process to first text check, fresh sandbox Chrome | 800 (784–2,786) | 764 (702–799) |
+
+Each pair used a new server and journal. Three pairs alternated order for each workspace mode. One running Chrome opened each workspace URL with the internal browser off. After the first visible label, each run changed that label four times and verified the final saved revision. The browser probe checked exact text, visibility and layout. Each API call also checked its saved revision. Direct writes include watcher delay. The last row used three separate pairs with the built-in browser enabled. These samples do not establish p95. Concurrent disk work varied sharply. Two earlier attempts failed to display the old Vite page within 30 seconds and are excluded. One host stall delayed a simple version check through the test launcher for 105 seconds.
+
+**Storage can still dominate.** In a separate run through the user preview URL, first saved API changes took 33–2,193 ms. Rendering took at most 3.0 ms. Journal setup reached 1,190 ms and its first FULL sync reached 996 ms. The three first direct writes took 15–27 ms. Starting a single workspace with `serve DIR --cache FILE.lp` overlaps journal creation with page load. First saved API edits in that viewer took 6–51 ms. In a separate single-workspace run under heavier I/O, the built-in browser rechecked the mounted page in 2.7–6.7 ms but a FULL sync took up to 2,113 ms. Keep the process running and use a durable local volume for `LIVEPAGE_STORE`. See [stage timings](docs/vite-workspaces.md#choose-the-working-set).
+
+For streaming output, three runs through the user preview URL showed the first draft in 5.7–6.4 ms and later drafts in 1.8–3.0 ms. Saving four drafts as one revision took another 38–47 ms. The [explicit save](docs/api.md#editor) verifies the last revision. A draft alone is volatile.
+
+**Exports.** A first cache ZIP took 3.04 s. Repeating it took 399 ms. Two explicit Vite ZIPs took 0.66–3.75 s, automatic ZIPs took 2.48–3.87 s and the stock Vite CLI took 1.94–2.09 s without ZIP packaging. All LivePage exports contained the same 406 files with matching contents. Stock Vite used root URLs and emitted 59 additional font files. LivePage used relative URLs and embedded the fonts in CSS. These runs show reuse on a repeat export. They do not establish a first-build advantage.
+
 ## 100 React and Vue applications
 
 29 December 2026 · [Per-app CSV](bench/compat/results.csv) · [Sources and prompts](dataset/README.md) · [How to repeat](bench/compat/README.md)

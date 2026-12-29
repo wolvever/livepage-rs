@@ -574,13 +574,17 @@ impl Project {
         if transforms.project
             && let Some((_, text)) = configs.next()
             && configs.next().is_none()
-            && let Some(plan) = livepage_rs::Rules::parse(text)
-            && (!plan.tsconfig_paths || complete_paths)
         {
-            aliases.extend(plan.aliases.clone());
-            graph.rules = Arc::new(plan);
-            transforms.scripts = false;
-            transforms.project = false;
+            if let Some(plan) = livepage_rs::Rules::parse(text)
+                && (!plan.tsconfig_paths || complete_paths)
+            {
+                aliases.extend(plan.aliases.clone());
+                graph.rules = Arc::new(plan);
+                transforms.scripts = false;
+                transforms.project = false;
+            } else if transforms.scripts {
+                transforms.marked_text = livepage_rs::Rules::supports_marked_text(text);
+            }
         }
         graph.postcss = transforms.postcss;
         let mut key = blake3::Hasher::new();
@@ -1045,14 +1049,22 @@ impl Project {
         }
         if let Some(mut pending) = self.pending.take()
             && let Some(frame) = &self.frame
-            && frame.revision + 1 == self.graph.draft.revision
+            && frame.revision == pending.base
+            && frame.revision < self.graph.draft.revision
             && !self.graph.draft.is_open()
             && let Some(page) = frame.site.as_deref()
-            && !self.transforms.scripts
         {
+            if self.transforms.marked_text
+                && let Some(next) = pending.marked_text(page, &self.graph.draft)
+            {
+                let frame = self.site(Backend::Prepared(Arc::new(next)))?;
+                self.pending = Some(pending);
+                return Ok(frame);
+            }
             // Load Vite alongside the embedded SFC compiler. Local edits
             // can overlap the imports without evaluating the build config.
-            let warm = self.graph.draft.revision == 1
+            let warm = !self.transforms.scripts
+                && self.graph.draft.revision == 1
                 && !self.cached_vite
                 && self.dev.is_some()
                 && crate::limits::small_page(page);
@@ -1061,13 +1073,15 @@ impl Project {
             if parallel {
                 self.tools.preload(json!({"preload": true, "sfc": true}));
             }
-            if let Some(next) = pending.patch(
-                &self.tools,
-                page,
-                &self.graph.draft,
-                &self.graph.rules,
-                self.inputs.get("package.json").map(|s| s.as_str()),
-            ) {
+            if !self.transforms.scripts
+                && let Some(next) = pending.patch(
+                    &self.tools,
+                    page,
+                    &self.graph.draft,
+                    &self.graph.rules,
+                    self.inputs.get("package.json").map(|s| s.as_str()),
+                )
+            {
                 let frame = self.site(Backend::Prepared(Arc::new(next)))?;
                 if warm && !parallel {
                     self.tools.preload(json!({"preload": true, "sfc": sfc}));

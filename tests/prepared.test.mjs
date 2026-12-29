@@ -328,6 +328,80 @@ test('a static React child update executes in a prepared Vite chunk without Node
   await frame.getByText('New heading',{exact:true}).waitFor({timeout:6000});
 });
 
+test('a cached React pool keeps tagged text edits and file workspaces on the prepared page',async t=>{
+  const {app}=await fixture(t);
+  const {rpc,request}=await import('./http.mjs');
+  const modules=join(app,'node_modules');
+  await rm(modules); // Replace only the fixture's symlink.
+  await mkdir(modules);
+  for(const dep of ['vite','react','react-dom'])
+    await symlink(resolve('node_modules',dep),join(modules,dep),'junction');
+  for(const [id,code] of Object.entries({
+    '@vitejs/plugin-react':"export default ()=>({name:'react',config:()=>({oxc:{jsx:{runtime:'automatic'}}})})",
+    'vite-plugin-svgr':"export default ()=>({name:'svg'})",
+    'miaoda-sc-plugin':"export const makeTagger=()=>({name:'tag',apply:'serve'})"
+  })){
+    const dir=join(modules,id);
+    await mkdir(dir,{recursive:true});
+    await writeFile(join(dir,'package.json'),JSON.stringify({name:id,type:'module',main:'index.js'}));
+    await writeFile(join(dir,'index.js'),code);
+  }
+  const config=`import {defineConfig} from 'vite';import path from 'node:path';
+    import react from '@vitejs/plugin-react';import svg from 'vite-plugin-svgr';
+    import {makeTagger as tag} from 'miaoda-sc-plugin';
+    export default defineConfig({plugins:[tag(),react(),svg({svgrOptions:{icon:true,exportType:'named',namedExport:'ReactComponent'}})],
+      resolve:{alias:{'@':path.resolve(import.meta.dirname,'./src')}},optimizeDeps:{include:['react']}})`;
+  await writeFile(join(app,'vite.config.mjs'),config);
+  await writeFile(join(app,'index.html'),'<div id="root"></div><script type="module" src="/src/main.tsx"></script>');
+  const name='src/main.tsx';
+  const code=text=>"import React from 'react';import {createRoot} from 'react-dom/client';globalThis.__lpWarm=()=>new Promise(()=>{});createRoot(document.getElementById('root')).render(<div><input/><h2>"+text+"</h2></div>)";
+  await writeFile(join(app,name),code('Before'));
+  const pack=run(['cache',app,'--vite']).path;
+  const child=spawn(bin,['serve',app,'--pool','--cache',pack],{
+    env:{...env,PATH:'',LIVEPAGE_STORE:join(app,'.livepage-store')},stdio:['ignore','pipe','inherit']});
+  t.after(()=>child.kill());
+  const pool=JSON.parse((await once(child.stdout,'data',{signal:AbortSignal.timeout(8000)}))[0]);
+  const chrome=await chromium.launch({channel:'chrome'});
+  t.after(()=>chrome.close());
+  const page=await chrome.newPage();
+  for(const files of [false,true]){
+    const w=await rpc(pool,'workspaces',files?{files:[name]}:{});
+    await page.goto(w.url+'?sandbox=1');
+    const probe=await page.evaluate(()=>Promise.race([
+      globalThis.livepageCheck({selector:'h2',expect:'Before',waitMs:1500}),
+      new Promise(resolve=>setTimeout(()=>resolve({error:'optional import blocked preview'}),4000))
+    ]));
+    assert.equal(probe.error,undefined);
+    assert.match(probe.text,/Before/);
+    await page.goto(w.url);
+    const frame=page.frameLocator('iframe[data-livepage]');
+    await frame.getByText('Before',{exact:true}).waitFor({timeout:5000});
+    await frame.locator('input').fill('retained');
+    let base=0;
+    const last=files?'Before':'Saved';
+    for(const text of ['Edited','新标题',last]){
+      if(files)await writeFile(join(w.directory,name),code(text));
+      else await rpc(w,'editor/draft',{base,changes:{[name]:code(text)}});
+      await frame.getByText(text,{exact:true}).waitFor({timeout:4000});
+      const state=await rpc(w,'preview',{});
+      assert.equal(state.engine,'vite');
+      assert.equal(state.savedRevision,++base);
+      assert.equal(await frame.locator('input').inputValue(),'retained');
+    }
+    await page.reload();
+    await frame.getByText(last,{exact:true}).waitFor({timeout:4000});
+    assert.ok((await request(pool,'DELETE workspaces/'+w.id)).ok);
+    const reopened=await rpc(pool,'workspaces',{id:w.id});
+    await page.goto(reopened.url);
+    await frame.getByText(last,{exact:true}).waitFor({timeout:4000});
+    // With Node absent an expression must fail, never render as literal text.
+    const bad=await rpc(reopened,'editor/draft',{base,changes:{[name]:code('{1+2}')}});
+    assert.ok(bad.error);
+    assert.equal(bad.savedRevision,base);
+    assert.ok((await request(pool,'DELETE workspaces/'+w.id)).ok);
+  }
+});
+
 test('a Vite integration can regenerate a watched module outside the source batch',async t=>{
   const {app,file}=await fixture(t);
   await writeFile(file,"import message from './generated';document.body.textContent=message");
