@@ -69,9 +69,33 @@ pub struct Frame {
     pub prepared: Option<Arc<Prepared>>,
     release: Mutex<Option<(String, Arc<Release>)>>,
     vite_output: Mutex<Vec<ViteOutput>>,
+    pages: OnceLock<Vec<String>>,
+    bindings: crate::prepared::binding::Hits,
 }
 
 impl Frame {
+    // A frame is immutable. Index its document links once, including
+    // across all the workspaces still displaying the prepared frame.
+    pub(crate) fn pages(&self) -> &[String] {
+        self.pages.get_or_init(|| {
+            let mut paths: Vec<_> = self
+                .tasks
+                .keys()
+                .chain(
+                    self.site
+                        .iter()
+                        .flat_map(|s| s.keys())
+                        .filter(|p| document(p)),
+                )
+                .take(100)
+                .map(|p| format!("/{p}"))
+                .collect();
+            paths.sort_unstable();
+            paths.dedup();
+            paths
+        })
+    }
+
     pub(crate) fn build_ready(&self) -> bool {
         self.vite_output.try_lock().is_ok_and(|items| {
             items
@@ -883,6 +907,8 @@ impl Project {
             prepared: None,
             release: Mutex::default(),
             vite_output: Mutex::default(),
+            pages: OnceLock::new(),
+            bindings: Default::default(),
         });
         self.frame = Some(Arc::clone(&frame));
         Ok(frame)
@@ -968,7 +994,7 @@ impl Project {
             build()?
         };
         let reservation = if matches!(intent, BuildIntent::Prepare) {
-            let bytes = release.files().map(|(_, data)| data.len()).sum::<usize>();
+            let bytes = release.retained_bytes();
             let Some(space) = u32::try_from(bytes.max(1 << 20))
                 .ok()
                 .and_then(|n| SPARES.try_acquire_many(n).ok())
@@ -1146,7 +1172,10 @@ impl Project {
             }
             if let Some(next) = pending.patch(
                 &self.tools,
-                page,
+                crate::prepared::binding::Page {
+                    site: page,
+                    hits: (frame.revision == 0).then_some(&frame.bindings),
+                },
                 &self.graph.draft,
                 &self.graph.rules,
                 self.transforms,
@@ -1379,6 +1408,8 @@ impl Project {
             prepared,
             release: Mutex::default(),
             vite_output: Mutex::default(),
+            pages: OnceLock::new(),
+            bindings: Default::default(),
         });
         self.frame = Some(Arc::clone(&frame));
         Ok(frame)

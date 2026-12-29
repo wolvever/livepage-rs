@@ -135,10 +135,34 @@ pub fn rearm() {
     PRIMED.store(false, Ordering::Relaxed);
 }
 
-// A pressure notification interrupts the worker even when it is idle.
+// Wake the worker only for the displayed workspace. The closing signal on
+// the page also covers workspaces closed while a request is in progress.
+pub fn closed(id: &str) {
+    if let Ok(mut ready) = READY.lock()
+        && ready.as_deref() == Some(id)
+    {
+        *ready = None;
+        release();
+    }
+}
+
+// A wakeup is a hint. A different page may already own the browser by the
+// time the worker reads it. Always recheck the current page and pressure.
 pub fn release() {
     if let Some(Some(tx)) = WORKER.get() {
         drop(tx.try_send(None));
+    }
+}
+
+fn retire(browser: &mut Option<Tab>) {
+    if let Ok(mut ready) = READY.lock() {
+        *ready = None;
+    }
+    if !enabled()
+        || crate::limits::pressure()
+        || browser.as_mut().is_some_and(|tab| tab.park().is_err())
+    {
+        *browser = None;
     }
 }
 
@@ -161,6 +185,10 @@ fn worker() -> Option<&'static mpsc::SyncSender<Option<Job>>> {
                     if let Ok(mut ready) = READY.lock() {
                         *ready = current.map(|p| p.id.clone());
                     }
+                    if current.is_some_and(|page| *page.closed.borrow()) {
+                        retire(&mut browser);
+                        continue;
+                    }
                     let timeout = if browser.as_ref().is_some_and(|b| b.interactive) {
                         // Agents need a short interval to read a receipt and plan the next step.
                         Duration::from_secs(30)
@@ -172,7 +200,9 @@ fn worker() -> Option<&'static mpsc::SyncSender<Option<Job>>> {
                     let job = match rx.recv_timeout(timeout) {
                         Ok(Some(job)) => job,
                         Ok(None) => {
-                            browser = None;
+                            if crate::limits::pressure() {
+                                retire(&mut browser);
+                            }
                             continue;
                         }
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -191,12 +221,7 @@ fn worker() -> Option<&'static mpsc::SyncSender<Option<Job>>> {
                             {
                                 continue;
                             }
-                            if let Ok(mut ready) = READY.lock() {
-                                *ready = None
-                            }
-                            if !keep || browser.as_mut().is_some_and(|b| b.park().is_err()) {
-                                browser = None;
-                            }
+                            retire(&mut browser);
                             continue;
                         }
                     };
@@ -206,7 +231,13 @@ fn worker() -> Option<&'static mpsc::SyncSender<Option<Job>>> {
                     let Job { page, query, reply } = job;
                     // A checkout can fail while Chrome is starting. Never
                     // navigate to an origin after its listener was released.
-                    if query.is_null() && *page.closed.borrow() {
+                    if *page.closed.borrow() {
+                        if let Some(reply) = reply {
+                            drop(reply.send(Err(anyhow::anyhow!("workspace closed"))));
+                        }
+                        continue;
+                    }
+                    if reply.as_ref().is_some_and(|tx| tx.is_closed()) {
                         continue;
                     }
                     if dom_only && query["screenshot"] == true {
@@ -228,7 +259,9 @@ fn worker() -> Option<&'static mpsc::SyncSender<Option<Job>>> {
                         let tab = browser.as_mut().context("browser unavailable")?;
                         tab.inspect(page, &query)
                     })();
-                    if result.is_err() {
+                    // A crop can fail after actions have already updated the page.
+                    // Keep the tab available when the clip itself is invalid.
+                    if result.as_ref().is_err_and(|err| !err.is::<InvalidCrop>()) {
                         browser = None
                     }
                     if let Some(reply) = reply {
@@ -259,6 +292,17 @@ pub async fn inspect(page: Page, query: Value) -> Result<Value> {
         .context("browser timeout")?
         .context("browser stopped")?
 }
+
+#[derive(Debug)]
+struct InvalidCrop;
+
+impl std::fmt::Display for InvalidCrop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("screenshot exceeds 8 megapixels or has empty bounds")
+    }
+}
+
+impl std::error::Error for InvalidCrop {}
 
 enum WaitFor {
     Response,
@@ -601,7 +645,7 @@ impl Tab {
                 && width <= 16384.
                 && height <= 16384.
                 && width * height <= 8_000_000.,
-            "screenshot exceeds 8 megapixels or has empty bounds"
+            InvalidCrop
         );
         clip["scale"] = json!(1);
         // Beyond-viewport capture forces additional layout work in Chrome.

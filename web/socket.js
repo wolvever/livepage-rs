@@ -131,8 +131,11 @@ function observe(win){
 const doc=()=>document.querySelector('iframe[data-livepage]')?.contentDocument??document;
 // Resolve against the app document for both the viewer and the private browser.
 function rendered(node){
+  if(node.closest('[hidden],[inert],[aria-hidden=true]'))return false;
+  // A transparent ancestor leaves the child’s own computed opacity at 1.
+  if(node.checkVisibility)return node.checkVisibility({checkOpacity:true,checkVisibilityCSS:true});
   const style=node.ownerDocument.defaultView.getComputedStyle(node);
-  return !!node.getClientRects().length&&style.visibility==='visible'&&style.opacity!=='0'&&!node.closest('[hidden],[inert],[aria-hidden=true]');
+  return !!node.getClientRects().length&&style.visibility==='visible'&&style.opacity!=='0';
 }
 function controlName(node){
   const ids=node.getAttribute('aria-labelledby');
@@ -201,6 +204,21 @@ if(viewer || sandbox){
 if(viewer){
   const id=paired||crypto.randomUUID();
   const actions=new WebSocket(channel+'/actions/'+encodeURIComponent(viewer)+'/'+id);
+  function diagnostics(){
+    const report={event:'diagnostics',revision:attempted,displayed:mounted,environment:environment(),
+      issues:[...issues],network:network.length?network:undefined,route:route().slice(0,240)};
+    let text=JSON.stringify(report);
+    // Match the server's 16 KiB limit after JSON escaping and UTF-8 encoding.
+    // Large issues must not hide the newest error or truncate the live DOM report.
+    if(text.length*3>16384){
+      const encoder=new TextEncoder();
+      while(report.issues.length>1&&encoder.encode(text).length>16384){
+        report.issues.shift();
+        text=JSON.stringify(report);
+      }
+    }
+    return text;
+  }
   let scheduled=false;
   publish=()=>{
     if(scheduled||attempted==null||actions.readyState!==WebSocket.OPEN)return;
@@ -208,8 +226,7 @@ if(viewer){
     setTimeout(()=>{
       scheduled=false;
       if(actions.readyState===WebSocket.OPEN&&actions.bufferedAmount<32768)
-        actions.send(JSON.stringify({event:'diagnostics',revision:attempted,displayed:mounted,
-          environment:environment(),issues,network:network.length?network:undefined,route:route().slice(0,240)}));
+        actions.send(diagnostics());
     },30);
   };
   actions.onopen=publish;

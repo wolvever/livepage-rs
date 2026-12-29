@@ -72,8 +72,15 @@ pub(super) fn create(name: &str, dest: &str) -> Result<()> {
     );
     fs::create_dir(path).context("choose an unused project path")?;
     let result = populate(&root, path);
-    if result.is_err() {
-        let _ = fs::remove_dir_all(path);
+    if result.is_err()
+        && let Err(error) = fs::remove_dir_all(path)
+    {
+        return result.with_context(|| {
+            format!(
+                "could not remove partial project {}: {error}",
+                path.display()
+            )
+        });
     }
     result
 }

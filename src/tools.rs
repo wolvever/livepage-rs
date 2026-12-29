@@ -42,6 +42,7 @@ struct Worker {
     dir: std::path::PathBuf,
     script: &'static str,
     layers: Option<Arc<Layers>>,
+    deadline: Option<Duration>,
     sender: std::sync::OnceLock<SyncSender<Job>>,
     vue: std::sync::OnceLock<SyncSender<Job>>,
     graph: AtomicBool,
@@ -99,30 +100,32 @@ impl Tools {
     }
 
     pub fn worker(root: &Path, script: &'static str) -> Self {
-        Self::with_layers(root, script, None)
+        Self::configured(root, script, None, None)
     }
 
-    fn with_layers(root: &Path, script: &'static str, layers: Option<Arc<Layers>>) -> Self {
+    pub(crate) fn temporary(root: &Path) -> Self {
+        Self::configured(root, "tools.mjs", None, Some(Duration::from_secs(30)))
+    }
+
+    fn configured(
+        root: &Path,
+        script: &'static str,
+        layers: Option<Arc<Layers>>,
+        deadline: Option<Duration>,
+    ) -> Self {
         Self(Arc::new(Worker {
             dir: root.to_owned(),
             script,
             layers,
+            deadline,
             sender: Default::default(),
             vue: Default::default(),
             graph: AtomicBool::new(false),
         }))
     }
 
-    pub(crate) fn temporary(root: &Path) -> Self {
-        let tools = Self::new(root);
-        tools
-            .0
-            .sender
-            .get_or_init(|| tools.start(Some(Duration::from_secs(30))));
-        tools
-    }
-
-    fn start(&self, deadline: Option<Duration>) -> SyncSender<Job> {
+    fn start(&self) -> SyncSender<Job> {
+        let deadline = self.0.deadline;
         let (tx, rx) = mpsc::sync_channel::<Job>(0);
         let dir = self.0.dir.to_owned();
         let script = self.0.script;
@@ -224,7 +227,7 @@ impl Tools {
         let sender = if input.get("vue").is_some() && crate::vue::available() {
             self.0.vue.get_or_init(Self::start_vue)
         } else {
-            self.0.sender.get_or_init(|| self.start(None))
+            self.0.sender.get_or_init(|| self.start())
         };
         sender
             .send(Job {
@@ -260,7 +263,10 @@ fn batch(
             .map_err(|_| anyhow!("caller left"))?;
         return Ok(None);
     }
-    let _budget = if script == "vite-dev.mjs" || job.input["preload"] == true {
+    // A cache hit can decode a production release without starting Node.
+    // Reserve spare compiler capacity only when we actually need a process.
+    let _budget = if script == "vite-dev.mjs" || deadline.is_some() || job.input["preload"] == true
+    {
         let slot = if script == "vite-dev.mjs" {
             crate::limits::Framework::acquire()
         } else {
@@ -446,7 +452,7 @@ impl DevServer {
 
     pub fn private(root: &Path, layers: Arc<Layers>) -> Self {
         Self {
-            worker: Tools::with_layers(root, "vite-dev.mjs", Some(Arc::clone(&layers))),
+            worker: Tools::configured(root, "vite-dev.mjs", Some(Arc::clone(&layers)), None),
             layers,
             private: true,
             synced: Default::default(),
@@ -576,6 +582,12 @@ mod tests {
         ] {
             assert!(Reply::read(&mut bytes).is_err());
         }
+    }
+
+    #[test]
+    fn cached_preparation_needs_no_worker_thread() {
+        let tools = Tools::temporary(Path::new("."));
+        assert!(tools.0.sender.get().is_none());
     }
 
     #[test]

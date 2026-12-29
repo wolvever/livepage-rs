@@ -150,7 +150,11 @@ fn wait_for_release(root: &Path) -> Result<()> {
     std::thread::spawn(move || {
         let result = lease.lock_shared();
         drop(lease);
-        let _ = done.send(result);
+        // The only receiver leaves after a stop timeout. A late lock
+        // failure can still explain why the directory was unavailable.
+        if let Err(std::sync::mpsc::SendError(Err(error))) = done.send(result) {
+            eprintln!("waiting for preview shutdown: {error}");
+        }
     });
     wait.recv_timeout(std::time::Duration::from_secs(30))
         .with_context(|| format!("preview is still stopping in {}", root.display()))??;
@@ -732,7 +736,9 @@ fn stop_waits_for_the_last_journal_owner_and_releases_its_own_lock() -> Result<(
     std::thread::sleep(std::time::Duration::from_millis(20));
     assert!(!waiting.is_finished());
     drop(owner);
-    waiting.join().unwrap()?;
+    waiting
+        .join()
+        .map_err(|_| anyhow::anyhow!("shutdown waiter panicked"))??;
     fs::File::open(root.path())?.try_lock()?;
     Ok(())
 }

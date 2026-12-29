@@ -279,7 +279,12 @@ async fn a_background_journal_holds_the_directory_until_sqlite_closes() -> Resul
     let lease = claim(&root)?.context("directory in use")?;
     let (socket, app, watcher, session, _) = open(root, lease, None, 0, Engine::Auto)?;
     // A pending warmup owns the journal even after the HTTP server exits.
-    let journal = Arc::clone(&app.project.lock().unwrap().db);
+    let journal = Arc::clone(
+        &app.project
+            .lock()
+            .map_err(|_| anyhow!("workspace unavailable"))?
+            .db,
+    );
     drop(store::lock(&journal)?);
     drop((socket, watcher, app, session));
     assert!(matches!(

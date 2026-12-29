@@ -570,3 +570,32 @@ test('a framework-sized native preview mounts without fetching the vendor again'
   assert.equal(requests,0);
   assert.equal(await page.locator('script[data-livepage-vendor]').count(),0);
 });
+
+test('named opens claim an ID before doing checkout work and release it on failure',async t=>{
+  const {start}=await fixture(t);
+  const pool=await start('pool',{LIVEPAGE_BROWSER_WARM:'0',LIVEPAGE_MAX_WORKSPACES:'2'});
+  const id='concurrent';
+  const bad={id,files:['../missing']};
+  assert.equal((await request(pool,'workspaces',bad)).status,400);
+  const pair=await Promise.all([request(pool,'workspaces',{id}),request(pool,'workspaces',{id})]);
+  assert.deepEqual(pair.map(r=>r.status).sort(),[200,409]);
+  assert.equal((await request(pool,'workspaces',bad)).status,409);
+  const other=await rpc(pool,'workspaces',{id:'other'});
+  assert.equal((await request(pool,'workspaces',{id})).status,409);
+  assert.equal((await request(pool,'workspaces',{id:''})).status,400);
+  assert.equal((await request(pool,'workspaces',{})).status,503);
+  assert.equal((await request(pool,'DELETE workspaces/'+id)).status,204);
+  const reopened=await rpc(pool,'workspaces',{id});
+  assert.notEqual(reopened.url,other.url);
+});
+
+test('closing a workspace promptly ends pending preview reads',async t=>{
+  const {start}=await fixture(t);
+  const pool=await start('pool',{LIVEPAGE_BROWSER_WARM:'0'});
+  const w=await rpc(pool,'workspaces',{});
+  const pending=Promise.all([undefined,null].map(steps=>request(w,'preview',{waitMs:5000,steps})));
+  await new Promise(r=>setTimeout(r,60));
+  assert.equal((await request(pool,'DELETE workspaces/'+w.id)).status,204);
+  const result=await Promise.race([pending,new Promise(r=>setTimeout(r,1000).unref())]);
+  assert.deepEqual(result?.map(r=>r.status),[410,410]);
+});

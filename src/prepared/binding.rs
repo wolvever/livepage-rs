@@ -1,7 +1,10 @@
 // The compiler marks a single text child by its complete source context.
 // Only closed expressions can be moved out of the component's lexical scope.
 use crate::project::{Site, sha256};
-use std::sync::Arc;
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, Mutex},
+};
 use swc_core::{
     common::{FileName, SourceMap, Spanned},
     ecma::{
@@ -13,6 +16,37 @@ use swc_core::{
 
 pub(crate) const SCRIPT: &str = "__lp_value.js";
 const TAG: &str = r#"<script src="/site/__lp_value.js"></script>"#;
+
+// Only the immutable starter frame shares hits between workspaces. Cache
+// verified markers, never misses or user-supplied text. A different frame
+// always checks its own compiled JavaScript.
+pub(crate) type Hits = Mutex<BTreeSet<String>>;
+
+#[derive(Clone, Copy)]
+pub(crate) struct Page<'a> {
+    pub site: &'a Site,
+    pub hits: Option<&'a Hits>,
+}
+
+impl Page<'_> {
+    fn contains(&self, key: &str) -> bool {
+        // Keep scans for unrelated edits out of the shared critical section.
+        let hits = || self.hits.and_then(|hits| hits.lock().ok());
+        if hits().is_some_and(|hits| hits.contains(key)) {
+            return true;
+        }
+        let found = self.site.iter().any(|(path, js)| {
+            (path.ends_with(".js") || path.ends_with(".mjs")) && js.contains(key)
+        });
+        if found
+            && let Some(mut hits) = hits()
+            && hits.len() < 1024
+        {
+            hits.insert(key.to_owned());
+        }
+        found
+    }
+}
 
 fn closed(expr: &Expr, functions: &[String]) -> bool {
     match expr {
@@ -113,7 +147,7 @@ pub(super) fn eligible(site: &Site, name: &str, old: &str) -> Option<()> {
 }
 
 pub(super) fn leaf<'a>(
-    site: &Site,
+    page: Page<'_>,
     name: &str,
     old: &str,
     new: &'a str,
@@ -136,12 +170,10 @@ pub(super) fn leaf<'a>(
     }
     let digest = sha256(&format!("{name}\0{}\0{}", &old[..start], &old[end..]));
     let key = format!("lp-{}", &digest[..32]);
-    if !site
-        .iter()
-        .any(|(p, src)| (p.ends_with(".js") || p.ends_with(".mjs")) && src.contains(&key))
-    {
+    if !page.contains(&key) {
         return None;
     }
+    let site = page.site;
     if let Some(previous) = site.get(SCRIPT)
         && (!active(site) || !previous.starts_with(&format!("globalThis.__lpValues={{\"{key}\":")))
     {
@@ -155,9 +187,10 @@ pub(super) fn leaf<'a>(
     Some((key, after.trim()))
 }
 
-pub fn patch(site: &Site, name: &str, old: &str, new: &str) -> Option<Site> {
+pub fn patch(page: Page<'_>, name: &str, old: &str, new: &str) -> Option<Site> {
+    let site = page.site;
     eligible(site, name, old)?;
-    let (key, after) = leaf(site, name, old, new)?;
+    let (key, after) = leaf(page, name, old, new)?;
     let code = expression(after, name, &[])?;
     value(site, &key, &code)
 }
@@ -188,6 +221,37 @@ pub(super) fn apply(site: &Site, mut script: String) -> Option<Site> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn binding_hits_are_scoped_to_the_compiled_frame() {
+        let key = format!("lp-{}", &sha256("App.tsx\0<p>\0</p>")[..32]);
+        let mut site = Site::from([
+            ("index.html".into(), Arc::new("<head></head>".into())),
+            ("app.mjs".into(), Arc::new(key.clone())),
+        ]);
+        fn check(page: Page<'_>) -> Option<Site> {
+            patch(page, "App.tsx", "<p>old</p>", "<p>new</p>")
+        }
+        let hits = Hits::default();
+        let page = Page {
+            site: &site,
+            hits: Some(&hits),
+        };
+        assert!(check(page).is_some());
+        assert!(check(page).is_some());
+        assert_eq!(hits.lock().expect("hits").len(), 1);
+        site.remove("app.mjs");
+        site.insert("data.json".into(), Arc::new(key));
+        let next = Hits::default();
+        assert!(
+            check(Page {
+                site: &site,
+                hits: Some(&next)
+            })
+            .is_none()
+        );
+        assert!(next.lock().expect("hits").is_empty());
+    }
+
     #[test]
     fn rejects_dynamic_expressions() {
         for s in [
