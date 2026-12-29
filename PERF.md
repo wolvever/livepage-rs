@@ -6,7 +6,105 @@
 
 29 December 2026 · [Per-app CSV](bench/compat/results.csv) · [Sources and prompts](dataset/README.md) · [How to repeat](bench/compat/README.md)
 
+### Lucide, Sass and Tailwind cold starts
+
+29 December 2026 · Apple M1, 16 GiB, external T7 · Node 24.22.2 · Vite 8.4.0 · Rolldown 1.3.4 · Chrome 159.0.8154.113
+
+**Cold startup and the first Vite build still miss 100 ms p95.** In the comparison set, all 300 Chrome workflows passed. All 100 Rust previews stayed on Rust and all 100 optimized Vite previews kept the prepared page through the first edit. Both engines met the target for cached launch, saved and visible edits and repeat exports. See [contention and retries](#contention-and-retries) for the original pass and how the comparison set was selected.
+
+Compared with the [previous run](https://github.com/wolvever/livepage-rs/blob/8c6663e678de747c6c26343cd3f634938d20043e/bench/compat/results.csv), Rust cold page p95 fell from 260.0 to 151.0 ms. Optimized Vite cold page p95 fell from 528.3 to 517.1 ms and first export p95 fell from 200.9 to 187.6 ms. The Vue half improved from 247.3 to 128.2 ms for the first export. The React half regressed from 187.4 to 215.3 ms.
+
+Combined CPU p95 fell from 1917.8 to 1696.5 ms on Rust and from 2482.7 to 2204.3 ms on optimized Vite. Both are below the earlier 1808.8 and 2445.3 ms before the CPU increase. Stock Vite also improved from 3548.4 to 3252.6 ms. This comparison cannot attribute the whole change to LivePage. Peak total memory p95 rose 2.3 MiB on Rust and fell 9.9 MiB on optimized Vite. Chrome alone fell 2.5 and 2.6 MiB respectively.
+
+**What changed**
+
+* Rust checks the installed Lucide React entry and export map. For direct named icons it can resolve just the public icon modules, including aliases. A namespace import, unsupported layout or project path mapping keeps normal esbuild resolution. For eligible Vite configurations the project’s Rolldown can skip unused re-exports. Enabling this for every app changed the output hash on a Vue Query app during development. The setting now requires a named Lucide import and excludes Vue source trees.
+* For flat SCSS rules with simple variables, literal colors and integer dimensions, Rust can produce the CSS directly. More complex styles still load Sass. Vite continues to use its project stylesheet pipeline.
+* The LivePage install step can build a table of common utility rules with the installed Tailwind compiler. At runtime the native path checks compiler inputs, including the stock theme, and uses the project’s extractor. Custom settings, unknown utilities, mixed stylesheets or missing data go to the normal compiler.
+* Vue edits have their own embedded compiler queue. For a local prepared Vue edit, Vite imports can run while the embedded compiler checks the component. Later edits can reuse the embedded compiler even if the production worker is busy. Viewing a prepared page alone still needs no Node process.
+
+**Where the time went** · Five launches per app, median ms, new local checkout with installed dependencies. The server timer ends at the first ready response. These separate profiles exclude Chrome and the load generator. The earlier column is the [previous profile](https://github.com/wolvever/livepage-rs/blob/8c6663e678de747c6c26343cd3f634938d20043e/PERF.md#first-page-export-and-graph-memory). Graph time includes stylesheet transforms. Dependencies include verification or bundling. Stage medians need not sum to the server median.
+
+| App | Earlier server | New server | Graph | Dependencies | Utility CSS |
+|---|---:|---:|---:|---:|---:|
+| Icon catalogue · Lucide | 164.8 | 38.2 | 0.3 | 27.9 | 0.0 |
+| Meal planner · SCSS | 180.0 | 24.1 | 13.9 | 1.1 | 0.0 |
+| Panel designer · Tailwind | 205.1 | 54.4 | 40.8 | 0.9 | 3.3 |
+| Shift register · React | 10.4 | 10.0 | 0.3 | 0.9 | 0.0 |
+| Solar stations · Vue | 26.2 | 24.1 | 14.2 | 1.1 | 0.0 |
+
+**Cold CPU check** · Six paired runs per app, alternating which version went first. Each started a fresh Rust server on a separate checkout with the corresponding JS helpers. The controller sampled the process tree from launch until the first ready response, including compiler children. These medians exclude Chrome and the load process. Memory sampling at 25 ms can miss fast peaks.
+
+| App | Ready ms | CPU ms | Sampled peak MiB |
+|---|---:|---:|---:|
+| Icon catalogue | 153.3 → 37.5 | 258.9 → 40.2 | 158.9 → 44.0 |
+| Meal planner | 166.3 → 24.1 | 180.4 → 23.6 | 111.9 → 34.9 |
+| Panel designer | 194.5 → 56.7 | 275.4 → 58.5 | 95.5 → 48.5 |
+
+**The same three apps under load** · One observation per app per run in ms, including the live backend and Chrome in the page clock. Earlier → current values use the [prior CSV](https://github.com/wolvever/livepage-rs/blob/8c6663e678de747c6c26343cd3f634938d20043e/bench/compat/results.csv).
+
+| App | Rust cold page | Optimized Vite cold page | First Vite export | Repeat Vite export |
+|---|---:|---:|---:|---:|
+| Icon catalogue | 670.7 → 109.9 | 460.4 → 291.5 | 187.4 → 86.6 | 51.5 → 13.4 |
+| Meal planner | 238.4 → 72.2 | 467.8 → 439.0 | 247.3 → 192.6 | 30.7 → 9.5 |
+| Panel designer | 258.6 → 170.5 | 933.2 → 804.6 | 235.1 → 187.6 | 13.9 → 9.1 |
+
+**Timing across all 100 apps** · Median / p95 in ms. P95 is the 95th sorted value across projects. The cold clock includes cache preparation for optimized Vite. The cached clock starts a new server in that checkout. Both end when Chrome shows the expected heading and revision and enables an action with live backend data. Each navigation gets a fresh context in a running Chrome process. Installation and browser launch are outside these clocks.
+
+| Engine | Cold page | Cached page | Visible edit | Saved and visible | First export | Second export | Second edit to files |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| LivePage Rust | 74.6 / 151.0 | 57.0 / 69.3 | 38.7 / 56.4 | 38.7 / 56.4 | 8.6 / 10.3 | 8.6 / 11.7 | 98.0 / 158.9 |
+| LivePage optimized Vite | 309.9 / 517.1 | 60.3 / 80.3 | 38.5 / 54.8 | 38.8 / 54.8 | 100.0 / 187.6 | 9.8 / 14.3 | 122.8 / 176.4 |
+| Stock Vite | 382.4 / 652.7 | 307.6 / 423.1 | 74.5 / 142.7 | — | 182.8 / 250.3 | 181.9 / 206.6 | 331.3 / 432.6 |
+
+The first direct edit must become visible and match the FULL save receipt. Each export clock covers the CLI and file writes. The second export uses another source change and an empty output directory. The longer second edit to files interval includes the browser check, backend action, receipt or stock Vite shutdown, and file export. An idle graph can start a build at save time. Chrome verifies both exported revisions.
+
+**Resource use** · Median / p95. The first window starts at cached launch and ends after Chrome verifies the first export. The second starts when reopening the preview and ends after checking the second export. For each app the combined row sums CPU time and uses the larger peak for each memory column.
+
+| Engine | Window | CPU ms | Peak Chrome MiB | Peak LivePage MiB | Peak total MiB with Chrome |
+|---|---|---:|---:|---:|---:|
+| LivePage Rust | First | 665.7 / 747.5 | 152.4 / 156.3 | 7.5 / 8.9 | 385.0 / 422.0 |
+| LivePage Rust | Second | 883.7 / 963.5 | 152.9 / 157.2 | 7.7 / 9.3 | 387.6 / 418.9 |
+| LivePage Rust | Combined | 1551.2 / 1696.5 | 153.2 / 157.4 | 7.7 / 9.3 | 388.6 / 424.8 |
+| LivePage optimized Vite | First | 965.2 / 1112.9 | 156.9 / 160.3 | 86.2 / 103.6 | 458.6 / 495.2 |
+| LivePage optimized Vite | Second | 1011.5 / 1127.4 | 156.6 / 159.4 | 97.2 / 122.8 | 480.1 / 518.5 |
+| LivePage optimized Vite | Combined | 1980.6 / 2204.3 | 157.1 / 160.3 | 97.2 / 122.8 | 480.1 / 518.5 |
+| Stock Vite | First | 1321.7 / 1534.0 | 160.9 / 172.8 | — | 476.9 / 562.1 |
+| Stock Vite | Second | 1527.2 / 1756.7 | 159.9 / 172.5 | — | 475.4 / 564.5 |
+| Stock Vite | Combined | 2843.2 / 3252.6 | 161.0 / 173.4 | — | 478.4 / 565.6 |
+
+Totals include Chrome, the controller, backend, server and build processes. Physical memory samples at 25 ms intervals can miss short spikes. Cold preparation and the [load process](bench/compat/load.py) are outside these two windows. The load process repeatedly synced a private 64 KiB file and used the remainder of each 50 ms interval for CPU work. The first full pass included a 91-second pause between rounds with that process running. It completed 16,291 syncs over 878.5 seconds with 622.5 CPU seconds. The four-round replay completed 8,874 syncs over 451.1 seconds with 419.5 CPU seconds.
+
+**Apps under 100 ms** · Count out of 100
+
+| Engine | Cold page | Cached page | Saved and visible | First export | Second export | Second edit to files |
+|---|---:|---:|---:|---:|---:|---:|
+| LivePage Rust | 66 | 100 | 100 | 100 | 100 | 54 |
+| LivePage optimized Vite | 0 | 96 | 100 | 49 | 100 | 7 |
+| Stock Vite | 0 | 0 | — | 0 | 0 | 0 |
+
+**Correctness** · The [independent comparison](bench/compat/equivalence.mjs) checked every output filename and byte against clean Vite builds with matching base and asset options. All 200 revisions matched. All 100 repeat exports retained their graph in this separate check.
+
+**Remaining costs** · Optimized Vite still compiles a preview and a separate production build. Preparing the cache alone took 251.9 / 398.3 ms median / p95. Panel designer spent 742.2 ms preparing a preview and 804.6 ms reaching a usable page. The utility table speeds up the native path only. The slowest first Vite exports were Metrics studio (222.1 ms), CAD estimates (215.9 ms) and Custom controls (215.3 ms). Slow Rust cold pages included Trail marker (313.9 ms) and Notification center (258.9 ms). These are individual observations. The isolated server profiles omit the browser and concurrent disk work.
+
+#### Contention and retries
+
+The first 20-app pass overlapped another build. The one-minute load average peaked at 73.5. We stopped at the round boundary. Cold page p95 was 283.9 / 1496.8 / 1471.8 ms for Rust, optimized Vite and stock Vite. All 60 workflows finished.
+
+On the next full pass, a process count taken every 10 seconds found other Rust compilers during rounds 1–4. The table below shows the complete pass, including those overlaps. Both LivePage engines passed all 100 apps. Stock Vite timed out waiting for Order desk during its second live edit. First-window p95 uses all 100 apps. For stock Vite, the second export and combined resource columns use the 99 complete workflows.
+
+| First full pass | Cold page ms | Cached page ms | Saved and visible ms | First export ms | Second export ms | Combined CPU ms | Total MiB with Chrome |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| LivePage Rust | 258.9 | 180.1 | 88.5 | 32.5 | 28.7 | 2493.2 | 413.1 |
+| LivePage optimized Vite | 1175.1 | 142.9 | 126.8 | 393.5 | 52.4 | 3168.9 | 514.6 |
+| Stock Vite | 1205.9 | 859.5 | — | 699.0 | 734.2 | 5034.0 | 577.1 |
+
+The [comparison CSV](bench/compat/results.csv) uses the next run of every app and engine in rounds 1–4 and the original fifth round. The timeout remained five seconds. Order desk passed the replay. No competing Rust compiler appeared in the samples for these 80 replays or the original fifth round. Other system load can vary. The release binary checksum stayed constant.
+
+
 ### First page, export and graph memory
+
+[Earlier per-app data](https://github.com/wolvever/livepage-rs/blob/8c6663e678de747c6c26343cd3f634938d20043e/bench/compat/results.csv)
 
 29 December 2026 · Apple M1, 16 GiB, T7 · Node 24.22.2 · Vite 8.4.0 · Rolldown 1.3.4 · Chrome 159.0.8154.113
 

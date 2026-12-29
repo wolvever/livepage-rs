@@ -26,3 +26,15 @@ test('a single preprocessor can run inline without overriding user CSS settings'
   assert.equal(options(plain,{'src/a.less':'','src/b.scss':''}).css,undefined);
   assert.equal(options("export default {css:{preprocessorMaxWorkers:3}}").css,undefined);
 });
+
+test('lazy barrel optimization preserves explicit build and environment options',()=>{
+  const icons={'src/App.tsx':"import { Heart } from 'lucide-react'; export const App=()=> <Heart/>"};
+  for(const text of ['// import { Heart } from "lucide-react"', 'import type { Heart } from "lucide-react"'])
+    assert.equal(options(plain,{'src/App.tsx':text}).build,undefined);
+  assert.equal(options(plain,{...icons,'src/Root.vue':''}).build,undefined);
+  assert.equal(options(plain).build,undefined);
+  assert.equal(options(plain,icons).build.rolldownOptions.experimental.lazyBarrel,true);
+  for(const section of ['build:{rolldownOptions:{experimental:{lazyBarrel:false}}}','environments:{client:{}}'])
+    assert.equal(options('export default {'+section+'}',icons).build,undefined);
+  assert.equal(buildOptions({...vite,rolldownVersion:'1.2.0'},{...icons,'vite.config.mjs':plain}).build,undefined);
+});

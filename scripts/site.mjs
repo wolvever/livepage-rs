@@ -126,11 +126,13 @@ export async function buildSite(files,base='./',preset=false,binary=[],preview=f
     const input=Object.keys(files).filter(name=>!name.includes('/')&&name.endsWith('.html'));
     const previewTools=preview&&!preset?await import('./bindings.mjs'):null;
     const graph=context&&restart?productionGraph(vite,root,files):undefined;
+    const options=!preset&&(preview||context)?buildOptions(vite,files):{};
     const config={
       root,base,logLevel:'silent',
-      ...(!preset&&(preview||context)?buildOptions(vite,files):{}),
+      ...options,
       ...(preset?{configFile:false,resolve:{alias:{'@':resolve('src')}}}:{}),
       build:{
+        ...options.build,
         ...(preset?{target:'es2022',...(input.length>1?{rollupOptions:{input}}:{})}:{}),
         // Let the project and Vite decide which preview assets to inline.
         // A large optional image should not delay parsing the entry script.

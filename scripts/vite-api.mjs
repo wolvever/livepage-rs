@@ -6,6 +6,20 @@ export async function projectVite(project) {
   return mod.createServer&&mod.build?mod:mod.default??mod;
 }
 
+function usesIcons(vite,files){
+  // A lazy barrel can change chunk hashes for unrelated packages.
+  // Limit the optimization to real named imports in React projects.
+  if(Object.keys(files).some(name=>name.endsWith('.vue')))return false;
+  return Object.keys(files).some(name=>{
+    if(!/\.[mc]?[jt]sx?$/.test(name)||!files[name].includes('lucide-react'))return false;
+    const lang=name.match(/([jt]sx?)$/)[1];
+    return vite.parseAst(files[name],{lang},name).body.some(node=>
+      node.type==='ImportDeclaration'&&node.source.value==='lucide-react'&&
+      node.importKind!=='type'&&node.specifiers.length>0&&
+      node.specifiers.every(s=>s.type==='ImportSpecifier'&&s.importKind!=='type'));
+  });
+}
+
 // Bundling the config tracks local dependencies and rewrites Node globals.
 // Only a self-contained ESM object with standard adapters needs neither.
 export function buildOptions(vite,files){
@@ -31,8 +45,15 @@ export function buildOptions(vite,files){
     }
     if(!plain(last.declaration))return {};
     const options={configLoader:'native'};
+    const configured=new Set(last.declaration.properties.map(p=>p.key.name??p.key.value));
+    // Let Rolldown skip unused, side-effect-free re-exports. Project build
+    // settings and other Vite/Rolldown versions retain their own defaults.
+    if(/^8\.4\./.test(vite.version)&&/^1\.3\./.test(vite.rolldownVersion)&&
+       !configured.has('build')&&!configured.has('environments')&&
+       usesIcons(vite,files))
+      options.build={rolldownOptions:{experimental:{lazyBarrel:true}}};
     // Avoid a second JS heap for a single stylesheet in an isolated worker.
-    if(!last.declaration.properties.some(p=>(p.key.name??p.key.value)==='css')&&
+    if(!configured.has('css')&&
        Object.keys(files).filter(p=>/\.(?:less|s[ac]ss|styl(?:us)?|vue)$/.test(p)).length<=1)
       options.css={preprocessorMaxWorkers:0};
     return options;

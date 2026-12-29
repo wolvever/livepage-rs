@@ -35,6 +35,7 @@ struct Worker {
     script: &'static str,
     layers: Option<Arc<Layers>>,
     sender: std::sync::OnceLock<SyncSender<Job>>,
+    vue: std::sync::OnceLock<SyncSender<Job>>,
     graph: AtomicBool,
 }
 
@@ -66,6 +67,7 @@ impl Tools {
             script,
             layers,
             sender: Default::default(),
+            vue: Default::default(),
             graph: AtomicBool::new(false),
         }))
     }
@@ -77,27 +79,35 @@ impl Tools {
         let layers = self.0.layers.as_ref().map(Arc::clone);
         thread::spawn(move || {
             let mut pending = None;
-            'worker: while let Some(mut first) = pending.take().or_else(|| rx.recv().ok()) {
-                // Release the compiler heap after the edit burst. No idle Node
-                // process or JS context is needed in a React-only workspace.
-                let mut vue = crate::vue::Compiler::default();
-                while crate::vue::available() && first.input.get("vue").is_some() {
-                    let result = vue.compile(&first.input).map(|output| Reply {
-                        output: Some(output),
-                        ..Reply::default()
-                    });
-                    if first.reply.send(result).is_err() {
-                        return;
-                    }
-                    match rx.recv_timeout(Duration::from_millis(1500)) {
-                        Ok(next) => first = next,
-                        Err(_) => continue 'worker,
-                    }
-                }
-                drop(vue);
+            while let Some(first) = pending.take().or_else(|| rx.recv().ok()) {
                 match batch(&dir, script, first, &rx, layers.as_deref()) {
                     Ok(next) => pending = next,
                     Err(err) => eprintln!("tools: {err}"),
+                }
+            }
+        });
+        tx
+    }
+
+    // The in-process compiler must not queue behind a Vite export, or
+    // cause the build worker to load a second copy of Vue's compiler.
+    fn start_vue() -> SyncSender<Job> {
+        let (tx, rx) = mpsc::sync_channel::<Job>(0);
+        thread::spawn(move || {
+            while let Ok(mut job) = rx.recv() {
+                let mut vue = crate::vue::Compiler::default();
+                loop {
+                    let result = vue.compile(&job.input).map(|output| Reply {
+                        output: Some(output),
+                        ..Reply::default()
+                    });
+                    if job.reply.send(result).is_err() {
+                        break;
+                    }
+                    match rx.recv_timeout(Duration::from_millis(1500)) {
+                        Ok(next) => job = next,
+                        Err(_) => break,
+                    }
                 }
             }
         });
@@ -161,9 +171,12 @@ impl Tools {
 
     fn request(&self, input: Value, files: Option<Site>) -> Result<Reply> {
         let (reply, result) = mpsc::sync_channel(1);
-        self.0
-            .sender
-            .get_or_init(|| self.start())
+        let sender = if input.get("vue").is_some() && crate::vue::available() {
+            self.0.vue.get_or_init(Self::start_vue)
+        } else {
+            self.0.sender.get_or_init(|| self.start())
+        };
+        sender
             .send(Job {
                 input,
                 files,
@@ -452,5 +465,27 @@ impl DevServer {
         let port = result.parse()?;
         *synced = Some(files);
         Ok(port)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vue_edits_leave_the_vite_worker_free() -> Result<()> {
+        if !crate::vue::available() {
+            return Ok(());
+        }
+        let tools = Tools::new(Path::new("."));
+        for text in ["first", "second"] {
+            let output = tools.run(serde_json::json!({
+                "vue": "App.vue",
+                "source": format!("<template><p>{text}</p></template>")
+            }))?;
+            assert!(output.contains(text));
+            assert!(tools.0.sender.get().is_none());
+        }
+        Ok(())
     }
 }
