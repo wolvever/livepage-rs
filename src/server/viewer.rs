@@ -76,6 +76,9 @@ async fn probes(
             _message=receive(&mut socket,app,id)=>break,
             Some(pair)=rx.recv()=>pair
         };
+        if reply.is_closed() {
+            continue;
+        }
         if socket
             .send(Message::Text(query.to_string().into()))
             .await
@@ -89,9 +92,9 @@ async fn probes(
             break;
         };
         result["viewer"] = json!(id);
-        if reply.send(result).is_err() {
-            break;
-        }
+        // The caller may have gone away. The matching reply is already
+        // consumed, so the viewer can safely handle the next inspection.
+        drop(reply.send(result));
     }
 }
 
@@ -122,14 +125,14 @@ pub(super) async fn verify(app: &Shared, query: Value) -> Result<Value> {
     );
     if let Some(anchor) = result.get("anchor").cloned() {
         let handle = Arc::clone(app);
-        let located = tokio::task::spawn_blocking(move || {
+        let mut located = tokio::task::spawn_blocking(move || {
             handle.change(EditorOp::Locate, json!({"base":revision,"target":anchor}))
         })
         .await??;
-        result["target"] = located["target"].clone();
+        result["target"] = located["target"].take();
         result["target"]["instances"] = result["anchor"]["instances"].clone();
-        result["excerpt"] = located["excerpt"].clone();
-        result["location"] = located["location"].clone();
+        result["excerpt"] = located["excerpt"].take();
+        result["location"] = located["location"].take();
     }
     Ok(result)
 }

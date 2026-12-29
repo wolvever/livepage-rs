@@ -88,6 +88,7 @@ impl Request {
                 .collect();
             fields.insert("edits".into(), Value::Array(vec![Value::Object(hunk)]));
         }
+        let guarded = fields.contains_key("if_sha256");
         let req: Self = serde_json::from_value(input)?;
         ensure!(valid_name(&req.path), "invalid source path");
         ensure!(
@@ -103,7 +104,7 @@ impl Request {
         }
         let hash = &req.if_sha256;
         ensure!(
-            hash.is_empty() || (hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())),
+            !guarded || (hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())),
             "if_sha256 must be 64 hexadecimal digits"
         );
         Ok((req, mode))

@@ -7,7 +7,9 @@ mod downloads;
 mod edit;
 mod files;
 mod pages;
+mod pool;
 use downloads::{asset, download, review, site_file};
+pub use pool::{Start, pool};
 pub mod site;
 mod viewer;
 mod vite;
@@ -21,7 +23,7 @@ use axum::{
     Extension, Json, Router,
     body::Bytes,
     extract::{
-        DefaultBodyLimit, Path, State,
+        DefaultBodyLimit, Path,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
     http::{HeaderMap, StatusCode, Uri, header},
@@ -39,7 +41,6 @@ use std::{
     time::Duration,
 };
 use tokio::sync::{Notify, watch};
-use tower_layer::Layer;
 use viewer::{actions, mapped, verify};
 
 #[derive(Default, Serialize)]
@@ -157,6 +158,7 @@ struct App {
     closed: watch::Sender<bool>,
     changed: Notify,
     flush: std::sync::OnceLock<std::sync::mpsc::Sender<files::Notice>>,
+    registration: std::sync::OnceLock<files::Registration>,
 }
 
 type Shared = Arc<App>;
@@ -207,6 +209,7 @@ impl App {
             closed: watch::channel(false).0,
             changed: Notify::new(),
             flush: Default::default(),
+            registration: Default::default(),
         }))
     }
 
@@ -215,6 +218,8 @@ impl App {
         if let Err(err) = rx.wait_for(|closed| *closed).await {
             eprintln!("shutdown: {err}");
         }
+        #[cfg(unix)]
+        crate::inspector::closed(&self.viewer);
     }
 
     fn status(&self) -> std::sync::MutexGuard<'_, Status> {
@@ -223,7 +228,7 @@ impl App {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn publish(&self, w: &mut Workspace, mode: edit::Mode) -> Result<Value> {
+    fn publish(self: &Arc<Self>, w: &mut Workspace, mode: edit::Mode) -> Result<Value> {
         use edit::Mode;
         let mut timing = crate::profile::Startup::start();
         let result = w.render_checked();
@@ -272,6 +277,9 @@ impl App {
             }
             self.idle.awake();
             self.latest.send_replace(Some(Arc::clone(frame)));
+            if w.pool && frame.dev_port.is_some() {
+                vite::Idle::monitor(self);
+            }
         }
         let mut status = self.status();
         status.waiting = w.project.waiting;
@@ -385,18 +393,7 @@ impl App {
                         } else {
                             "rust"
                         });
-                        let pages = f
-                            .tasks
-                            .keys()
-                            .chain(
-                                f.site
-                                    .iter()
-                                    .flat_map(|s| s.keys())
-                                    .filter(|p| crate::assets::document(p)),
-                            )
-                            .map(|p| format!("/{p}"))
-                            .take(100)
-                            .collect::<BTreeSet<_>>();
+                        let pages = f.pages();
                         if !pages.is_empty() {
                             result["pages"] = json!(pages)
                         }
@@ -477,7 +474,7 @@ impl App {
         self.apply_edit(&mut w, edit, mode)
     }
 
-    fn edit_file(&self, request: edit::Request, mode: edit::Mode) -> Result<Value> {
+    fn edit_file(self: &Arc<Self>, request: edit::Request, mode: edit::Mode) -> Result<Value> {
         let mut w = self
             .project
             .lock()
@@ -494,7 +491,12 @@ impl App {
         Ok(result)
     }
 
-    fn apply_edit(&self, w: &mut Workspace, edit: Edit, mode: edit::Mode) -> Result<Value> {
+    fn apply_edit(
+        self: &Arc<Self>,
+        w: &mut Workspace,
+        edit: Edit,
+        mode: edit::Mode,
+    ) -> Result<Value> {
         let base = edit.base;
         let mut candidate = w.clone();
         candidate.apply(&edit)?;
@@ -544,7 +546,7 @@ impl App {
         result
     }
 
-    fn refresh(&self, batch: &files::Batch, settle: Option<Duration>) -> Result<()> {
+    fn refresh(self: &Arc<Self>, batch: &files::Batch, settle: Option<Duration>) -> Result<()> {
         let mut workspace = self
             .project
             .lock()
@@ -556,6 +558,7 @@ impl App {
             .as_ref()
             .map_or(project.root.as_path(), |c| c.path());
         let mut changes = BTreeMap::new();
+        let mut mirrored = Vec::new();
         let mut outputs = crate::volume::Checkout::default();
         let mut sources = BTreeSet::new();
         let mut timing = crate::profile::Startup::start();
@@ -563,16 +566,7 @@ impl App {
             let Some(name) = path.strip_prefix(root).ok().and_then(|p| p.to_str()) else {
                 continue;
             };
-            if !valid_name(name)
-                || crate::inputs::project_file(name)
-                || project.graph.entry.starts_with("src/")
-                    && !name.starts_with("src/")
-                    && !(name.starts_with("tasks/") && crate::assets::document(name))
-                || name.ends_with(".d.ts")
-                || name
-                    .split('/')
-                    .any(|s| matches!(s, "node_modules" | "dist" | "target" | "public"))
-            {
+            if !workspace.editable(name) {
                 continue;
             }
             if !workspace.pool
@@ -626,6 +620,9 @@ impl App {
                 {
                     continue;
                 }
+                if workspace.pool && !workspace.tracked.contains(name) {
+                    mirrored.push(name.to_owned());
+                }
                 if !workspace.watch_echo(name, Some(&text))
                     && draft.text(name).as_deref() != Some(&text)
                 {
@@ -638,6 +635,13 @@ impl App {
                 changes.insert(name.to_owned(), None);
             }
         }
+        // A direct copy of inherited bytes still creates a writable mirror.
+        // Record that fact before cloning, so a one-file save never copies
+        // the entire tracked set just to reinsert a known path.
+        let base = draft.revision;
+        if !mirrored.is_empty() {
+            Arc::make_mut(&mut workspace.tracked).extend(mirrored);
+        }
         if !changes.is_empty() {
             timing.mark("watch-read");
             if std::env::var_os("LIVEPAGE_PROFILE").as_deref() == Some("1".as_ref()) {
@@ -647,15 +651,9 @@ impl App {
                     changes.len()
                 );
             }
-            let edit = Edit {
-                base: draft.revision,
-                changes,
-            };
+            let edit = Edit { base, changes };
             let mut candidate = workspace.clone();
             let from_disk = candidate.latest() || candidate.disk_pending;
-            if candidate.pool {
-                Arc::make_mut(&mut candidate.tracked).extend(edit.changes.keys().cloned());
-            }
             candidate.apply(&edit)?;
             candidate.disk_pending = from_disk;
             self.publish(
@@ -900,7 +898,13 @@ fn answer(work: std::result::Result<Result<Value>, tokio::task::JoinError>) -> R
 fn token() -> Result<String> {
     let mut random = [0u8; 24];
     getrandom::fill(&mut random).map_err(|e| anyhow!("{e}"))?;
-    Ok(random.iter().map(|b| format!("{b:02x}")).collect())
+    const HEX: &[u8] = b"0123456789abcdef";
+    let mut token = String::with_capacity(random.len() * 2);
+    for byte in random {
+        token.push(char::from(HEX[usize::from(byte >> 4)]));
+        token.push(char::from(HEX[usize::from(byte & 15)]));
+    }
+    Ok(token)
 }
 
 async fn document(app: &App, query: Option<&str>) -> Html<Bytes> {
@@ -1346,372 +1350,5 @@ pub fn serve(project: Project, storage: Storage) -> Result<()> {
             preview(Router::new()).layer(Extension(Arc::clone(&app))),
             Some(app),
         ))
-    })
-}
-
-// Ports separate origins, but Chrome can keep the same renderer for all
-// loopback ports. Periodically change the site at a new workspace boundary.
-// Each workspace keeps its own advertised host and exact Host/Origin checks.
-fn pool_host(port: u16) -> String {
-    static SEQUENCE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let index = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let host = if (index / 6).is_multiple_of(2) {
-        "127.0.0.1"
-    } else {
-        "localhost"
-    };
-    format!("{host}:{port}")
-}
-
-struct Reservation {
-    id: String,
-    secret: String,
-    app: Shared,
-}
-
-struct Pool {
-    next: Mutex<Option<Reservation>>,
-    db: Database,
-    bearer: String,
-    template: Project,
-    payload: Arc<Template>,
-    router: Router,
-    sessions: Mutex<BTreeMap<String, (Shared, tokio::sync::OwnedSemaphorePermit)>>,
-    slots: Arc<tokio::sync::Semaphore>,
-}
-
-async fn create(
-    State(pool): State<Arc<Pool>>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Result<Json<Value>, StatusCode> {
-    if !authorized(&headers, &pool.bearer) {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
-    let unavailable = StatusCode::SERVICE_UNAVAILABLE;
-    let permit = pool.acquire()?;
-    #[derive(Deserialize, Default)]
-    struct Create {
-        id: Option<String>,
-        files: Option<Vec<String>>,
-        editing: Option<bool>,
-    }
-    let request: Create = if body.is_empty() {
-        Create::default()
-    } else {
-        serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?
-    };
-    // Materializing source is independent of starting a development server.
-    let editing = request.editing.unwrap_or(false);
-    if !editing && request.id.is_none() {
-        let spare = pool.next.lock().map_err(|_| unavailable)?.take();
-        if let Some(next) = spare {
-            // This origin already has a listener. A cancelled checkout or
-            // invalid path must close it without handing its state to a retry.
-            let mut guard = Opening(Some((&next.app, &pool)));
-            let directory = expose(&next.app, request.files).await?;
-            guard.0 = None;
-            drop(guard);
-            return pool.assign(next, permit, directory);
-        }
-    }
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .map_err(|_| unavailable)?;
-    let host = pool_host(listener.local_addr().map_err(|_| unavailable)?.port());
-    let secret = token().map_err(|_| unavailable)?;
-    let resume = request.id.is_some();
-    let id = match request.id {
-        Some(name)
-            if !name.is_empty()
-                && name.len() <= 96
-                && name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)) =>
-        {
-            name
-        }
-        Some(_) => return Err(StatusCode::BAD_REQUEST),
-        None => token().map_err(|_| unavailable)?,
-    };
-    let db = Arc::clone(&pool.db);
-    let mut project = pool.template.clone();
-    project.host = Some(host.clone());
-    let key = id.clone();
-    let open = move || -> Result<Workspace> {
-        let mut w = Workspace::new(
-            project,
-            db,
-            key,
-            if resume {
-                Session::Reopen
-            } else {
-                Session::New
-            },
-        )?;
-        if editing {
-            w.project.start_editing()?;
-        }
-        Ok(w)
-    };
-    let workspace = if resume || editing {
-        tokio::task::spawn_blocking(open)
-            .await
-            .map_err(|_| unavailable)?
-    } else {
-        open()
-    }
-    .map_err(|e| {
-        eprintln!("workspace: {e}");
-        unavailable
-    })?;
-    let app = App::new(
-        workspace,
-        host.to_owned(),
-        &secret,
-        Some(Arc::clone(&pool.payload)),
-        None,
-    )
-    .map_err(|_| unavailable)?;
-    let directory = expose(&app, request.files).await?;
-    pool.serve(app.clone(), listener);
-    pool.assign(Reservation { id, secret, app }, permit, directory)
-}
-
-struct Opening<'a>(Option<(&'a App, &'a Pool)>);
-
-impl Drop for Opening<'_> {
-    fn drop(&mut self) {
-        if let Some((app, pool)) = self.0 {
-            app.closed.send_replace(true);
-            // Allow the next origin to warm, without displacing another
-            // workspace's active inspection on a failed file request.
-            if pool
-                .sessions
-                .lock()
-                .is_ok_and(|sessions| sessions.is_empty())
-            {
-                #[cfg(unix)]
-                crate::inspector::rearm();
-            }
-        }
-    }
-}
-
-async fn expose(app: &Shared, files: Option<Vec<String>>) -> Result<Value, StatusCode> {
-    let Some(paths) = files else {
-        return Ok(Value::Null);
-    };
-    let handle = Arc::clone(app);
-    let mut value = tokio::task::spawn_blocking(move || handle.files(&paths))
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-        .map_err(|_| StatusCode::BAD_REQUEST)?;
-    Ok(value["directory"].take())
-}
-
-impl Pool {
-    fn acquire(&self) -> Result<tokio::sync::OwnedSemaphorePermit, StatusCode> {
-        if crate::limits::pressure() {
-            return Err(StatusCode::SERVICE_UNAVAILABLE);
-        }
-        Arc::clone(&self.slots)
-            .try_acquire_owned()
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
-    }
-
-    fn assign(
-        &self,
-        reservation: Reservation,
-        permit: tokio::sync::OwnedSemaphorePermit,
-        directory: Value,
-    ) -> Result<Json<Value>, StatusCode> {
-        let Reservation { id, secret, app } = reservation;
-        let credentials = json!({"id":id,"directory":directory,"url":format!("http://{}/",app.host),"token":secret,"previewUrl":app.preview_url(),"agentToken":app.agent_token,"sourceToken":app.source_token});
-        let mut sessions = self
-            .sessions
-            .lock()
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        if sessions.contains_key(&id) {
-            app.closed.send_replace(true);
-            return Err(StatusCode::CONFLICT);
-        }
-        // Do not wait for the first Vite save to open the shared journal.
-        // Unassigned pools and native read-only workspaces remain lazy.
-        if self.payload.initial.vite {
-            store::warm(&self.db);
-        }
-        sessions.insert(id, (app, permit));
-        Ok(Json(credentials))
-    }
-
-    // Mount one unclaimed template at its final origin. Hand it off exactly
-    // once. Never hand a used DOM, storage or credentials to another editor.
-    #[cfg(unix)]
-    fn reserve(&self) -> Result<()> {
-        if !crate::inspector::enabled() || crate::limits::pressure() {
-            return Ok(());
-        }
-        let mut next = self.next.lock().map_err(|_| anyhow!("pool unavailable"))?;
-        if next.is_some() {
-            return Ok(());
-        }
-        *next = Some(self.anonymous()?);
-        Ok(())
-    }
-
-    fn anonymous(&self) -> Result<Reservation> {
-        let socket = std::net::TcpListener::bind("127.0.0.1:0")?;
-        socket.set_nonblocking(true)?;
-        let host = pool_host(socket.local_addr()?.port());
-        let listener = tokio::net::TcpListener::from_std(socket)?;
-        let (secret, id) = (token()?, token()?);
-        let mut project = self.template.clone();
-        project.host = Some(host.clone());
-        let workspace = Workspace::new(project, Arc::clone(&self.db), id.clone(), Session::New)?;
-        let app = App::new(
-            workspace,
-            host,
-            &secret,
-            Some(Arc::clone(&self.payload)),
-            None,
-        )?;
-        #[cfg(unix)]
-        if crate::inspector::enabled() {
-            crate::inspector::rearm();
-        }
-        self.serve(Arc::clone(&app), listener);
-        Ok(Reservation { id, secret, app })
-    }
-
-    fn serve(&self, app: Shared, listener: tokio::net::TcpListener) {
-        if app.latest.borrow().as_ref().is_some_and(|f| f.vite) {
-            vite::Idle::monitor(&app);
-        }
-        app.prime();
-        // Layer the workspace handle around the single shared route table.
-        let service = Extension(Arc::clone(&app)).layer(self.router.clone());
-        let router = axum::ServiceExt::<axum::extract::Request>::into_make_service(service);
-        tokio::spawn(async move {
-            if let Err(err) = axum::serve(listener.tap_io(preview_socket), router)
-                .with_graceful_shutdown(async move {
-                    app.shutdown().await;
-                })
-                .await
-            {
-                eprintln!("workspace: {err}");
-            }
-        });
-    }
-}
-
-async fn remove(
-    State(pool): State<Arc<Pool>>,
-    Path(id): Path<String>,
-    headers: HeaderMap,
-) -> StatusCode {
-    if !authorized(&headers, &pool.bearer) {
-        return StatusCode::UNAUTHORIZED;
-    }
-    let (app, _permit) = {
-        let Ok(mut sessions) = pool.sessions.lock() else {
-            return StatusCode::INTERNAL_SERVER_ERROR;
-        };
-        let Some(session) = sessions.remove(&id) else {
-            return StatusCode::NOT_FOUND;
-        };
-        session
-    };
-    app.closed.send_replace(true);
-    #[cfg(unix)]
-    if pool.sessions.lock().is_ok_and(|s| s.is_empty())
-        && let Err(error) = pool.reserve()
-    {
-        eprintln!("inspector reservation: {error}");
-    }
-    if app
-        .latest
-        .send_replace(None)
-        .is_some_and(|f| f.dev_port.is_some())
-    {
-        let _ = tokio::task::spawn_blocking(move || {
-            if let Ok(mut workspace) = app.project.lock() {
-                workspace.project.return_worker();
-            }
-        })
-        .await;
-    }
-    StatusCode::NO_CONTENT
-}
-
-pub enum Start {
-    Pool,
-    Workspace,
-}
-
-pub fn pool(template: Project, start: Start) -> Result<()> {
-    let mut profile = crate::profile::Startup::start();
-    #[cfg(feature = "bench-nfs")]
-    crate::nfs::report("cache");
-    let frame = template
-        .frame
-        .as_ref()
-        .ok_or_else(|| anyhow!("missing cached page"))?;
-    let index = template
-        .cache_digest
-        .as_ref()
-        .and_then(|digest| downloads::version_modules(frame.site.as_deref()?, digest));
-    let digest = index.as_ref().and(template.cache_digest.as_ref());
-    let payload = Arc::new(Template {
-        index,
-        digest: template.cache_digest,
-        document: initial_document(frame, digest)
-            .unwrap_or_else(|| Bytes::from_static(HTML.as_bytes())),
-        // The inline viewer already has this data. Serialize the fallback
-        // only when a browser actually asks for it.
-        wire: Default::default(),
-        initial: Arc::clone(frame),
-        script: std::sync::OnceLock::new(),
-        files: Default::default(),
-    });
-    listen(|_, token, credentials| {
-        let pool = Arc::new(Pool {
-            next: Mutex::default(),
-            db: store::open(&template, Storage::Pool)?,
-            bearer: format!("Bearer {token}"),
-            template,
-            payload,
-            router: preview(Router::new()),
-            sessions: Mutex::default(),
-            slots: Arc::new(tokio::sync::Semaphore::new(crate::limits::workspaces())),
-        });
-        match start {
-            Start::Workspace => {
-                let permit = pool
-                    .acquire()
-                    .map_err(|_| anyhow!("workspace unavailable"))?;
-                let first = pool.anonymous()?;
-                // Open the journal while the first page loads. A concurrent save
-                // joins the same OnceCell and still waits for its FULL commit.
-                store::warm(&pool.db);
-                credentials["workspace"] = pool
-                    .assign(first, permit, Value::Null)
-                    .map_err(|_| anyhow!("cannot register workspace"))?
-                    .0;
-            }
-            Start::Pool =>
-            {
-                #[cfg(unix)]
-                if let Err(error) = pool.reserve() {
-                    eprintln!("inspector reservation: {error}");
-                }
-            }
-        }
-        let router = Router::new()
-            .route("/v2/workspaces", post(create))
-            .route("/v2/workspaces/{id}", delete(remove))
-            .with_state(pool);
-        profile.mark("pool-ready");
-        Ok((router, None))
     })
 }

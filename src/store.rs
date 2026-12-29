@@ -1,4 +1,5 @@
 // One journal per pool. Workspace creation needs no private file tree.
+mod group;
 use crate::project::Project;
 use anyhow::{Context, Result, ensure};
 use livepage_rs::{Change, Draft, Edit, valid_name};
@@ -16,6 +17,7 @@ pub(crate) type Files = BTreeMap<String, Option<Arc<String>>>;
 pub type Database = Arc<Journal>;
 #[derive(Default)]
 pub struct Journal {
+    group: group::Queue,
     path: PathBuf,
     pool: bool,
     warming: std::sync::atomic::AtomicBool,
@@ -160,13 +162,13 @@ fn connect(
         CREATE TABLE IF NOT EXISTS notes(id TEXT,rev INTEGER,body TEXT);
         ")?;
     timing.mark("journal-open");
+    if pool && matches!(access, FirstAccess::Open) {
+        drop(tx.prepare_cached(APPEND)?);
+    }
     initialize(&tx)?;
     timing.mark("journal-first-write");
     tx.commit()?;
     timing.mark("journal-first-sync");
-    if pool {
-        drop(db.prepare_cached(APPEND)?);
-    }
     Ok(Mutex::new(db))
 }
 
@@ -321,15 +323,16 @@ fn edit(base: u64, files: Files) -> Edit {
     }
 }
 
+fn source_path(name: &str) -> bool {
+    valid_name(name)
+        && !name.ends_with(".d.ts")
+        && !name
+            .split('/')
+            .any(|p| matches!(p, "node_modules" | "dist" | "public" | "target"))
+}
+
 fn read(root: &Path, name: &str) -> Result<Option<Arc<String>>> {
-    ensure!(
-        valid_name(name)
-            && !name.ends_with(".d.ts")
-            && !name
-                .split('/')
-                .any(|p| matches!(p, "node_modules" | "dist" | "public" | "target")),
-        "invalid source path {name}"
-    );
+    ensure!(source_path(name), "invalid source path {name}");
     let mut path = root.to_owned();
     for part in name.split('/') {
         path.push(part);
@@ -534,17 +537,18 @@ impl Workspace {
             .collect()
     }
 
+    pub(crate) fn editable(&self, name: &str) -> bool {
+        source_path(name)
+            && !crate::inputs::project_file(name)
+            && (!self.project.graph.entry.starts_with("src/")
+                || name.starts_with("src/")
+                || name.starts_with("tasks/") && crate::assets::document(name))
+    }
+
     pub fn apply(&mut self, edit: &Edit) -> Result<()> {
         let original = &self.project.graph.draft;
         for name in edit.changes.keys() {
-            ensure!(
-                valid_name(name)
-                    && !crate::inputs::project_file(name)
-                    && (!self.project.graph.entry.starts_with("src/")
-                        || name.starts_with("src/")
-                        || name.starts_with("tasks/") && crate::assets::document(name)),
-                "invalid source path {name}"
-            );
+            ensure!(self.editable(name), "invalid source path {name}");
         }
         let before: Files = edit
             .changes
@@ -571,6 +575,12 @@ impl Workspace {
 
     pub fn restore(&self, revision: u64) -> Result<Edit> {
         let mut changes = self.prior.clone();
+        let draft = &self.project.graph.draft;
+        // Discarding a draft only needs the before-images already in memory.
+        // A no-op discard must not create an otherwise unused pool journal.
+        if revision == self.saved {
+            return Ok(edit(draft.revision, changes));
+        }
         let db = lock(&self.db)?;
         if revision != 0 {
             ensure!(
@@ -580,16 +590,24 @@ impl Workspace {
             );
         }
         if self.pool {
-            let old = overlay(&db, &self.id, revision, &self.project.graph.draft)?;
-            for key in overlay(&db, &self.id, self.saved, &self.project.graph.draft)?.keys() {
-                let value = old.get(key).cloned().unwrap_or_else(|| {
-                    self.project
-                        .graph
-                        .draft
-                        .template_text(key)
-                        .map(|s| Arc::new(s.to_owned()))
-                });
-                changes.insert(key.clone(), value);
+            // Only paths touched since the checkpoint need undoing. Reading
+            // the full current overlay again would also invalidate unrelated
+            // modules and revisit their mirrors on disk.
+            let mut paths = BTreeSet::new();
+            let mut stmt =
+                db.prepare("SELECT patch FROM versions WHERE id=? AND rev>? AND rev<=?")?;
+            for row in stmt.query_map(params![self.id, revision, self.saved], |r| {
+                r.get::<_, String>(0)
+            })? {
+                let patch = serde_json::from_str::<BTreeMap<String, serde::de::IgnoredAny>>(&row?)?;
+                paths.extend(patch.into_keys());
+            }
+            let mut old = overlay(&db, &self.id, revision, draft)?;
+            for key in paths {
+                let value = old
+                    .remove(&key)
+                    .unwrap_or_else(|| draft.template_text(&key).map(|s| Arc::new(s.to_owned())));
+                changes.insert(key, value);
             }
         } else {
             let mut stmt =
@@ -598,7 +616,7 @@ impl Workspace {
                 changes.extend(serde_json::from_str::<Files>(&row?)?);
             }
         }
-        Ok(edit(self.project.graph.draft.revision, changes))
+        Ok(edit(draft.revision, changes))
     }
 
     // A syntactically broken, as-yet unimported module must not be persisted
@@ -725,6 +743,9 @@ impl Workspace {
             if let Some((dir, before, after)) = &mirror {
                 write(dir, before, after, Staged::new())?;
             }
+            if self.pool {
+                return group::save(&self.db, &self.id, self.saved, revision, patch);
+            }
             transaction(&self.db, |tx| {
                 ensure!(
                     tx.prepare_cached(APPEND)?
@@ -774,6 +795,38 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pool_restore_only_touches_paths_changed_after_the_checkpoint() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        fs::write(root.join("index.html"), "ok")?;
+        let mut project = Project::open(root.clone(), "index.html".into())?;
+        project.graph.freeze()?;
+        let db = Arc::new(Journal {
+            path: root.join("pool.sqlite"),
+            pool: true,
+            ..Default::default()
+        });
+        let mut w = Workspace::new(project, db, "one".into(), Session::New)?;
+        assert!(w.restore(0)?.changes.is_empty());
+        assert!(w.db.connection.get().is_none());
+        for (base, name) in [(0, "first.ts"), (1, "second.ts")] {
+            w.apply(&edit(
+                base,
+                Files::from([(name.into(), Some(Arc::new("export {}".into())))]),
+            ))?;
+            w.render_checked()?;
+            w.save(Origin::Agent)?;
+        }
+        assert!(w.restore(2)?.changes.is_empty());
+        let undo = w.restore(1)?;
+        assert_eq!(undo.changes.len(), 1);
+        assert!(matches!(undo.changes.get("second.ts"), Some(None)));
+        assert_eq!(w.restore(0)?.changes.len(), 2);
+        assert!(w.restore(3).is_err());
+        Ok(())
+    }
+
     #[test]
     fn pool_defaults_to_full_sync() -> Result<()> {
         let dir = tempfile::tempdir()?;

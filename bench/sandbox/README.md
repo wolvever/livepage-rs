@@ -56,3 +56,55 @@ Except for `pool`, each sample starts a new service with an empty journal and re
 - The driver writes and syncs the file. It records write acknowledgement, visible text and the time to complete all checks. LivePage also has to report the saved revision. The 20 samples for each operation cover static text, local logic, calls to an imported helper and 20 pairs removing and adding the import. A 65 ms pause separates edits.
 - The browser and server stay up for production exports. Each of the 20 first LivePage exports uses the same immutable preview input, a fresh CLI process, empty release directory and new ZIP path. The next 20 processes reuse the last release and destination. The `prebuilt` run requires a separately prepared input containing production output. Record its preparation time separately. It measures first export only. All production tests start from the original application. The comparison uses 20 stock Vite builds followed by an uncompressed ZIP in Python. The driver also records time to the Vite directory alone. Every archive gets an entry and CRC check outside the timed interval.
 - Times are milliseconds. Compute p95 by sorting and taking sample `ceil(n*0.95)`, counting from one. Use a range for three starts. `cpuMs` is the change in cgroup CPU time for the operation. `totalMiB` samples cgroup memory including file cache. `anonMiB` samples anonymous memory. Both include the browser, service, runner and other activity in the same cgroup. Samples are taken before, after and every 25 ms during the operation. Short peaks can be missed and concurrent work can distort the results.
+
+## Scale a shared pool
+
+Use an installed, disposable React or Vue checkout with a deterministic fixture as above.
+The fixture must change one visible text node and return its exact rendered text.
+Use a separate directory for the results. Give the service enough file descriptors
+and workspace slots for the largest pool. Use the same app, cache, Chrome version
+and machine for both release binaries. Run from the repository root.
+
+```sh
+livepage cache ./app --build --json
+# Use the returned path for prepared.lp. Pass absolute paths for both executables.
+node bench/sandbox/scale.mjs fixture.mjs app "$BEFORE" prepared.lp > before.jsonl
+node bench/sandbox/scale.mjs fixture.mjs app "$AFTER" prepared.lp > after.jsonl
+# Optional final arguments select pool sizes.
+node bench/sandbox/scale.mjs fixture.mjs app "$AFTER" prepared.lp 10 100 > small.jsonl
+```
+
+Each size gets a new service and journal. The default sizes are 1, 10, 100 and 1,000.
+Chrome starts on demand so the idle sample covers the service alone. The driver
+opens up to 16 workspaces at once, checks preview status, downloads verified ZIPs,
+then saves a different edit to every workspace. It measures repeated saves at
+fixed concurrency with one writer per active workspace. At 1,000 workspaces the
+driver doubles concurrency from 1 to 128. It then launches one Chrome instance,
+checks one active page, measures 20 repeated inspections and 20 save-to-visible
+edits, and closes all workspaces. Set `SAMPLES=100` to repeat the two warm
+Chrome phases 100 times each. The first and last workspace must reopen with
+the correct revision and SHA-256 of the entire source file. Use results only after
+the driver exits successfully.
+
+Each JSON line describes a phase. For timed phases, `times` holds successful
+wall times in ms, `count` counts successes, `ms` is total elapsed wall time and
+`cpuMs` is service-tree CPU time. The repeated save test records HTTP 503 times
+in `busy` without retrying. All other phases require success. Include rejected
+requests in the elapsed time and CPU cost, and exclude them from successful
+latency percentiles and completion counts.
+The driver includes the local HTTP round trip in latency. ZIP timing includes
+reading and hashing the entire response. CPU excludes the Node driver. A null
+CPU sample means a closing process tree could not be compared. Memory is sampled
+at phase boundaries, using physical footprint on macOS and summed RSS on Linux.
+For multiple runs, pool individual times for nearest-rank p95, divide total
+operations by total phase seconds for throughput, and use median memory samples.
+See [the paired samples](scale.jsonl) and [results](../../PERF.md).
+
+Run `node bench/sandbox/scale-report.mjs` for the checked-in samples. Pass one
+or more JSONL files from the **same version** to pool your own runs. For a
+side-by-side report, add a separate `variant` field to each version's rows.
+Treat timing columns from fewer than 20 samples as individual observations.
+
+For the [separate warm Chrome check](scale-chrome.jsonl), use `SAMPLES=100`
+with size `1000`, keep the `inspect` and `visibleSave` rows from each binary, then
+run `node bench/sandbox/scale-report.mjs bench/sandbox/scale-chrome.jsonl`.

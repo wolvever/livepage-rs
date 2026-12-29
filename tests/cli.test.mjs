@@ -468,6 +468,16 @@ test('template creates private source with shared packages and rejects a used de
   assert.match(fail(dir,'dev','--template',app,blank,'-d'),/exist|unused/);
 });
 
+test('a failed template checkout removes only the partial project',async t=>{
+  const {app,blank,dir}=await setup(t);
+  await writeFile(join(app,'index.html'),'Starter');
+  await symlink('index.html',join(app,'copy.html'));
+  await rm(blank,{recursive:true});
+  assert.match(fail(dir,'dev','--template',app,blank,'-d'),/unsupported template entry/);
+  await assert.rejects(stat(blank),{code:'ENOENT'});
+  assert.equal(await readFile(join(app,'index.html'),'utf8'),'Starter');
+});
+
 test('lint --changed narrows a clean run and resets after rule changes',async t=>{
   const {app}=await setup(t);
   const bin=join(app,'node_modules/miaoda-react-devkit/node_modules/.bin');

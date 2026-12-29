@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     io::{Cursor, Write},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock, Weak},
 };
 use tokio::sync::{Semaphore, SemaphorePermit};
 use zip::{ZipWriter, write::SimpleFileOptions};
@@ -67,36 +67,54 @@ pub struct Release {
 
 #[derive(Default)]
 struct Archive {
-    exported: Mutex<bool>,
+    in_flight: Mutex<Option<Weak<Vec<u8>>>>,
     bytes: OnceLock<(Bytes, SemaphorePermit<'static>)>,
 }
 
+// A live HTTP body owns the allocation even when it is too large to cache.
+struct Transfer(Arc<Vec<u8>>);
+
+impl AsRef<[u8]> for Transfer {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
 impl Archive {
+    fn cached(&self) -> Option<Bytes> {
+        self.bytes.get().map(|(bytes, _)| bytes.clone())
+    }
+
     fn get_or_build(&self, build: impl FnOnce() -> Result<Vec<u8>>) -> Result<Bytes> {
-        if let Some((bytes, _)) = self.bytes.get() {
-            return Ok(bytes.clone());
+        if let Some(bytes) = self.cached() {
+            return Ok(bytes);
         }
         // Requests for one revision can arrive together. Only serialize
         // its cache misses. Other releases and warm readers stay independent.
-        let mut exported = self
-            .exported
+        let mut in_flight = self
+            .in_flight
             .lock()
             .map_err(|_| anyhow::anyhow!("archive unavailable"))?;
-        if let Some((bytes, _)) = self.bytes.get() {
-            return Ok(bytes.clone());
+        if let Some(bytes) = self.cached() {
+            return Ok(bytes);
         }
-        let data = build()?;
-        // One-off builds leave no second copy of the output in memory. On
-        // repeat use, charge the allocation, including unused ZIP capacity.
-        if std::mem::replace(&mut *exported, true)
+        let data = match in_flight.as_ref().and_then(Weak::upgrade) {
+            Some(bytes) => bytes,
+            None => Arc::new(build()?),
+        };
+        let repeated = in_flight.replace(Arc::downgrade(&data)).is_some();
+        let size = data.capacity();
+        let bytes = Bytes::from_owner(Transfer(data));
+        // Charge only repeated, retained output, including spare capacity.
+        if repeated
             && !crate::limits::pressure()
-            && let Ok(size) = u32::try_from(data.capacity())
+            && let Ok(size) = u32::try_from(size)
             && let Ok(space) = ZIP_BUDGET.try_acquire_many(size)
         {
-            let (bytes, _) = self.bytes.get_or_init(|| (Bytes::from(data), space));
+            let (bytes, _) = self.bytes.get_or_init(|| (bytes, space));
             return Ok(bytes.clone());
         }
-        Ok(data.into())
+        Ok(bytes)
     }
 }
 
@@ -306,6 +324,12 @@ impl Release {
         Ok(())
     }
 
+    // Public assets are held by the shared checkout. Only charge additional
+    // output buffers to a speculative build, including spare capacity.
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.files.values().map(|asset| asset.data.capacity()).sum()
+    }
+
     pub fn files(&self) -> impl Iterator<Item = (&str, &str)> {
         self.entries()
             .map(|(name, file)| (name.as_str(), file.data.as_str()))
@@ -363,8 +387,7 @@ impl Release {
         mode: &str,
         only: Option<&str>,
     ) -> Result<Option<Self>> {
-        let conn = lock(db)?;
-        let manifest: Option<String> = conn
+        let manifest: Option<String> = lock(db)?
             .query_row(
                 "SELECT manifest FROM pins WHERE id=? AND rev=? AND mode=?",
                 params![id, rev, mode],
@@ -374,14 +397,31 @@ impl Release {
         let Some(manifest) = manifest else {
             return Ok(None);
         };
-        let mut files = BTreeMap::new();
-        let mut read = conn.prepare_cached("SELECT content FROM assets WHERE hash=?")?;
+        // A pin is immutable. Read each payload once per encoding, then
+        // release the shared journal before validating and decoding large files.
+        let mut paths = BTreeMap::<_, Vec<_>>::new();
         for (name, hash) in serde_json::from_str::<Index>(&manifest)? {
-            if only.is_some_and(|requested| name != requested) {
-                continue;
+            if only.is_none_or(|requested| name == requested) {
+                let binary = crate::assets::mime(&name).is_some();
+                paths.entry((hash, binary)).or_default().push(name);
             }
-            let data = read.query_row([&hash], |r| r.get(0))?;
+        }
+        let mut rows = Vec::with_capacity(paths.len());
+        {
+            let conn = lock(db)?;
+            let mut read = conn.prepare_cached("SELECT content FROM assets WHERE hash=?")?;
+            for ((hash, _), names) in paths {
+                let data = read.query_row([&hash], |r| r.get(0))?;
+                rows.push((names, hash, data));
+            }
+        }
+        let mut files = BTreeMap::new();
+        for (mut names, hash, data) in rows {
+            let Some(name) = names.pop() else { continue };
             let asset = Asset::restore(&name, hash, data)?;
+            for alias in names {
+                files.insert(alias, asset.clone());
+            }
             files.insert(name, asset);
         }
         Ok(Some(Self {
@@ -394,6 +434,22 @@ impl Release {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_budget_excludes_shared_public_files_and_counts_capacity() -> Result<()> {
+        let mut output = String::with_capacity(100_000);
+        output.push_str("generated");
+        let expected = output.capacity();
+        let mut release =
+            Release::site(&BTreeMap::from([("index.html".into(), Arc::new(output))]))?;
+        let public = Release::site(&BTreeMap::from([(
+            "large.js".into(),
+            Arc::new("a".repeat(2 << 20)),
+        )]))?;
+        release.add_public(&public);
+        assert_eq!(release.retained_bytes(), expected);
+        Ok(())
+    }
 
     #[test]
     fn public_files_reuse_decoded_lengths_without_replacing_generated_files() -> Result<()> {
@@ -437,6 +493,8 @@ mod tests {
         let mut release = Release::site(&BTreeMap::from([
             ("a.png".into(), Arc::new(STANDARD.encode("YWJj"))),
             ("a.txt".into(), Arc::new("abcd".into())),
+            ("b.txt".into(), Arc::new("abcd".into())),
+            ("b.png".into(), Arc::new(STANDARD.encode("YWJj"))),
         ]))?;
         let public = Release::site(&BTreeMap::from([
             ("z.txt".into(), Arc::new("YWJj".into())),
@@ -451,6 +509,9 @@ mod tests {
         let loaded = Release::pinned(&db, "w", 1, "client", None)?
             .ok_or_else(|| anyhow::anyhow!("missing pin"))?;
         assert_eq!(loaded.shared_files(), release.shared_files());
+        for (a, b) in [("a.txt", "b.txt"), ("a.png", "b.png")] {
+            assert!(Arc::ptr_eq(&loaded.files[a].data, &loaded.files[b].data));
+        }
         assert_eq!(loaded.manifest(), release.manifest());
         assert_eq!(loaded.archive()?, release.archive()?);
         loaded.pin(&db, "w", 1, "client")?;
@@ -467,6 +528,7 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let archive = Archive::default();
         let builds = AtomicUsize::new(0);
+        let downloaded = std::sync::Barrier::new(8);
         std::thread::scope(|scope| {
             for _ in 0..8 {
                 scope.spawn(|| {
@@ -476,11 +538,12 @@ mod tests {
                             Ok(vec![1, 2, 3])
                         })
                         .unwrap();
+                    downloaded.wait();
                     assert_eq!(bytes.as_ref(), &[1, 2, 3]);
                 });
             }
         });
-        assert_eq!(builds.load(Ordering::Relaxed), 2);
+        assert_eq!(builds.load(Ordering::Relaxed), 1);
     }
 
     #[test]
@@ -521,6 +584,19 @@ mod tests {
         let mut decoded = Vec::new();
         std::io::Read::read_to_end(&mut zip.by_name("media.png")?, &mut decoded)?;
         assert_eq!(decoded, data);
+        Ok(())
+    }
+
+    #[test]
+    fn overlapping_large_transfers_share_only_in_flight_bytes() -> Result<()> {
+        let archive = Archive::default();
+        let first = archive.get_or_build(|| Ok(vec![9; (4 << 20) + 1]))?;
+        let other = archive.get_or_build(|| anyhow::bail!("duplicate ZIP"))?;
+        assert_eq!(first.as_ptr(), other.as_ptr());
+        drop(first);
+        drop(other);
+        assert!(archive.bytes.get().is_none());
+        assert_eq!(archive.get_or_build(|| Ok(vec![42]))?.as_ref(), [42]);
         Ok(())
     }
 

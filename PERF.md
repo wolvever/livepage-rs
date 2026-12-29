@@ -1,5 +1,130 @@
 # LivePage preview performance
 
+## How far can a shared pool scale?
+
+On one eight-core M1 with **1,000 open workspaces**, the revised pool completed
+**3,495 durable saves/s at 32 concurrent writers**, up from 1,650. There were
+no HTTP 503 responses through 32 writers. **16 writers** delivered 91% of peak
+throughput and a lower p95 of 8.49 ms. Use this as a starting point for this
+machine. Smaller CPU quotas and slower disks need a separate measurement.
+
+Three paired runs compare `b99dbb2` → the [20 review rounds](bench/sandbox/review.md).
+Each run loaded one 12.68 MB production-ready Vite cache of the same private
+Miaoda Field Notes React app from the local T7. Each workspace had its own
+revision history. We changed the same text node to a different value in each
+workspace by replacing one 17,930-byte TSX file. SQLite used FULL sync. The
+browser checks used one Chrome instance and one active page. These results do
+not measure simultaneous browser tabs, component rewrites, or remote storage.
+
+### Pool size and edit latency
+
+Times are milliseconds. Creation uses an already listening service. The first
+save goes to each workspace once, with up to 16 writes in flight. Serial saves
+use one workspace after that first pass. The last column includes the save and
+a separate Chrome DOM check for the exact text. It follows the load test and
+does not overlap it.
+
+| Open workspaces | Create p95 | First durable save p95 | Serial save p95 | Save through visible text p95 |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 18.84 → 18.67† | 4.63 → 4.24† | 0.84 → 0.85 | 82.0 → 66.1 |
+| 10 | 3.31 → 2.27 | 8.50 → 6.00 | 0.72 → 0.76 | 66.8 → 65.4 |
+| 100 | 3.59 → 2.74 | 13.80 → 7.64 | 1.13 → 1.13 | 75.9 → 65.4 |
+| 1,000 | 2.03 → 1.70 | 16.15 → 9.51 | 1.60 → 1.08 | 64.8 → 74.1 |
+
+† Median of three observations. The first create includes Node's initial HTTP
+client setup. Each visible-edit cell has 60 samples per version.
+
+On the first save, CPU sampling found a compiled JavaScript search for the
+same binding in each workspace. Restricting reuse to verified matches on the
+immutable starting frame avoids repeat scans. With 1,000 workspaces, the first
+pass went from **3.170 to 0.217 CPU ms/save** and from 1,445 to 3,488 saves/s.
+The benefit depends on how often workspaces edit the same binding. New frames
+and different bindings still require verification.
+
+### Repeated writes with 1,000 workspaces
+
+Each writer updates a distinct workspace. The first writer starts immediately.
+Saves already queued during a sync can share the next transaction, up to 64
+per commit. A stale base fails only that write. A transaction failure rolls
+back the whole group. The service replies after commit. No timer delays an
+isolated save.
+
+| Writers | Committed/s | Successful p95 ms | CPU ms per successful save | HTTP 503 % |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 1,466 → 1,510 | 1.60 → 1.08 | 0.195 → 0.178 | 0.0 → 0.0 |
+| 2 | 1,549 → 1,671 | 6.27 → 5.62 | 0.223 → 0.201 | 0.0 → 0.0 |
+| 4 | 1,539 → 2,046 | 9.14 → 7.71 | 0.219 → 0.188 | 0.0 → 0.0 |
+| 8 | 1,601 → 2,604 | 10.25 → 8.24 | 0.220 → 0.191 | 0.0 → 0.0 |
+| 16 | 1,656 → 3,164 | 14.00 → 8.49 | 0.221 → 0.221 | 0.0 → 0.0 |
+| 32 | 1,650 → 3,495 | 27.69 → 11.96 | 0.221 → 0.228 | 0.0 → 0.0 |
+| 64 | 1,619 → 3,305 | 32.77 → 22.10 | 0.281 → 0.244 | 51.2 → 25.8 |
+| 128 | 1,576 → 2,978 | 54.26 → 43.92 | 0.263 → 0.258 | 63.4 → 38.0 |
+
+The default request limit here is 32 outstanding writes, four per worker. A
+request that arrives when all slots are taken returns HTTP 503. The driver never
+retries it. Counts are 768 attempts per row through 32 writers, 1,536 at 64,
+and 3,072 at 128. CPU per successful save includes time spent rejecting excess
+requests. At 32 writers, CPU per successful save rose about 3%.
+
+### Total process memory
+
+Median physical footprint in MiB at each phase boundary. Idle covers the service
+before any browser starts. The first-save phase follows status reads and ZIP
+downloads. Chrome starts on demand after repeated saves. The final sample is
+350 ms after closing every workspace. The process retains its shared cache.
+
+| Open workspaces | Idle | After first saves | After edits with Chrome | After close |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 55.4 → 55.3 | 104.3 → 71.8 | 284.5 → 250.9 | 284.5 → 72.5 |
+| 10 | 55.7 → 55.7 | 106.1 → 73.8 | 285.8 → 255.7 | 285.5 → 75.6 |
+| 100 | 56.7 → 56.8 | 116.8 → 84.8 | 299.7 → 267.2 | 299.5 → 88.5 |
+| 1,000 | 62.5 → 62.1 | 223.7 → 191.7 | 414.4 → 387.6 | 266.2 → 99.9 |
+
+The extra 999 idle workspaces added about 7 KiB each. Open HTTP connections,
+private edited files, the journal, and Chrome increase the working set. The
+memory figures include the service and its children. They exclude the driver
+and are not peak measurements. Closing the inspected workspace now wakes the
+browser worker immediately. This experiment disabled browser prewarming to
+separate idle and active memory.
+
+### Preview and ZIP limits
+
+- Across 12 starts per version, median time from process launch to the pool's
+  listening address was 23.2 → 21.5 ms. The first launch of the new executable
+  took **1,783 ms**. The data does not establish the cause. Median time from
+  requesting a fresh Chrome to reading the edited text was **630 → 638 ms**.
+  A ready pool does not mean Chrome has rendered a page.
+- Across 240 warm visible saves per version, p95 was 75.9 → 69.0 ms. Two
+  revised samples exceeded 100 ms. At 1,000 workspaces, p95 rose to 74.1 ms
+  and CPU rose from 10.3 to 11.1 ms per visible save. Repeated DOM reads at
+  this size had median 0.39 → 0.35 ms and p95 0.82 → 1.60 ms. Closing a
+  workspace took 5.24 → 5.75 ms p95.
+- With 1,000 workspaces, one cached ZIP download took 21.53 → 21.33 ms p95.
+  Four concurrent downloads took 75.10 → 69.62 ms p95 per ZIP. Sharing live
+  archive buffers cut CPU from 5.40 to 3.27 ms per ZIP and end-of-phase memory
+  from 129.7 to 97.0 MiB. This includes transfer and hash verification of
+  prepared output. It excludes compilation.
+
+### Longer Chrome check
+
+A [separate pair of runs](bench/sandbox/scale-chrome.jsonl) at 1,000 workspaces
+reversed the order and took 100 consecutive samples of each warm Chrome phase
+per binary. The revised service ran first. Save-to-DOM p95 was **51.0 → 41.9 ms**.
+All 100 revised samples were under 100 ms. The first 20 had a p95 of 66.9 ms.
+The next four groups of 20 each had a p95 below 2 ms. Repeated inspection p95
+rose again, from 0.48 to 1.26 ms. The shorter and longer runs show different
+edit results, so the data does not establish a consistent Chrome latency gain.
+These checks end at a matching DOM value. They do not measure a painted pixel.
+
+[Run the benchmark](bench/sandbox/README.md#scale-a-shared-pool) or run
+`node bench/sandbox/scale-report.mjs` on the [paired samples](bench/sandbox/scale.jsonl).
+The machine had 16 GiB RAM, macOS 26.5.1, Node 24.22.2 and Chrome 159.0.8154.113.
+Runs used separate journals, alternating which binary ran first in each pair.
+Latency uses nearest-rank p95 of pooled successes. Throughput divides successful
+requests by total phase wall time. CPU is user plus system time for the process
+tree. The driver checked identical ZIP hashes within a run, rendered text and
+revision numbers, and the full source hashes on reopen at both ends of each pool.
+
 ## Does previewing an app make the next build faster?
 
 **Only when production output is available.** In the real Miaoda sandbox, a ZIP requested as soon as Field Notes appeared took **3,319 ms p95** with a preview-only cache. The same request took **87 ms p95** with production files already in the cache. Preview code contains edit hooks and uses a different base URL. Exporting it as a deployment would be incorrect.

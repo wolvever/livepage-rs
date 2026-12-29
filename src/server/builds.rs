@@ -56,15 +56,19 @@ pub(super) fn schedule(app: &Shared, revision: u64) {
                     || !current(&app.status(), revision)
                     || !w.latest()
                     || w.saved != revision
+                    || w.project
+                        .frame
+                        .as_ref()
+                        .is_some_and(|frame| frame.build_ready())
                 {
                     return;
                 }
                 w.project.clone()
             };
             drop(app);
-            let Ok(_budget) = crate::limits::Framework::preload() else {
+            if crate::limits::pressure() {
                 return;
-            };
+            }
             if let Err(error) = project.prepare_build()
                 && std::env::var("LIVEPAGE_PROFILE").is_ok_and(|s| s == "1")
             {

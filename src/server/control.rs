@@ -99,6 +99,19 @@ async fn preview(Extension(app): Extension<Shared>, Json(input): Json<Value>) ->
     let Ok(q) = Preview::deserialize(&input) else {
         return bad("invalid preview parameters");
     };
+    // A pending read must not retain a deleted workspace for its full
+    // wait budget. Actions need their completion receipt even on close.
+    if app.template.is_some() && q.steps.is_none() {
+        tokio::select! {
+            biased;
+            () = app.shutdown() => return StatusCode::GONE.into_response(),
+            result = preview_open(Arc::clone(&app), input, q) => return result,
+        }
+    }
+    preview_open(app, input, q).await
+}
+
+async fn preview_open(app: Shared, input: Value, q: Preview) -> Response {
     let sandbox = q.sandbox == Some(true) || q.viewport.is_some() || q.reload == Some(true);
     if let Some([w, h]) = q.viewport
         && (w == 0 || h == 0 || w > 4096 || h > 4096 || w * h > 8_000_000)

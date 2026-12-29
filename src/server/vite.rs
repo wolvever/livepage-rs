@@ -85,6 +85,7 @@ pub(super) async fn fetch(
 // source revision and release alive. Never evict an attached HMR viewer.
 #[derive(Default)]
 pub(super) struct Idle {
+    monitoring: std::sync::atomic::AtomicBool,
     active: std::sync::atomic::AtomicBool,
     asleep: std::sync::atomic::AtomicBool,
 }
@@ -96,6 +97,11 @@ impl Idle {
     }
 
     pub(super) fn monitor(app: &Shared) {
+        // A prepared workspace has no Vite process to evict. Allocate
+        // its monitor only when a real dev server is first attached.
+        if app.idle.monitoring.swap(true, SeqCst) {
+            return;
+        }
         let mut frames = app.latest.subscribe();
         let weak = Arc::downgrade(app);
         tokio::spawn(async move {

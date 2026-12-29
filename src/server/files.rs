@@ -14,6 +14,21 @@ use tempfile::TempDir;
 type Paths = BTreeSet<PathBuf>;
 type Registry = Arc<Mutex<BTreeMap<PathBuf, Weak<App>>>>;
 
+// Remove the weak entry as the workspace closes. An empty directory may
+// receive no events, and a worker may keep the directory alive for longer.
+pub(super) struct Registration {
+    registry: Registry,
+    directory: Arc<TempDir>,
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        if let Ok(mut members) = self.registry.lock() {
+            members.remove(self.directory.path());
+        }
+    }
+}
+
 pub(super) struct Hub {
     registry: Registry,
     _watcher: RecommendedWatcher,
@@ -52,16 +67,12 @@ impl Hub {
             }
             for (dir, batch) in batches {
                 let target = {
-                    let Ok(mut registry) = members.lock() else {
+                    let Ok(registry) = members.lock() else {
                         return;
                     };
                     let Some(handle) = registry.get(&dir) else {
                         continue;
                     };
-                    if handle.strong_count() == 0 {
-                        registry.remove(&dir);
-                        continue;
-                    }
                     handle.clone()
                 };
                 runtime.spawn_blocking(move || {
@@ -83,12 +94,18 @@ impl Hub {
     }
 
     pub fn attach(&self, app: &Shared) -> Result<Arc<TempDir>> {
-        let dir = tempfile::tempdir_in(self.root.path())?;
+        let dir = Arc::new(tempfile::tempdir_in(self.root.path())?);
+        app.registration
+            .set(Registration {
+                registry: Arc::clone(&self.registry),
+                directory: Arc::clone(&dir),
+            })
+            .map_err(|_| anyhow!("checkout already registered"))?;
         self.registry
             .lock()
             .map_err(|_| anyhow!("watch registry unavailable"))?
             .insert(dir.path().to_path_buf(), Arc::downgrade(app));
-        Ok(Arc::new(dir))
+        Ok(dir)
     }
 }
 
@@ -297,7 +314,7 @@ fn watch(
         notify::recommended_watcher(move |result: notify::Result<notify::Event>| match result {
             Ok(mut event) if !event.kind.is_access() => {
                 // Do not wake the compiler for SQLite, session and temp files.
-                // Preserve directory removals to retire weak registry entries.
+                // Removals can include source files on either side of a rename.
                 if !event.kind.is_remove() {
                     event.paths.retain(|path| watch_input(path));
                 }
@@ -406,6 +423,31 @@ pub(super) fn read(path: &Path) -> Result<Source> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    #[test]
+    fn closing_a_checkout_retires_its_registration_without_any_file_event() -> Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let _guard = runtime.enter();
+        let root = tempfile::tempdir()?;
+        let dir = root.path().canonicalize()?;
+        std::fs::write(dir.join("index.html"), "App")?;
+        let project = super::super::Project::open(dir.clone(), "index.html".into())?;
+        let (workspace, error) = super::super::local(project, crate::store::Storage::Local, None)?;
+        let app = App::new(workspace, "127.0.0.1:1234".into(), "test", None, error)?;
+        let hub = Hub::new(&dir)?;
+        let dir = hub.attach(&app)?;
+        drop(app);
+        // A worker can still hold the directory open. The watcher cannot
+        // depend on the operating system sending a removal notification.
+        assert!(dir.path().exists());
+        assert!(
+            hub.registry
+                .lock()
+                .map_err(|_| anyhow!("registry"))?
+                .is_empty()
+        );
+        Ok(())
+    }
+
     #[test]
     fn watch_src_only_files_without_waking_for_session_data() {
         for file in [

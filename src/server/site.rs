@@ -1,6 +1,7 @@
 // Serve already-built files directly. No workspace, config execution or build step.
 use super::*;
 use anyhow::{Context, ensure};
+use axum::extract::State;
 use std::path::{Path as FsPath, PathBuf};
 
 fn read(root: &FsPath, name: &str, headers: &HeaderMap) -> Option<Response> {

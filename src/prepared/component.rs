@@ -331,12 +331,13 @@ impl Pending {
     pub fn patch(
         &mut self,
         tools: &crate::tools::Tools,
-        site: &Site,
+        page: binding::Page<'_>,
         draft: &Draft,
         rules: &livepage_rs::Rules,
         transforms: crate::inputs::Transforms,
         manifest: Option<&str>,
     ) -> Option<Site> {
+        let site = page.site;
         if transforms.scripts && !(transforms.prepared_react && self.prepared_react()) {
             return None;
         }
@@ -354,7 +355,7 @@ impl Pending {
                 if previous.as_str() == new && !site.contains_key(binding::SCRIPT) {
                     return Some(site.clone());
                 }
-                if let Some(page) = binding::patch(site, name, previous, &new) {
+                if let Some(page) = binding::patch(page, name, previous, &new) {
                     if !name.ends_with(".vue") {
                         self.label = draft.shared_text(name);
                     }
@@ -374,7 +375,7 @@ impl Pending {
         }
         if name.ends_with(".vue") {
             if self.boundary.is_none()
-                && let Some(page) = self.vue(site, draft, &new, rules)
+                && let Some(page) = self.vue(page, draft, &new, rules)
             {
                 return Some(page);
             }
@@ -582,11 +583,12 @@ return exports.default}}}};"#
     // access to component locals, refs or the Vue compiler at edit time.
     fn vue(
         &self,
-        site: &Site,
+        page: binding::Page<'_>,
         draft: &Draft,
         new: &str,
         rules: &livepage_rs::Rules,
     ) -> Option<Site> {
+        let site = page.site;
         let old = &self.old;
         let open = new.find("<script")?;
         let start = open + new[open..].find('>')? + 1;
@@ -606,7 +608,7 @@ return exports.default}}}};"#
             let (prefix, tail) = body.split_once("</script>")?;
             (prefix, format!("{}{tail}", &new[..open]))
         };
-        let (key, expr) = binding::leaf(site, &self.name, old, &rest)?;
+        let (key, expr) = binding::leaf(page, &self.name, old, &rest)?;
         if !parse(added)?.body.iter().all(|item| {
             matches!(item,
                 ModuleItem::ModuleDecl(ModuleDecl::Import(import)) if !import.specifiers.is_empty()
@@ -703,7 +705,10 @@ mod tests {
             let next = pending
                 .patch(
                     &tools,
-                    &site,
+                    super::binding::Page {
+                        site: &site,
+                        hits: None,
+                    },
                     &graph.draft,
                     &graph.rules,
                     Default::default(),
@@ -734,7 +739,10 @@ mod tests {
                 .unwrap()
                 .patch(
                     &tools,
-                    &site,
+                    super::binding::Page {
+                        site: &site,
+                        hits: None
+                    },
                     &graph.draft,
                     &graph.rules,
                     Default::default(),
