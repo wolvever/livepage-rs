@@ -1379,3 +1379,66 @@ test('dev --template uses the starter page only while source matches',async t=>{
   await writeFile(join(app,'src/main.ts'),'document.querySelector("h1").textContent="Updated"');
   assert.equal(start(mount).prepared,false);
 });
+
+test('only versioned assets of the prepared page are immutable across visits',async t=>{
+  const {app,file}=await fixture(t);
+  const {rpc}=await import('./http.mjs');
+  await writeFile(join(app,'src/main.css'),'h1{color:red}');
+  const ui=join(app,'src/components/ui');
+  await mkdir(ui,{recursive:true});
+  for(let n=0;n<16;n++)
+    await writeFile(join(ui,'item'+n+'.tsx'),'window.lazy=true;export const id='+n);
+  await writeFile(file,`import './main.css';
+    function createWebHistory(){return window.history}
+    window.router=createWebHistory();
+    window.loadItem=()=>import('./components/ui/item5');
+    document.querySelector('h1').textContent='Ready'`);
+  const pack=run(['cache',app,'--vite']);
+  const child=spawn(bin,['serve',app,'--pool','--cache',pack.path],{
+    env:{...env,LIVEPAGE_STORE:join(app,'..','db')},stdio:['ignore','pipe','inherit']
+  });
+  const done=once(child,'exit');
+  t.after(async()=>{child.kill();await done});
+  const admin=JSON.parse((await once(child.stdout,'data',{signal:AbortSignal.timeout(10000)}))[0]);
+  const w=await rpc(admin,'workspaces',{});
+  const shell=await (await fetch(w.previewUrl)).text();
+  const index=async()=>await (await fetch(w.url+'site/')).text();
+  const html=await index();
+  const assets=[...html.matchAll(/(?:href|src)="(\/site\/assets\/[^"]+\?lp=[a-f0-9]{64})"/g)].map(m=>m[1]);
+  assert.ok(assets.some(x=>x.includes('.js?lp=')),html.slice(0,350));
+  const css=assets.find(x=>x.includes('.css?lp='));
+  assert.ok(css&&shell.includes(css));
+  const policy=async path=>(await fetch(new URL(path,w.url))).headers.get('cache-control');
+  for(const path of assets){
+    assert.match(await policy(path),/private, max-age=\d+, immutable/);
+    assert.equal(await policy(path.split('?')[0]),'private, no-cache');
+    assert.equal(await policy(path+'bad'),'private, no-cache');
+  }
+  const browser=await chromium.launch({channel:'chrome'});
+  t.after(()=>browser.close());
+  const page=await browser.newPage();
+  // Same-origin editors must still open the viewer. Only its inner
+  // navigation to / should be handled by the application's history router.
+  await page.goto(w.url+'app.js');
+  await page.evaluate(url=>{
+    const frame=document.createElement('iframe');
+    frame.src=url;
+    document.body.replaceChildren(frame);
+  },w.previewUrl);
+  const h1=page.frameLocator('iframe').frameLocator('iframe[data-livepage]').locator('h1');
+  assert.equal(await h1.innerText({timeout:5000}),'Ready');
+  assert.equal(await h1.evaluate(el=>Boolean(el.ownerDocument.defaultView.lazy)),false);
+  assert.equal(await h1.evaluate(async el=>(await el.ownerDocument.defaultView.loadItem()).id),5);
+  assert.equal(await h1.evaluate(el=>el.ownerDocument.defaultView.lazy),true);
+  const res=await rpc(w,'editor/draft',{base:0,changes:{'src/main.css':'h1{color:blue}'}});
+  assert.equal(res.savedRevision,1,res.error);
+  await page.waitForFunction(()=>{
+    const app=document.querySelector('iframe').contentDocument.querySelector('iframe').contentDocument;
+    return app.querySelector('h1')&&app.defaultView.getComputedStyle(app.querySelector('h1')).color==='rgb(0, 0, 255)';
+  },null,{timeout:5000});
+  await page.goto(w.previewUrl);
+  const next=page.frameLocator('iframe[data-livepage]').locator('h1');
+  assert.equal(await next.innerText({timeout:5000}),'Ready');
+  assert.equal(await next.evaluate(el=>getComputedStyle(el).color),'rgb(0, 0, 255)');
+  assert.ok(!(await index()).includes(css));
+});

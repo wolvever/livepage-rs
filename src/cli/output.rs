@@ -91,6 +91,13 @@ pub(super) fn cache(
             quote(&root.to_string_lossy()),
             quote(path)
         );
+        if value["build"] == true {
+            println!(
+                "Export  livepage build {} --cache {} --zip ../site.zip",
+                quote(&root.to_string_lossy()),
+                quote(path)
+            );
+        }
     }
     Ok(true)
 }

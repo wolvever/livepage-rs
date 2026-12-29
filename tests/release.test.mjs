@@ -1,6 +1,8 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {execFileSync} from 'node:child_process';
+import {execFileSync,spawn} from 'node:child_process';
+import {once} from 'node:events';
+import {request,rpc} from './http.mjs';
 import {mkdtemp,mkdir,readdir,readFile,rm,symlink,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
@@ -63,4 +65,78 @@ test('prepared builds share production files across cache, explicit Vite and aut
   assert.throws(()=>build(['--cache',path]));
   assert.equal(build([],{}).changed,0);
   assert.equal(build(['--cache',path]).changed,0);
+});
+
+test('a production-ready cache exports its original release on a new host without a previous build',async t=>{
+  const root=await mkdtemp(join(tmpdir(),'lp-prebuilt-'));
+  t.after(()=>rm(root,{recursive:true,force:true,maxRetries:4}));
+  const app=join(root,'app');
+  await mkdir(app);
+  await symlink(resolve('node_modules'),join(app,'node_modules'),'junction');
+  await writeFile(join(app,'index.html'),'<script type="module" src="/main.ts"></script>');
+  await writeFile(join(app,'main.ts'),"document.title='Original'");
+  await writeFile(join(app,'package.json'),'{"type":"module","scripts":{"dev":"vite"}}');
+  await writeFile(join(app,'package-lock.json'),'{}');
+  const run=(args,env={})=>JSON.parse(execFileSync(bin,[...args,'--json'],{
+    env:{...process.env,...env},encoding:'utf8',stdio:'pipe'
+  }));
+  const initial=run(['cache',app,'--vite']);
+  const args=['cache',app,'--vite','--build'];
+  const prepared=run(args);
+  assert.equal(prepared.build,true);
+  assert.notEqual(initial.digest,prepared.digest);
+  const empty={PATH:'',LIVEPAGE_CACHE_DIR:join(root,'fresh')};
+  assert.equal(run(args,{PATH:''}).hit,true);
+  const imported=run(['cache',app,'--from',prepared.path],empty);
+  assert.equal(imported.build,true);
+  assert.equal(imported.digest,prepared.digest);
+  const pinned=['build',app,'--cache',prepared.path];
+  const zip=join(root,'site.zip');
+  assert.throws(()=>run(['build',app,'--cache',initial.path,'--zip',zip],empty));
+  run([...pinned,'--zip',zip],empty);
+  const bytes=await readFile(zip);
+  assert.ok(bytes.includes('Original'));
+  assert.ok(!bytes.includes('/site/'));
+  assert.throws(()=>run([...pinned,'--base','/docs/','--zip',zip],empty));
+  for(const flags of [[],['--vite']]){
+    assert.equal(run(['build',app,...flags,'--zip',zip],{PATH:''}).changed,0);
+  }
+  const dir=join(app,'.livepage/cache');
+  const child=spawn(bin,['serve',app,'--pool','--cache',dir],{
+    env:{...process.env,...empty,LIVEPAGE_BROWSER_WARM:'0',LIVEPAGE_STORE:join(root,'store')},
+    stdio:['ignore','pipe','inherit']});
+  try{
+    const admin=JSON.parse((await once(child.stdout,'data',{signal:AbortSignal.timeout(8000)}))[0]);
+    const workspace=await rpc(admin,'workspaces',{});
+    const response=await request(workspace,'build',{},{accept:'application/zip'});
+    assert.equal(response.status,200);
+    assert.deepEqual(Buffer.from(await response.arrayBuffer()),bytes);
+  }finally{
+    if(child.exitCode===null&&child.signalCode===null){
+      const stopped=once(child,'exit');
+      child.kill();
+      await stopped;
+    }
+  }
+  const cold=join(root,'cold.zip');
+  run(['build',app,'--cache',initial.path,'--zip',cold]);
+  assert.deepEqual(await readFile(cold),bytes);
+  const [original]=(await readdir(dir)).filter(name=>name.endsWith('.ref'));
+  await writeFile(join(app,'main.ts'),"document.title='Changed'");
+  assert.throws(()=>run(['build',app,'--vite','--zip',zip],{PATH:''}));
+  const changed=run(['cache',app,'--vite']);
+  const next=join(dir,(await readdir(dir)).find(name=>name.endsWith('.ref')&&name!==original));
+  // A valid pack for another checkout must not be accepted through a stale reference.
+  await writeFile(next,Buffer.from(prepared.digest,'hex'));
+  assert.throws(()=>run(['build',app,'--vite','--zip',zip],{PATH:''}));
+  assert.throws(()=>run(args,{PATH:''}));
+  await writeFile(next,Buffer.from(initial.digest,'hex'));
+  const repaired=run(args);
+  assert.notEqual(repaired.digest,changed.digest);
+  assert.equal(run(args,{PATH:''}).hit,true);
+  run(['build',app,'--cache',repaired.path,'--zip',cold],empty);
+  assert.ok((await readFile(cold)).includes('Changed'));
+  assert.equal(run([...pinned,'--zip',zip],empty).changed,0);
+  await writeFile(join(app,'package-lock.json'),'{"changed":true}');
+  assert.throws(()=>run([...pinned,'--zip',zip],empty));
 });

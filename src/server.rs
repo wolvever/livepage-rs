@@ -57,6 +57,7 @@ struct Status {
 
 type Probe = (Value, tokio::sync::oneshot::Sender<Value>);
 struct Template {
+    index: Option<Arc<String>>,
     digest: Option<[u8; 32]>,
     document: Bytes,
     wire: std::sync::OnceLock<Bytes>,
@@ -931,7 +932,7 @@ const TAGS: &str = r#"<script src="./vendor.js"></script><script src="./app.js">
 // Let Chrome fetch the emitted entry while it starts the preview iframe.
 // Only an existing same-origin Vite asset is eligible. The module executes
 // in the inner document and keeps its URL, import base and script order.
-fn entry_preload(site: &crate::project::Site) -> Option<String> {
+fn entry_preload(site: &crate::project::Site, digest: Option<&[u8; 32]>) -> Option<String> {
     let html = site.get("index.html")?;
     if html.len() > 64 * 1024
         || html.contains("integrity=")
@@ -950,8 +951,14 @@ fn entry_preload(site: &crate::project::Site) -> Option<String> {
     {
         return None;
     }
+    let query = |name: &str| {
+        digest
+            .map(|key| downloads::version(key, name))
+            .unwrap_or_default()
+    };
+    let version = query(path);
     let mut links = format!(
-        r#"<link rel="preload" as="script" crossorigin href="/site/{path}" fetchpriority="high">"#
+        r#"<link rel="preload" as="script" crossorigin href="/site/{path}{version}" fetchpriority="high">"#
     );
     // Start the critical Vite styles with the entry. Keep lazy route CSS
     // and links with media or integrity conditions in the application.
@@ -966,8 +973,9 @@ fn entry_preload(site: &crate::project::Site) -> Option<String> {
             && livepage_rs::valid_path(css)
             && site.contains_key(css)
         {
+            let version = query(css);
             links.push_str(&format!(
-                r#"<link rel="preload" as="style" crossorigin href="/site/{css}">"#
+                r#"<link rel="preload" as="style" crossorigin href="/site/{css}{version}">"#
             ));
         }
     }
@@ -1006,6 +1014,10 @@ fn script_markup_requires_external_loading() {
 }
 
 fn inline_document(frame: &Frame) -> Option<Bytes> {
+    initial_document(frame, None)
+}
+
+fn initial_document(frame: &Frame, digest: Option<&[u8; 32]>) -> Option<Bytes> {
     // Skip serialization when the code alone exceeds the inline budget.
     let code: usize = frame.view.modules.values().map(|m| m.code.len()).sum();
     let app = code + frame.css.len();
@@ -1042,7 +1054,7 @@ fn inline_document(frame: &Frame) -> Option<Bytes> {
             .site
             .as_deref()
             .filter(|_| frame.vite && frame.dev_port.is_none())
-            .and_then(entry_preload)
+            .and_then(|site| entry_preload(site, digest))
             .unwrap_or_default();
         format!(
             r#"{preload}<iframe data-livepage title="Page preview" fetchpriority="high" src="{src}" style="position:fixed;inset:0;border:0;height:100%;width:100%"></iframe>"#
@@ -1115,9 +1127,14 @@ fn preview(router: Router) -> Router {
                         return (StatusCode::SERVICE_UNAVAILABLE, error.to_string())
                             .into_response();
                     }
-                    // Only the inner preview requests the application at /. Keep
-                    // top-level and externally embedded viewers on the shell.
-                    if inner_route(&app, &headers) {
+                    // A same-origin editor also uses an iframe. Keep explicit
+                    // viewer URLs on the shell so they receive live edits.
+                    let viewer = uri.query().is_some_and(|query| {
+                        query.split('&').any(|field| {
+                            field.starts_with("preview=") || field.starts_with("paired=")
+                        })
+                    });
+                    if !viewer && inner_route(&app, &headers) {
                         return downloads::site_index(
                             Extension(app),
                             Uri::from_static("/site/"),
@@ -1604,9 +1621,16 @@ pub fn pool(template: Project, start: Start) -> Result<()> {
         .frame
         .as_ref()
         .ok_or_else(|| anyhow!("missing cached page"))?;
+    let index = template
+        .cache_digest
+        .as_ref()
+        .and_then(|digest| downloads::version_modules(frame.site.as_deref()?, digest));
+    let digest = index.as_ref().and(template.cache_digest.as_ref());
     let payload = Arc::new(Template {
+        index,
         digest: template.cache_digest,
-        document: inline_document(frame).unwrap_or_else(|| Bytes::from_static(HTML.as_bytes())),
+        document: initial_document(frame, digest)
+            .unwrap_or_else(|| Bytes::from_static(HTML.as_bytes())),
         // The inline viewer already has this data. Serialize the fallback
         // only when a browser actually asks for it.
         wire: Default::default(),

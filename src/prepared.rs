@@ -12,11 +12,6 @@ use std::path::Path;
 const LIMIT: u64 = 64 << 20;
 const SITE: &[u8] = b"LPS1";
 
-pub(crate) fn key(root: &Path, entry: &str, files: &Site) -> Option<blake3::Hash> {
-    let vite = fs::read(root.join("node_modules/vite/package.json")).ok()?;
-    key_with_vite(root, entry, files, &vite)
-}
-
 pub(crate) fn key_with_vite(
     root: &Path,
     entry: &str,
@@ -134,7 +129,7 @@ pub fn read(root: &Path, entry: &str, files: &Site) -> Option<Site> {
             }
             Project::cached_page(&starter, &starter.join(".livepage/cache"), entry, files)
         })
-        .map(|(_, site)| site)
+        .map(|page| page.site)
 }
 
 // Opt in by preparing the checkout. Never persist per-workspace edits or
@@ -147,7 +142,10 @@ pub fn production(
     let Ok(dir) = crate::cache::configured(&project.root) else {
         return build(checkout);
     };
-    let Some(id) = key(&project.root, &project.graph.entry, &checkout) else {
+    let Ok(vite) = fs::read(project.root.join("node_modules/vite/package.json")) else {
+        return build(checkout);
+    };
+    let Some(id) = key_with_vite(&project.root, &project.graph.entry, &checkout, &vite) else {
         return build(checkout);
     };
     let mut hash = blake3::Hasher::new();
@@ -165,6 +163,11 @@ pub fn production(
     hash.update(&digest).update(id.as_bytes());
     let id = hash.finalize();
     if let Some(site) = read_bytes(&dir, "vite-release", id) {
+        return Ok(site);
+    }
+    if project.cache_digest.is_none()
+        && let Some(site) = project.cached_production(&dir, digest, &checkout, &vite)
+    {
         return Ok(site);
     }
     let files = build(checkout)?;

@@ -29,6 +29,7 @@ const HELP: &str = "livepage dev [DIR...] [-d]    Watch and warm projects. -d ru
     --vite                    Use local Vite development and hot updates
     --project [-- BIN ARGS]   Run the dev script or a local frontend tool
   cache [DIR]                 Build or reuse .livepage/cache
+    --build                   Include production output in the Vite cache
     --deps DIR                Install or reuse locked npm or pnpm packages
     --outDir DIR              Store the cache elsewhere
     --from FILE               Import a Vite cache from a file, s3://, bos:// or stdin (-)
@@ -519,6 +520,11 @@ pub fn run(mut args: Vec<String>) -> Result<bool> {
             let layer = option(&mut args, "--layer")?;
             let entry = option(&mut args, "--entry")?;
             let refresh = flag(&mut args, "--refresh");
+            let build = flag(&mut args, "--build");
+            ensure!(
+                !build || import.is_none(),
+                "use --build with a Vite project, without --from"
+            );
             let vite = flag(&mut args, "--vite");
             let app = root(&args)?;
             let installed = if let Some(store) = deps {
@@ -553,13 +559,23 @@ pub fn run(mut args: Vec<String>) -> Result<bool> {
                     "use --from with a cache file"
                 );
                 Project::import_cache(app.clone(), &dir, &file)?
-            } else if vite || layer.is_some() || entry.is_none() && Project::auto_vite(&app) {
+            } else if build
+                || vite
+                || layer.is_some()
+                || entry.is_none() && Project::auto_vite(&app)
+            {
                 let project = if external.is_some() {
                     Project::discover(app.clone(), entry.clone())?
                 } else {
                     Project::prepare_checkout(app.clone(), entry.clone(), &dir, &usage)?
                 };
-                project.cache_checkout(&dir, usage, layer.as_deref().map(Path::new))?
+                use crate::project::CacheContents;
+                let contents = if build {
+                    CacheContents::WithBuild
+                } else {
+                    CacheContents::Preview
+                };
+                project.cache_checkout(&dir, usage, layer.as_deref().map(Path::new), contents)?
             } else {
                 Project::cache_native(app.clone(), entry.clone(), &dir, usage)?
             };
