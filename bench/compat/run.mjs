@@ -9,7 +9,7 @@ import {chromium,_electron} from 'playwright-core';
 import {preview} from 'vite';
 import {once} from 'node:events';
 import {createInterface} from 'node:readline';
-import {generate} from './generate.mjs';
+import {generate,secondEdit} from './generate.mjs';
 import {backend} from './backend.mjs';
 
 const exec=promisify(execFile);
@@ -26,6 +26,7 @@ const engines=(process.env.ENGINES||'stock,rust,optimized').split(',');
 
 const env={...process.env,LIVEPAGE_BROWSER_WARM:'0'};
 const timing=process.env.PERF==='1';
+const rebuild=process.env.REBUILD==='1';
 if(timing&&process.platform!=='darwin')throw Error('Physical memory sampling requires macOS');
 const meter=timing&&spawn('python3',['-B',join(deps,'sample.py')],{stdio:['pipe','pipe','inherit']});
 const samples=meter&&createInterface({input:meter.stdout});
@@ -75,10 +76,12 @@ async function visit(app,url,state,phase,edit,window,opened){
   page.setDefaultTimeout(5000);
   try{
     await page.goto(url,{waitUntil:'domcontentloaded',timeout:20000});
-    for(const revision of edit?[0,1]:[1]){
+    const target=phase==='reedit'||phase==='rebuild'?2:1;
+    for(const revision of edit?[target-1,target]:[target]){
       const start=performance.now();
-      if(revision&&edit)await edit(start);
-      const check=revision&&edit?'edit':phase;
+      const changing=edit&&revision===target;
+      if(changing)await edit(start);
+      const check=changing&&phase==='dev'?'edit':phase;
       await page.waitForFunction(([label,version])=>{
         const doc=document.querySelector('iframe[data-livepage]')?.contentDocument??document;
         const title=doc.querySelector('h1');
@@ -87,6 +90,8 @@ async function visit(app,url,state,phase,edit,window,opened){
           doc.querySelector('[data-version]')?.getAttribute('data-version')===String(version) &&
           doc.querySelector('button[data-run]:enabled');
       },[app.title,revision]).then(handle=>handle.dispose());
+      // Reopen revision 1 before editing it, without repeating its interactions.
+      if(phase==='reedit'&&!changing)continue;
       if(opened){
         if(check==='edit')state.editMs=elapsed(start);
         else state[phase+'Ms']=elapsed(opened.start);
@@ -122,7 +127,8 @@ async function visit(app,url,state,phase,edit,window,opened){
 async function run(app,engine,window){
   const root=await mkdtemp(join(tmpdir(),'lp-compat-'));
   const result={engine,dev:false,edit:false,build:false};
-  let server,local=false,metering=false;
+  if(rebuild)Object.assign(result,{reedit:false,rebuild:false});
+  let server,liveUrl,firstRevision,daemonPid,reeditStart,local=false,metering=false;
   // A timed-out shutdown can already have removed its session file.
   // A second stop would replace the original failure with "no preview".
   const stop=async()=>{
@@ -138,12 +144,12 @@ async function run(app,engine,window){
       await writeFile(path,content);
     }
     await symlink(join(deps,'node_modules'),join(root,'node_modules'),'dir');
-    const change=()=>writeFile(join(root,app.file),app.next);
+    const change=(source=app.next)=>writeFile(join(root,app.file),source);
     const stock=engine==='stock';
     const args=engine==='rust'?['--entry',app.entry]:['--vite'];
     let updated=false,confirmation;
-    const edit=async start=>{
-      await change();
+    const edit=async (start,source)=>{
+      await change(source);
       updated=true;
       // Pin the receipt to the written bytes. Start the CLI check in parallel
       // with Chrome and timestamp its completion before any interaction.
@@ -176,12 +182,14 @@ async function run(app,engine,window){
           }
         }catch(e){await context?.close();throw e}
         if(timing&&!cold)result.launchMs=elapsed(start);
+        if(!cold)liveUrl=url;
         const ready=async()=>{
           if(stock)return;
           const status=await cli(root,'preview');
           result.start=status.engine;
           if(timing&&!cold){
             if(!status.pid)throw Error('Missing LivePage process');
+            daemonPid=status.pid;
             await measure(String(status.pid));
           }
         };
@@ -200,6 +208,7 @@ async function run(app,engine,window){
       if(receipt?.error)throw receipt.error;
       const status=receipt?.status??await cli(root,'preview');
       result.end=status.engine;
+      firstRevision=status.revision;
       if(status.error)result.status=clean(status.error);
       if(result.edit&&(!status.revision||status.error||status.savedRevision!==status.revision)){
         result.edit=false;result.error='Edit did not persist';
@@ -212,15 +221,20 @@ async function run(app,engine,window){
       await stop();
       await change();
     }
-    try{
-      const outDir=join(root,'dist');
+    const outDir=join(root,'dist');
+    const production=async phase=>{
       const building=performance.now();
       if(stock)await exec(process.execPath,[join(root,'node_modules/vite/bin/vite.js'),'build','--logLevel','error'],{cwd:root,env,timeout:60000});
       else await cli(root,'build',...(!local?args:engine==='optimized'?['--vite']:[]),'--outDir',outDir);
-      if(timing)result.buildMs=elapsed(building);
+      if(timing||rebuild)result[phase+'Ms']=elapsed(building);
+      if(timing&&phase==='rebuild')result.reeditToExportMs=elapsed(reeditStart);
       server=await preview({...quiet,root,configFile:false,preview:host,build:{outDir}});
       const url=server.resolvedUrls.local[0];
-      await visit(app,url,result,'build');
+      await visit(app,url,result,phase);
+      return url;
+    };
+    try{
+      const url=await production('build');
       if(metering){Object.assign(result,await measure('end'));metering=false}
       if(window){
         result.desktop=false;
@@ -228,6 +242,44 @@ async function run(app,engine,window){
         catch(e){result.desktopError=clean(e)}
       }
     }catch(e){result.buildError=clean(e)}
+    // Preserve the original CPU and memory window, including stock's shutdown
+    // before build. Only start the second edit after the first output passed.
+    if(rebuild&&result.dev&&result.edit&&result.build&&!metering){
+      try{
+        await server.close();server=null;
+        await rm(outDir,{recursive:true});
+        if(timing){
+          await measure(stock?'start':'start '+daemonPid);
+          metering=true;
+        }
+        if(stock){
+          server=await stockServer(root);
+          liveUrl=server.url;
+        }
+        const next=secondEdit(app);
+        await visit(app,liveUrl,result,'reedit',start=>{
+          reeditStart=start;
+          return edit(start,next);
+        });
+        if(stock){
+          await server.close();server=null;
+        }else{
+          const {status,error}=await confirmation;
+          if(error||status.error||status.engine!==result.end||
+            !(status.revision>firstRevision)||status.savedRevision!==status.revision){
+            result.reedit=false;
+            throw error??Error(status.error||'Second edit changed engine or did not persist');
+          }
+        }
+        await production('rebuild');
+        if(metering){
+          const {cpuMs,peakMiB,chromeMiB,serverMiB}=await measure('end');
+          metering=false;
+          Object.assign(result,{rebuildCpuMs:cpuMs,rebuildPeakMiB:peakMiB,rebuildChromeMiB:chromeMiB});
+          if(!stock)result.rebuildServerMiB=serverMiB;
+        }
+      }catch(e){result.rebuildError=clean(e)}
+    }
     return result;
   }finally{
     if(metering)await measure('end');
@@ -270,6 +322,7 @@ async function consume(window){
       if(row.runs.some(r=>r.engine==='rust'&&(r.start!=='rust'||r.end!=='rust')||
           r.engine==='optimized'&&(r.start!=='vite'||r.end!=='vite')))process.exitCode=1;
       if(row.runs.some(r=>!r.dev||!r.edit||!r.build||r.cache===false||
+        (rebuild&&(!r.reedit||!r.rebuild))||
         (r.engine==='optimized'&&!r.prepared)||(window&&!r.desktop)))process.exitCode=1;
     }finally{await api.close()}
   }

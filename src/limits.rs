@@ -115,13 +115,14 @@ pub fn browser_budget(default: usize) -> u64 {
     configured("LIVEPAGE_BROWSER_MIB").unwrap_or(default) as u64
 }
 
+pub fn small_page(site: &crate::project::Site) -> bool {
+    site.len() <= 64 && site.values().map(|s| s.len()).sum::<usize>() <= 4 << 20
+}
+
 pub fn can_warm(site: &crate::project::Site) -> bool {
     // Large code-split apps can allocate more than a GiB on the first
     // dependency crawl. Only start them when a real edit requires Vite.
-    if !env::var("LIVEPAGE_VITE_WARM").is_ok_and(|v| v == "1")
-        || site.len() > 64
-        || site.values().map(|s| s.len()).sum::<usize>() > 4 << 20
-    {
+    if !env::var("LIVEPAGE_VITE_WARM").is_ok_and(|v| v == "1") || !small_page(site) {
         return false;
     }
     let browser = browser_budget(224);
@@ -142,10 +143,19 @@ impl Framework {
     }
 
     pub fn acquire() -> anyhow::Result<Self> {
+        Self::reserve(0)
+    }
+
+    // A speculative compiler must leave room for the actual editor.
+    pub fn preload() -> anyhow::Result<Self> {
+        Self::reserve(1)
+    }
+
+    fn reserve(spare: usize) -> anyhow::Result<Self> {
         let budget = Self::budget_mib();
         let limit = configured("LIVEPAGE_MAX_FRAMEWORKS").unwrap_or_else(|| workers().min(4));
         anyhow::ensure!(
-            !pressure() && available_mib() >= budget as u64,
+            !pressure() && available_mib() / budget as u64 > spare as u64,
             "insufficient memory for framework worker"
         );
         let reserve = if env::var("LIVEPAGE_BROWSER_WARM").is_ok_and(|v| v == "0") {
@@ -156,7 +166,7 @@ impl Framework {
         let slots = capacity(CAPACITY.load(Ordering::Acquire), reserve, budget as u64);
         FRAMEWORKS
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
-                (active < limit && (active as u64) < slots).then_some(active + 1)
+                (active + spare < limit && ((active + spare) as u64) < slots).then_some(active + 1)
             })
             .map_err(|_| {
                 anyhow::anyhow!("framework worker limit reached, stop an unused preview")

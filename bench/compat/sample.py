@@ -57,8 +57,9 @@ while True:
         exclude = int(op.split()[1])
     elif op.startswith('browser '):
         browser = int(op.split()[1])
-    elif op == 'start':
-        daemon = 0
+    elif op == 'start' or op.startswith('start '):
+        # For a warm daemon, subtract CPU already spent before this window.
+        daemon = 0 if op == 'start' else int(op.split()[1])
         start, peak, chrome_peak, server_peak = sample(daemon)
         active = True
     elif op == 'end':

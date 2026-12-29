@@ -1066,6 +1066,17 @@ impl Project {
             )
         {
             let frame = self.site(Backend::Prepared(Arc::new(next)))?;
+            // A first completed component edit often precedes a production
+            // export. Only local editors warm the compiler. A viewer, pool
+            // workspace or open draft must not allocate a Node process.
+            if frame.revision == 1
+                && !self.cached_vite
+                && self.dev.is_some()
+                && frame.site.as_deref().is_some_and(crate::limits::small_page)
+            {
+                let sfc = self.graph.draft.local_names().any(|p| p.ends_with(".vue"));
+                self.tools.preload(json!({"preload": true, "sfc": sfc}));
+            }
             self.pending = Some(pending);
             return Ok(frame);
         }

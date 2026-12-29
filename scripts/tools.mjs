@@ -13,7 +13,7 @@ if(process.argv[2]==='--worker'&&!process.env.NODE_COMPILE_CACHE&&!process.env.N
   modules.enableCompileCache?.();
 const project = createRequire(resolve('package.json'));
 
-async function bundle(packages) {
+async function bundle(packages,record) {
   const {build} = await import('esbuild');
   const imports = [];
   const entries = [];
@@ -39,6 +39,7 @@ async function bundle(packages) {
   const contents = imports.join(';\n') + ';\nglobalThis.__packages={' + entries.join(',') + '};';
   const result = await build({
     stdin: {contents, resolveDir: process.cwd()},
+    metafile: Boolean(record),
     // Bare folders can use the React and Vue runtimes shipped with this checkout.
     nodePaths:existsSync('package.json')?[]:[fileURLToPath(new URL('../node_modules',import.meta.url))],
     bundle: true, write: false, minify: true, format: 'iife', platform: 'browser',
@@ -46,6 +47,7 @@ async function bundle(packages) {
       __VUE_PROD_DEVTOOLS__: 'false', __VUE_PROD_HYDRATION_MISMATCH_DETAILS__: 'false'},
   });
   if (result.outputFiles.length !== 1) throw Error('Import CSS from the source tree');
+  if(record)record(result.outputFiles[0].text,result.metafile.inputs);
   return result.outputFiles[0].text;
 }
 
@@ -118,6 +120,7 @@ async function render({render:entry, modules, env}) {
 }
 
 const restart=Symbol();
+let closeSite;
 async function sheet({sheet,path,source}){
   if(sheet==='scss')return project('sass').compileString(source,{style:'compressed'}).css;
   if(sheet==='less')return (await project('less').render(source,{javascriptEnabled:false})).css;
@@ -137,11 +140,25 @@ async function sheet({sheet,path,source}){
 }
 
 async function run(request) {
+  if(request.advance){
+    const {advanceSite}=await import('./site.mjs');
+    await advanceSite(request.owner,request.advance);
+    return 'ready';
+  }
+  if(request.preload){
+    // Load compiler modules only. Evaluating a project config or invoking
+    // its build hooks requires an explicit production request.
+    const {projectVite}=await import('./vite-api.mjs');
+    await projectVite(project);
+    if(request.sfc)project('vue/compiler-sfc');
+    return 'ready';
+  }
   if(request.sheet)return sheet(request);
   if(request.vite){
-    const {buildSite,hasBuilder}=await import('./site.mjs');
+    const {buildSite,hasBuilder,closeBuilder,canAdvance}=await import('./site.mjs');
+    closeSite=closeBuilder;
     const site=await buildSite(request.vite,request.base,request.preset,request.binary,request.preview,request.owner,restart,request.incremental);
-    return site===restart?restart:{site,retained:hasBuilder()};
+    return site===restart?restart:{site,retained:hasBuilder(),graph:canAdvance()};
   }
   if(request.select||request.mark){
     const {mark,select}=await import('./selection.mjs');
@@ -166,14 +183,41 @@ if(process.argv[2]==='--runtimes'){
     react:{react:['*'],'react-dom':['*'],'react-dom/client':['*'],'react/jsx-runtime':['*']},
     vue:{vue:['*']}
   };
+  const {readFileSync}=await import('node:fs');
+  const {createHash}=await import('node:crypto');
+  const {runInNewContext}=await import('node:vm');
+  const digest=data=>createHash('sha256').update(data).digest('hex');
+  // Only certify flat installs. Capture the exact sources esbuild read and
+  // the package manifests that selected them, including transitive imports.
   for(const [name,imports] of Object.entries(runtimes)){
-    if(existsSync(resolve('node_modules',name)))writeFileSync(resolve(dest,name+'.js'),await bundle(imports));
+    if(!existsSync(resolve('node_modules',name)))continue;
+    const file=resolve(dest,name+'.js');
+    let manifest='';
+    const script=await bundle(imports,(code,inputs)=>{
+      const files={};
+      for(const path of Object.keys(inputs)){
+        if(path==='<stdin>')continue;
+        if(!path.startsWith('node_modules/'))return;
+        const id=path.slice('node_modules/'.length);
+        if(id.includes('/node_modules/'))return;
+        const pkg=id.split('/').slice(0,id.startsWith('@')?2:1).join('/');
+        files[id]=digest(readFileSync(path));
+        files[pkg+'/package.json']??=digest(readFileSync(resolve('node_modules',pkg,'package.json')));
+      }
+      const scope={};
+      runInNewContext(code,scope);
+      const bindings=Object.fromEntries(Object.entries(scope.__packages).map(([id,value])=>[id,Object.keys(value)]));
+      manifest=JSON.stringify({runtime:digest(code),files,bindings});
+    });
+    writeFileSync(file,script);
+    writeFileSync(file+'.json',manifest);
   }
 }else for await (const line of createInterface({input:process.stdin})) {
   try {
     const request=JSON.parse(line);
     const output=await run(request);
     if(output===restart){
+      await closeSite?.();
       respond({restart:true},()=>process.exit(0));
       break;
     }
@@ -182,3 +226,4 @@ if(process.argv[2]==='--runtimes'){
     respond({error:String(e)});
   }
 }
+await closeSite?.();

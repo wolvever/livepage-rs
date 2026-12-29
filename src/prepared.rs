@@ -27,6 +27,7 @@ pub(crate) fn key_with_vite(
         .update(entry.as_bytes());
     hash.update(vite);
     hash.update(include_bytes!("../scripts/site.mjs"));
+    hash.update(include_bytes!("../scripts/incremental.mjs"));
     hash.update(include_bytes!("../scripts/bindings.mjs"));
     hash.update(include_bytes!("../scripts/precompile.mjs"));
     hash.update(include_bytes!("../scripts/vite-api.mjs"));

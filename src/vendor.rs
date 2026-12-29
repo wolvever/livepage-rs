@@ -1,8 +1,10 @@
 // Static package imports need just one bundle. Run the installed native
 // executable directly instead of starting Node and a second child process.
+use crate::volume as fs;
 use anyhow::{Context, Result, ensure};
 use livepage_rs::Imports;
 use std::{
+    collections::{BTreeMap, BTreeSet},
     env::consts::{ARCH, OS},
     io::Write,
     path::{Path, PathBuf},
@@ -73,10 +75,111 @@ fn entry(imports: &Imports) -> Option<String> {
     Some(source)
 }
 
+#[derive(serde::Deserialize)]
+struct Runtime {
+    runtime: String,
+    files: BTreeMap<String, String>,
+    bindings: Imports,
+}
+
+// Different package trees can contain byte-identical framework installs.
+// Verify every input before using a prepared runtime. A version or lockfile
+// alone cannot identify a patched module or a nested dependency.
+fn verified(root: &Path, imports: &Imports, proof: &Runtime) -> Option<()> {
+    if proof.files.is_empty()
+        || imports.iter().any(|(id, names)| {
+            !proof.bindings.get(id).is_some_and(|exports| {
+                names
+                    .iter()
+                    .all(|name| name == "*" || exports.contains(name))
+            })
+        })
+    {
+        return None;
+    }
+    let modules = fs::canonicalize(root.join("node_modules")).ok()?;
+    let pkg: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("package.json")).ok()?).ok()?;
+    if !pkg.is_object()
+        || ["browser", "exports", "imports"]
+            .iter()
+            .any(|field| pkg.get(field).is_some())
+    {
+        return None;
+    }
+    // esbuild can pick up path mappings from a parent directory.
+    for parent in root.ancestors() {
+        for config in ["tsconfig.json", "jsconfig.json"] {
+            if fs::try_exists(&parent.join(config)).ok()? {
+                return None;
+            }
+        }
+    }
+    let mut dirs = BTreeSet::new();
+    for (name, digest) in &proof.files {
+        if !Path::new(name)
+            .components()
+            .all(|p| matches!(p, std::path::Component::Normal(_)))
+        {
+            return None;
+        }
+        for relative in Path::new(name)
+            .ancestors()
+            .skip(1)
+            .take_while(|p| !p.as_os_str().is_empty())
+        {
+            if !dirs.insert(relative) {
+                break;
+            }
+            let dir = modules.join(relative);
+            let manifest = format!("{}/package.json", relative.to_str()?);
+            if !fs::symlink_metadata(&dir).ok()?.is_dir()
+                || fs::try_exists(&dir.join("node_modules")).ok()?
+                || (!proof.files.contains_key(&manifest)
+                    && fs::try_exists(&dir.join("package.json")).ok()?)
+            {
+                return None;
+            }
+        }
+        let bytes = fs::cache_bytes(&modules.join(name), 2 << 20)?;
+        if crate::project::sha256(std::str::from_utf8(&bytes).ok()?) != *digest {
+            return None;
+        }
+    }
+    Some(())
+}
+
+fn shared_runtime(root: &Path, imports: &Imports) -> Option<&'static str> {
+    let (code, metadata) = if imports.len() == 1 && imports.contains_key("vue") {
+        (
+            include_str!(concat!(env!("OUT_DIR"), "/vue.js")),
+            include_str!(concat!(env!("OUT_DIR"), "/vue.js.json")),
+        )
+    } else if imports.contains_key("react-dom/client") && imports.len() <= 4 {
+        (
+            include_str!(concat!(env!("OUT_DIR"), "/react.js")),
+            include_str!(concat!(env!("OUT_DIR"), "/react.js.json")),
+        )
+    } else {
+        return None;
+    };
+    // Regular installations may be on a remote filesystem. Keep the
+    // verification reads on the shared mount behind an explicit link.
+    if metadata.is_empty() || !fs::is_symlink(root.join("node_modules")) {
+        return None;
+    }
+    let proof: Runtime = serde_json::from_str(metadata).ok()?;
+    verified(root, imports, &proof)?;
+    (crate::project::sha256(code) == proof.runtime).then_some(code)
+}
+
 pub fn bundle(root: &Path, imports: &Imports) -> Result<Option<String>> {
     // Bare projects may depend on the helper's fallback module search path.
     if !root.join("package.json").is_file() {
         return Ok(None);
+    }
+    if let Some(runtime) = shared_runtime(root, imports) {
+        return Ok(Some(runtime.to_owned()));
     }
     let Some(program) = executable() else {
         return Ok(None);
@@ -117,4 +220,53 @@ pub fn bundle(root: &Path, imports: &Imports) -> Result<Option<String>> {
     );
     input?;
     Ok(Some(String::from_utf8(output.stdout)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_requires_exact_sources_bindings_and_resolution() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let pkg = root.join("node_modules/vue");
+        let dist = pkg.join("dist");
+        std::fs::create_dir_all(&dist)?;
+        std::fs::write(root.join("package.json"), "{}")?;
+        std::fs::write(pkg.join("package.json"), "{}")?;
+        std::fs::write(dist.join("main.js"), "original")?;
+        let imports = Imports::from([("vue".into(), BTreeSet::from(["ref".into()]))]);
+        let proof = Runtime {
+            runtime: String::new(),
+            bindings: imports.clone(),
+            files: BTreeMap::from([
+                ("vue/package.json".into(), crate::project::sha256("{}")),
+                (
+                    "vue/dist/main.js".into(),
+                    crate::project::sha256("original"),
+                ),
+            ]),
+        };
+        assert!(verified(root, &imports, &proof).is_some());
+        let missing = Imports::from([("vue".into(), BTreeSet::from(["missing".into()]))]);
+        assert!(verified(root, &missing, &proof).is_none());
+        for path in [root.join("tsconfig.json"), dist.join("package.json")] {
+            std::fs::write(&path, "{}")?;
+            assert!(verified(root, &imports, &proof).is_none());
+            std::fs::remove_file(path)?;
+        }
+        std::fs::create_dir(pkg.join("node_modules"))?;
+        assert!(verified(root, &imports, &proof).is_none());
+        std::fs::remove_dir(pkg.join("node_modules"))?;
+        std::fs::write(dist.join("main.js"), "modified")?;
+        assert!(verified(root, &imports, &proof).is_none());
+        std::fs::write(dist.join("main.js"), "original")?;
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"browser":{"vue":"./override.js"}}"#,
+        )?;
+        assert!(verified(root, &imports, &proof).is_none());
+        Ok(())
+    }
 }
