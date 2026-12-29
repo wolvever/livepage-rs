@@ -262,8 +262,7 @@ fn runtime(root: &Path, view: &Snapshot) -> Option<Arc<String>> {
     // the bundled runtimes. Never substitute a different project install.
     let modules = root.join("node_modules");
     if (fs::is_dir(&modules) || fs::is_file(root.join("package.json")))
-        && (fs::canonicalize(&modules).ok()?
-            != fs::canonicalize(Path::new(ROOT).join("node_modules")).ok()?
+        && (fs::canonicalize(&modules).ok()? != fs::canonicalize(ROOT.join("node_modules")).ok()?
             || !shared_install(&modules, name))
     {
         return None;
@@ -272,13 +271,9 @@ fn runtime(root: &Path, view: &Snapshot) -> Option<Arc<String>> {
         if !bundled.is_empty() {
             return Some(Arc::clone(bundled));
         }
-        fs::read_to_string(
-            Path::new(ROOT)
-                .join("node_modules/.cache/livepage")
-                .join(name),
-        )
-        .ok()
-        .map(Arc::new)
+        fs::read_to_string(ROOT.join("node_modules/.cache/livepage").join(name))
+            .ok()
+            .map(Arc::new)
     })
     .as_ref()
     .map(Arc::clone)
@@ -574,13 +569,17 @@ impl Project {
         if transforms.project
             && let Some((_, text)) = configs.next()
             && configs.next().is_none()
-            && let Some(plan) = livepage_rs::Rules::parse(text)
-            && (!plan.tsconfig_paths || complete_paths)
         {
-            aliases.extend(plan.aliases.clone());
-            graph.rules = Arc::new(plan);
-            transforms.scripts = false;
-            transforms.project = false;
+            if let Some(plan) = livepage_rs::Rules::parse(text)
+                && (!plan.tsconfig_paths || complete_paths)
+            {
+                aliases.extend(plan.aliases.clone());
+                graph.rules = Arc::new(plan);
+                transforms.scripts = false;
+                transforms.project = false;
+            } else if transforms.scripts {
+                transforms.prepared_react = livepage_rs::Rules::supports_prepared_react(text);
+            }
         }
         graph.postcss = transforms.postcss;
         let mut key = blake3::Hasher::new();
@@ -857,15 +856,7 @@ impl Project {
             release.add_assets(&external)?;
             Ok(Arc::new(release))
         };
-        let build = || {
-            let files = self.checkout();
-            let generate = |files| self.vite_with_files(base, preset, files);
-            if self.graph.draft.revision == 0 && base == "./" && preset == ViteConfig::Project {
-                assemble(crate::prepared::production(self, files, generate)?)
-            } else {
-                assemble(generate(files)?)
-            }
-        };
+        let build = || assemble(self.vite(base, preset)?);
         if self.frame.is_none() && self.graph.draft.revision == 0 {
             return build();
         }
@@ -912,7 +903,15 @@ impl Project {
     }
 
     pub(crate) fn vite(&self, base: &str, preset: ViteConfig) -> Result<Site> {
-        self.vite_with_files(base, preset, self.checkout())
+        // Automatic builds render first, explicit Vite builds enter here directly.
+        // Both must consult the same production cache before starting a worker.
+        let files = self.checkout();
+        let generate = |files| self.vite_with_files(base, preset, files);
+        if self.graph.draft.revision == 0 && base == "./" && preset == ViteConfig::Project {
+            crate::prepared::production(self, files, generate)
+        } else {
+            generate(files)
+        }
     }
 
     fn vite_with_files(&self, base: &str, preset: ViteConfig, mut files: Site) -> Result<Site> {
@@ -1045,14 +1044,15 @@ impl Project {
         }
         if let Some(mut pending) = self.pending.take()
             && let Some(frame) = &self.frame
-            && frame.revision + 1 == self.graph.draft.revision
+            && frame.revision == pending.base
+            && frame.revision < self.graph.draft.revision
             && !self.graph.draft.is_open()
             && let Some(page) = frame.site.as_deref()
-            && !self.transforms.scripts
         {
             // Load Vite alongside the embedded SFC compiler. Local edits
             // can overlap the imports without evaluating the build config.
-            let warm = self.graph.draft.revision == 1
+            let warm = !self.transforms.scripts
+                && self.graph.draft.revision == 1
                 && !self.cached_vite
                 && self.dev.is_some()
                 && crate::limits::small_page(page);
@@ -1066,6 +1066,7 @@ impl Project {
                 page,
                 &self.graph.draft,
                 &self.graph.rules,
+                self.transforms,
                 self.inputs.get("package.json").map(|s| s.as_str()),
             ) {
                 let frame = self.site(Backend::Prepared(Arc::new(next)))?;
@@ -1083,9 +1084,10 @@ impl Project {
             && let Some(frame) = &self.frame
             && frame.dev_port.is_none()
             && let Some(site) = &frame.site
-            && !self.transforms.scripts
-            && (crate::prepared::rewrite::unreferenced(&self.graph.draft, site, &layers.files)
-                || self.dev.is_none()
+            && ((!self.transforms.scripts || self.transforms.prepared_react)
+                && crate::prepared::rewrite::unreferenced(&self.graph.draft, site, &layers.files)
+                || !self.transforms.scripts
+                    && self.dev.is_none()
                     && crate::prepared::component::standalone(&self.graph.draft, &layers.files))
         {
             return self.site(Backend::Prepared(Arc::clone(site)));
@@ -1331,7 +1333,7 @@ impl Project {
             return self.output(frame.revision, "client")?.write(out);
         }
         let browser = matches!(output, Output::Browser);
-        let pkg = Path::new(ROOT).join("web/pkg");
+        let pkg = ROOT.join("web/pkg");
         let has_vue = frame.view.modules.keys().any(|name| name.ends_with(".vue"));
         ensure!(
             !browser || pkg.join("livepage_bg.wasm").exists(),

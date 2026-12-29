@@ -91,3 +91,27 @@ test('the next sandbox gets a clean preloaded origin after an inspected lease',a
     assert.equal((await request(admin,'DELETE workspaces/'+a.id)).status,204);
   }
 });
+
+test('idle warm pool hands its mounted page to the first writable workspace',async t=>{
+  const admin=await service(t);
+  // Outlive the old 15 s idle expiry. The template increments its timer
+  // while waiting. A freshly created origin would still read "clean".
+  await delay(16500);
+  const w=await rpc(admin,'workspaces',{files:['main.ts']});
+  assert.ok(w.directory);
+  assert.equal((await rpc(w,'preview',{})).inspectorReady,true);
+  assert.equal((await rpc(w,'preview',{sandbox:true,selector:'h1'})).text,'live');
+  assert.ok((await request(admin,'DELETE workspaces/'+w.id)).ok);
+});
+
+test('a rejected writable workspace leaves the next origin eligible for warmup',async t=>{
+  const admin=await service(t);
+  assert.equal((await request(admin,'workspaces',{files:['../escape.ts']})).status,400);
+  const next=await rpc(admin,'workspaces',{});
+  for(let i=0;!(await rpc(next,'preview',{})).inspectorReady;i++){
+    assert(i<300,'rejected checkout blocked the next warmup');
+    await delay(50);
+  }
+  const view=await rpc(next,'preview',{sandbox:true,selector:'h1'});
+  assert(['clean','live'].includes(view.text));
+});

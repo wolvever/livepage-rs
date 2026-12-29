@@ -77,6 +77,7 @@ pub struct Page {
     pub host: String,
     pub id: String,
     pub template: bool,
+    pub closed: tokio::sync::watch::Receiver<bool>,
     pub frame: Arc<Frame>,
 }
 
@@ -129,7 +130,7 @@ pub fn prime(load: impl FnOnce() -> Option<Page>) {
     }
 }
 
-// Called only when the last workspace of a pool is released.
+// A rejected reservation or the last closed workspace can free the warmup slot.
 pub fn rearm() {
     PRIMED.store(false, Ordering::Relaxed);
 }
@@ -176,15 +177,24 @@ fn worker() -> Option<&'static mpsc::SyncSender<Option<Job>>> {
                         }
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                         Err(mpsc::RecvTimeoutError::Timeout) => {
+                            // Keep the unused template mounted until assignment. An
+                            // inspected page can release its context independently
+                            // of the shared process. Pressure always wins.
+                            let keep = warm && !crate::limits::pressure();
+                            if keep
+                                && browser.as_ref().is_some_and(|b| {
+                                    !b.inspected
+                                        && b.page.as_ref().is_none_or(|page| {
+                                            page.template && !*page.closed.borrow()
+                                        })
+                                })
+                            {
+                                continue;
+                            }
                             if let Ok(mut ready) = READY.lock() {
                                 *ready = None
                             }
-                            if !warm
-                                || crate::limits::pressure()
-                                || browser
-                                    .as_mut()
-                                    .is_some_and(|b| b.page.is_none() || b.park().is_err())
-                            {
+                            if !keep || browser.as_mut().is_some_and(|b| b.park().is_err()) {
                                 browser = None;
                             }
                             continue;
@@ -194,6 +204,11 @@ fn worker() -> Option<&'static mpsc::SyncSender<Option<Job>>> {
                         *ready = None
                     }
                     let Job { page, query, reply } = job;
+                    // A checkout can fail while Chrome is starting. Never
+                    // navigate to an origin after its listener was released.
+                    if query.is_null() && *page.closed.borrow() {
+                        continue;
+                    }
                     if dom_only && query["screenshot"] == true {
                         if let Some(reply) = reply {
                             let message =
@@ -282,6 +297,7 @@ impl Drop for Tab {
 }
 impl Tab {
     fn open(exe: &std::path::Path) -> Result<Self> {
+        let mut timing = crate::profile::Startup::start();
         let shell = exe.ends_with("chrome-headless-shell");
         let reserve = if shell { 96 } else { 224 };
         ensure!(
@@ -366,6 +382,7 @@ impl Tab {
                 .split('/')
                 .next_back()
         );
+        timing.mark("chrome-launch");
         Ok(tab)
     }
 
@@ -480,6 +497,7 @@ impl Tab {
     }
 
     fn inspect(&mut self, page: Page, query: &Value) -> Result<Value> {
+        let mut timing = crate::profile::Startup::start();
         let same = self.page.as_ref().is_some_and(|old| old.id == page.id);
         let mut patch = String::new();
         let load = if !same || query["reload"] == true {
@@ -523,6 +541,7 @@ impl Tab {
                 self.park()?
             }
             self.reset(size)?;
+            timing.mark("chrome-context");
         } else {
             self.resize(size)?;
         }
@@ -532,6 +551,7 @@ impl Tab {
             let nav = self.call("Page.navigate", json!({"url":url}))?;
             ensure!(nav["errorText"].is_null(), "navigation failed");
             self.read(WaitFor::Document)?;
+            timing.mark("chrome-document");
         }
         let warm_template = page.template && page.frame.revision == 0;
         self.page = Some(page);
@@ -543,6 +563,7 @@ impl Tab {
             "Runtime.evaluate",
             json!({"expression":expr,"awaitPromise":true,"returnByValue":true}),
         )?;
+        timing.mark("chrome-inspect");
         let mut result = msg["result"]["value"].take();
         ensure!(
             result.is_object() && result["revision"].is_u64(),

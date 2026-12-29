@@ -75,8 +75,31 @@ async function main(){
     // The service is the only writer of this private source tree. Deliver
     // a batch after all bytes are in place. Respect custom watcher settings.
     let managed=false,readCache=false;
+    const preparing=new Set();
     const updates={
       name:'livepage-snapshot',enforce:'post',
+      hotUpdate({server,type,timestamp,modules}){
+        const client=this.environment;
+        if(!managed||type!=='update'||client!==server.environments?.client||
+          !client?.config?.dev?.preTransformRequests||!server.ws?.clients?.size||modules.length>4)return;
+        // HMR runs after the hooks. Only overlap confirmed self-accepting
+        // transforms with the browser round trip. Vite joins pending GETs.
+        setImmediate(()=>{
+          if(!server.ws.clients.size||isolated&&!owner)return;
+          function prepare(mod){
+            if(preparing.size>=2||preparing.has(mod)||!mod.isSelfAccepting||
+              mod.lastHMRTimestamp!==timestamp||!/^\/src\/[^?]+\.(?:[mc]?[jt]sx?|vue|css)$/.test(mod.url))return;
+            preparing.add(mod);
+            client.transformRequest(mod.url).catch(()=>{/* Browser requests own diagnostics. */})
+              .finally(()=>preparing.delete(mod));
+          }
+          for(const mod of modules){
+            if(mod.isSelfAccepting)prepare(mod);
+            // PostCSS can watch a component through a file-only node.
+            else if(mod.importers.size<=4)for(const parent of mod.importers)prepare(parent);
+          }
+        });
+      },
       config(config){
         // Integrations that generate files or install their own listeners
         // require real file events, including writes outside sync().

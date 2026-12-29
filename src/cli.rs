@@ -246,7 +246,7 @@ fn build(mut args: Vec<String>, url: Option<&str>, machine: Format) -> Result<bo
         );
         return output::build(&path, platform::build(&path, &target, &output)?, machine);
     }
-    let options = json!({"baseUrl":base,"vite":vite,"web":web});
+    let options = json!({"baseUrl":base,"vite":vite || cache.is_some(),"web":web});
     let session = if entry.is_some() || cache.is_some() {
         None
     } else if let Some(url) = url.filter(|_| args.is_empty()) {
@@ -256,7 +256,7 @@ fn build(mut args: Vec<String>, url: Option<&str>, machine: Format) -> Result<bo
     };
     let (bytes, source) = if let Some(file) = cache {
         // An explicit immutable input must never export a running editor's changes.
-        let mut project = Project::unpack(path.clone(), &file)?;
+        let mut project = Project::unpack_build(path.clone(), &file)?;
         (bundle::archive(&mut project, &options)?, "cache")
     } else if let Some(client) = session {
         (client.bundle(&options)?.into(), "memory")
@@ -587,6 +587,8 @@ pub fn run(mut args: Vec<String>) -> Result<bool> {
             );
             let path = root(&args)?;
             crate::limits::monitor();
+            #[cfg(unix)]
+            crate::inspector::warm();
             if let Some(file) = cache.as_deref().filter(|p| {
                 *p == "-"
                     || p.ends_with(".lp")
@@ -598,8 +600,6 @@ pub fn run(mut args: Vec<String>) -> Result<bool> {
                 server::pool(Project::unpack(path, file)?, start)?;
                 return Ok(true);
             }
-            #[cfg(unix)]
-            crate::inspector::warm();
             let vite = vite || shared && entry.is_none() && Project::auto_vite(&path);
             let storage = if entry.is_some() {
                 crate::store::Storage::Local

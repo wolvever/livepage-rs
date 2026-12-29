@@ -77,9 +77,17 @@ fn method<'a>(expr: &'a Expr, receiver: &str, name: &str) -> Option<Vec<&'a Expr
     args(&c.args)
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Purpose {
+    Compile,
+    PreparedReact,
+}
+
 #[derive(PartialEq)]
 enum Binding {
     Framework,
+    Svg,
+    Tagger,
     DefineConfig,
     Path,
     Resolve,
@@ -88,7 +96,11 @@ enum Binding {
 }
 
 // Trust only bindings imported from the expected modules, including renamed imports.
-fn imports<'a>(decl: &'a ImportDecl, names: &mut BTreeMap<&'a str, Binding>) -> Option<()> {
+fn imports<'a>(
+    decl: &'a ImportDecl,
+    names: &mut BTreeMap<&'a str, Binding>,
+    purpose: Purpose,
+) -> Option<()> {
     if decl.type_only
         || decl.specifiers.is_empty()
         || decl.with.is_some()
@@ -109,7 +121,14 @@ fn imports<'a>(decl: &'a ImportDecl, names: &mut BTreeMap<&'a str, Binding>) -> 
             _ => return None,
         };
         let binding = match (decl.src.value.as_str()?, imported) {
-            ("@vitejs/plugin-react" | "@vitejs/plugin-vue", "default") => Binding::Framework,
+            ("@vitejs/plugin-react", "default") => Binding::Framework,
+            ("@vitejs/plugin-vue", "default") if purpose == Purpose::Compile => Binding::Framework,
+            ("vite-plugin-svgr", "default") if purpose == Purpose::PreparedReact => Binding::Svg,
+            ("miaoda-sc-plugin", "makeTagger" | "miaodaDevPlugin")
+                if purpose == Purpose::PreparedReact =>
+            {
+                Binding::Tagger
+            }
             ("vite", "defineConfig") => Binding::DefineConfig,
             ("path" | "node:path", "default" | "*") => Binding::Path,
             ("path" | "node:path", "resolve") => Binding::Resolve,
@@ -124,7 +143,41 @@ fn imports<'a>(decl: &'a ImportDecl, names: &mut BTreeMap<&'a str, Binding>) -> 
     Some(())
 }
 
-fn alias_target<'a>(expr: &'a Expr, names: &BTreeMap<&str, Binding>) -> Option<&'a str> {
+// These integrations leave React component source alone. Keep their asset
+// resolution in Vite and reuse only bindings from an existing preview.
+fn react_adapter(call: &CallExpr, names: &BTreeMap<&str, Binding>) -> Option<()> {
+    let Callee::Expr(f) = &call.callee else {
+        return None;
+    };
+    match names.get(ident(f)?)? {
+        Binding::Tagger if call.args.is_empty() => Some(()),
+        Binding::Svg if call.args.is_empty() => Some(()),
+        Binding::Svg => {
+            let [arg] = args(&call.args)?[..] else {
+                return None;
+            };
+            let opts = object(arg)?;
+            if opts.len() != 1 {
+                return None;
+            }
+            for (name, expr) in object(opts.get("svgrOptions")?)? {
+                match name {
+                    "icon" if matches!(expr, Expr::Lit(Lit::Bool(_))) => {}
+                    "exportType" | "namedExport" if string(expr).is_some() => {}
+                    _ => return None,
+                }
+            }
+            Some(())
+        }
+        _ => None,
+    }
+}
+
+fn alias_target<'a>(
+    expr: &'a Expr,
+    names: &BTreeMap<&str, Binding>,
+    purpose: Purpose,
+) -> Option<&'a str> {
     let url = match expr {
         Expr::Member(m) if matches!(&m.prop, MemberProp::Ident(p) if p.sym=="pathname") => &*m.obj,
         Expr::Call(c) => {
@@ -142,7 +195,13 @@ fn alias_target<'a>(expr: &'a Expr, names: &BTreeMap<&str, Binding>) -> Option<&
             };
             match (binding, &args(&c.args)?[..]) {
                 (Binding::FileUrlToPath, [value]) => *value,
-                (Binding::Resolve, [root, file]) if ident(root)? == "__dirname" => {
+                (Binding::Resolve, [root, file])
+                    if ident(root) == Some("__dirname")
+                        || purpose == Purpose::PreparedReact
+                            && matches!(root, Expr::Member(m)
+                        if matches!(&*m.obj, Expr::MetaProp(p) if p.kind == MetaPropKind::ImportMeta)
+                        && matches!(&m.prop, MemberProp::Ident(i) if i.sym == "dirname")) =>
+                {
                     let dir = string(file)?;
                     let path = dir.strip_prefix("./").unwrap_or(dir).trim_end_matches('/');
                     return crate::valid_path(path).then_some(path);
@@ -283,6 +342,14 @@ impl Rules {
     }
 
     pub fn parse(text: &str) -> Option<Self> {
+        Self::parse_config(text, Purpose::Compile)
+    }
+
+    pub fn supports_prepared_react(text: &str) -> bool {
+        Self::parse_config(text, Purpose::PreparedReact).is_some()
+    }
+
+    fn parse_config(text: &str, purpose: Purpose) -> Option<Self> {
         let file = SourceMap::default().new_source_file(FileName::Anon.into(), text.to_owned());
         let mut errors = Vec::new();
         let module = parse_file_as_module(
@@ -300,7 +367,7 @@ impl Rules {
         let mut names = BTreeMap::new();
         for item in &module.body {
             match item {
-                ModuleItem::ModuleDecl(ModuleDecl::Import(i)) => imports(i, &mut names)?,
+                ModuleItem::ModuleDecl(ModuleDecl::Import(i)) => imports(i, &mut names, purpose)?,
                 ModuleItem::ModuleDecl(ModuleDecl::ExportDefaultExpr(e)) if config.is_none() => {
                     config = Some(e.expr.as_ref())
                 }
@@ -326,7 +393,21 @@ impl Rules {
         for (k, v) in config {
             match k {
                 "cacheDir" if string(v).is_some() => {}
-                "define" => {
+                "optimizeDeps" if purpose == Purpose::PreparedReact => {
+                    let opts = object(v)?;
+                    let Expr::Array(list) = *opts.get("include")? else {
+                        return None;
+                    };
+                    if opts.len() != 1
+                        || !list.elems.iter().all(|item| {
+                            item.as_ref()
+                                .is_some_and(|i| i.spread.is_none() && string(&i.expr).is_some())
+                        })
+                    {
+                        return None;
+                    }
+                }
+                "define" if purpose == Purpose::Compile => {
                     for (name, value) in object(v)? {
                         if name.contains('.') || name == "process" || name == "global" {
                             return None;
@@ -356,7 +437,7 @@ impl Rules {
                         {
                             return None;
                         }
-                        let target = alias_target(value, &names)?;
+                        let target = alias_target(value, &names, purpose)?;
                         plan.aliases.insert(name.into(), target.into());
                         plan.aliases
                             .insert(format!("{name}/*"), format!("{target}/*"));
@@ -374,7 +455,10 @@ impl Rules {
                                 if c.args.is_empty()
                                     && matches!(&c.callee,Callee::Expr(f) if names.get(ident(f)?) == Some(&Binding::Framework)) =>
                                 {}
-                            Expr::Object(o) => plan.hook(o)?,
+                            Expr::Call(c) if purpose == Purpose::PreparedReact => {
+                                react_adapter(c, &names)?
+                            }
+                            Expr::Object(o) if purpose == Purpose::Compile => plan.hook(o)?,
                             _ => return None,
                         }
                     }
@@ -445,6 +529,30 @@ mod tests {
         assert!(short.contains("21"), "{short}");
         assert_eq!(rules.rewrite("Item.tsx", source), source);
         Ok(())
+    }
+
+    #[test]
+    fn preview_integrations_never_enable_native_compilation_or_arbitrary_hooks() {
+        let config = r#"import react from '@vitejs/plugin-react';
+        import {makeTagger as mark} from 'miaoda-sc-plugin';
+        import svg from 'vite-plugin-svgr';
+        export default {plugins:[mark(),react(),svg({svgrOptions:{icon:true}})]}"#;
+        assert!(Rules::supports_prepared_react(config));
+        assert!(Rules::supports_prepared_react(
+            &config.replace("makeTagger", "miaodaDevPlugin")
+        ));
+        assert!(Rules::parse(config).is_none());
+        for other in [
+            config.replace("miaoda-sc-plugin", "custom"),
+            config.replace("makeTagger", "replace"),
+            config.replace("mark()", "mark({appType:'miniapp'})"),
+            config.replace("svgrOptions:", "include:'**/*.tsx',svgrOptions:"),
+            config.replace("react()", "react({babel:{}})"),
+            config.replace("mark()", "{name:'replace',transform(code){return code}}"),
+            config.replace("mark()", "...plugins"),
+        ] {
+            assert!(!Rules::supports_prepared_react(&other), "{other}");
+        }
     }
 
     #[test]

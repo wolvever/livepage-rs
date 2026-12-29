@@ -3,7 +3,7 @@
 // If the edit needs resolution or a transform we cannot reproduce, use Vite.
 use super::binding;
 use crate::project::{Site, sha256};
-use livepage_rs::{Draft, Edit, Imports, Unit, compile};
+use livepage_rs::{Draft, Edit, Imports, Unit};
 use std::{
     collections::BTreeSet,
     sync::{Arc, Weak},
@@ -172,9 +172,14 @@ pub(crate) fn standalone(draft: &Draft, base: &Site) -> bool {
         })
 }
 
+// These source paths can be rewritten even by the standard web integrations.
+pub(super) fn unmodified(path: &str) -> bool {
+    !path.contains("src/db/supabase.ts") && !path.contains("src/lib/supabase.ts")
+}
+
 // Inlining a helper with module-level effects could create a second singleton.
 // Only instantiate declarations. Leave full module semantics to Vite.
-fn functions(source: &str) -> Option<Vec<String>> {
+pub(super) fn functions(source: &str) -> Option<Vec<String>> {
     let mut names = vec![];
     for item in parse(source)?.body {
         let ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(export)) = item else {
@@ -252,8 +257,11 @@ impl Boundary {
 
 #[derive(Clone)]
 pub struct Pending {
+    pub(crate) base: u64,
     name: String,
     old: Arc<String>,
+    // Keep the immutable module source for the first logic edit after a label.
+    label: Option<Arc<String>>,
     boundary: Option<Arc<Boundary>>,
     added: BTreeSet<String>,
 }
@@ -266,7 +274,10 @@ impl Pending {
             // A full replacement owns the script until Vite takes over. Keep
             // that owner so a different component is rejected below.
             .filter(|p| {
-                p.boundary.is_some() || !p.added.is_empty() || edit.changes.contains_key(&p.name)
+                p.boundary.is_some()
+                    || p.label.is_some()
+                    || !p.added.is_empty()
+                    || edit.changes.contains_key(&p.name)
             })
             .cloned();
         let mut added: BTreeSet<_> = draft
@@ -275,7 +286,15 @@ impl Pending {
             .map(str::to_owned)
             .collect();
         for (key, value) in &edit.changes {
-            value.as_ref()?;
+            // A rollback can remove private helpers. Never delete a
+            // dependency belonging to the original module graph here.
+            if value.is_none() {
+                if draft.template_text(key).is_some() {
+                    return None;
+                }
+                added.remove(key);
+                continue;
+            }
             if let Some(old) = draft.shared_text(key).filter(|_| !added.contains(key)) {
                 if let Some(p) = &pending {
                     if key != &p.name && !p.added.contains(key) {
@@ -283,8 +302,10 @@ impl Pending {
                     }
                 } else {
                     pending = Some(Self {
+                        base: draft.revision,
                         name: key.clone(),
                         old,
+                        label: None,
                         boundary: None,
                         added: BTreeSet::new(),
                     });
@@ -294,8 +315,17 @@ impl Pending {
             }
         }
         let mut pending = pending?;
-        pending.added.extend(added);
+        pending.base = draft.revision;
+        pending.added = added;
         Some(pending)
+    }
+
+    // For configurations with asset and development integrations, leave
+    // transformed files to Vite. Check both the component and its helpers.
+    fn prepared_react(&self) -> bool {
+        (self.name.ends_with(".tsx") || self.name.ends_with(".jsx"))
+            && unmodified(&self.name)
+            && self.added.iter().all(|name| unmodified(name))
     }
 
     pub fn patch(
@@ -304,8 +334,12 @@ impl Pending {
         site: &Site,
         draft: &Draft,
         rules: &livepage_rs::Rules,
+        transforms: crate::inputs::Transforms,
         manifest: Option<&str>,
     ) -> Option<Site> {
+        if transforms.scripts && !(transforms.prepared_react && self.prepared_react()) {
+            return None;
+        }
         let name = &self.name;
         let old = &self.old;
         let new = draft.text(name)?;
@@ -315,12 +349,23 @@ impl Pending {
                 self.old = draft.shared_text(name)?;
                 return Some(page);
             }
-            if self.boundary.is_none()
-                && !rules.replaces_source(name)
-                && let Some(page) = binding::patch(site, name, old, &new)
-                    .or_else(|| super::literal(tools, site, name, old, &new))
-            {
-                return Some(page);
+            if self.boundary.is_none() && !rules.replaces_source(name) {
+                let previous = self.label.as_ref().unwrap_or(old);
+                if previous.as_str() == new && !site.contains_key(binding::SCRIPT) {
+                    return Some(site.clone());
+                }
+                if let Some(page) = binding::patch(site, name, previous, &new) {
+                    if !name.ends_with(".vue") {
+                        self.label = draft.shared_text(name);
+                    }
+                    return Some(page);
+                }
+                if !transforms.scripts
+                    && self.label.is_none()
+                    && let Some(page) = super::literal(tools, site, name, old, &new)
+                {
+                    return Some(page);
+                }
             }
         }
         binding::eligible(site, name, old)?;
@@ -329,7 +374,7 @@ impl Pending {
         }
         if name.ends_with(".vue") {
             if self.boundary.is_none()
-                && let Some(page) = self.vue(site, draft, &new)
+                && let Some(page) = self.vue(site, draft, &new, rules)
             {
                 return Some(page);
             }
@@ -343,9 +388,10 @@ impl Pending {
         let key = &before.key;
         if let Some(script) = site.get(binding::SCRIPT)
             && (!binding::active(site)
-                || (!script.starts_with("/*lp-css*/")
-                    && !script.starts_with(&format!("globalThis.__lpComponents={{\"{key}\":"))
-                    && !script.starts_with(&format!("globalThis.__lpEdit={{key:\"{key}\""))))
+                || !(script.starts_with("/*lp-css*/")
+                    || self.label.is_some() && script.starts_with("globalThis.__lpValues=")
+                    || script.starts_with(&format!("globalThis.__lpComponents={{\"{key}\":"))
+                    || script.starts_with(&format!("globalThis.__lpEdit={{key:\"{key}\""))))
         {
             return None;
         }
@@ -398,7 +444,7 @@ impl Pending {
                 }
                 continue;
             }
-            let code = self.helper(id, names, draft)?;
+            let code = self.helper(id, names, draft, rules)?;
             let id = serde_json::json!(id);
             deps.push_str(&format!("if(id==={id})return {code};"));
             loaded += 1;
@@ -416,7 +462,13 @@ return exports.default}}}};"#
         )
     }
 
-    fn helper(&self, id: &str, names: &BTreeSet<String>, draft: &Draft) -> Option<String> {
+    fn helper(
+        &self,
+        id: &str,
+        names: &BTreeSet<String>,
+        draft: &Draft,
+        rules: &livepage_rs::Rules,
+    ) -> Option<String> {
         let file = id.strip_prefix("./")?;
         if file.contains('/') || !file.ends_with(".js") && !file.ends_with(".ts") {
             return None;
@@ -425,7 +477,10 @@ return exports.default}}}};"#
             .name
             .rsplit_once('/')
             .map_or_else(|| file.to_owned(), |(dir, _)| format!("{dir}/{file}"));
-        if !self.added.is_empty() && !self.added.contains(&path) {
+        if !unmodified(&path)
+            || rules.replaces_source(&path)
+            || !self.added.is_empty() && !self.added.contains(&path)
+        {
             return None;
         }
         let source = draft.text(&path)?;
@@ -440,7 +495,7 @@ return exports.default}}}};"#
         if names.is_empty() || names.iter().any(|name| !exports.contains(name)) {
             return None;
         }
-        let helper = compile(&path, &source).ok()?;
+        let helper = rules.compile(&path, &source).ok()?;
         if helper.vite || !helper.imports.is_empty() {
             return None;
         }
@@ -525,7 +580,13 @@ return exports.default}}}};"#
 
     // An independent setup import and a closed interpolation do not need
     // access to component locals, refs or the Vue compiler at edit time.
-    fn vue(&self, site: &Site, draft: &Draft, new: &str) -> Option<Site> {
+    fn vue(
+        &self,
+        site: &Site,
+        draft: &Draft,
+        new: &str,
+        rules: &livepage_rs::Rules,
+    ) -> Option<Site> {
         let old = &self.old;
         let open = new.find("<script")?;
         let start = open + new[open..].find('>')? + 1;
@@ -553,14 +614,15 @@ return exports.default}}}};"#
         }) {
             return None;
         }
-        let module = compile(
-            "setup.ts",
-            &format!(
-                "{added}\nexport default ({})",
-                expr.strip_prefix("{{")?.strip_suffix("}}")?
-            ),
-        )
-        .ok()?;
+        let module = rules
+            .compile(
+                "setup.ts",
+                &format!(
+                    "{added}\nexport default ({})",
+                    expr.strip_prefix("{{")?.strip_suffix("}}")?
+                ),
+            )
+            .ok()?;
         if module.vite
             || module.imports.is_empty()
             || (!self.added.is_empty() && module.imports.len() != self.added.len())
@@ -571,7 +633,7 @@ return exports.default}}}};"#
         binding::expression(expr, &self.name, &functions)?;
         let mut deps = String::new();
         for (id, names) in &module.imports {
-            let code = self.helper(id, names, draft)?;
+            let code = self.helper(id, names, draft, rules)?;
             let id = serde_json::json!(id);
             deps.push_str(&format!("if(id==={id})return {code};"));
         }
@@ -639,7 +701,14 @@ mod tests {
             let mut pending = Pending::new(&graph.draft, &edit, prior.as_ref()).unwrap();
             graph.apply(&edit).unwrap();
             let next = pending
-                .patch(&tools, &site, &graph.draft, &graph.rules, None)
+                .patch(
+                    &tools,
+                    &site,
+                    &graph.draft,
+                    &graph.rules,
+                    Default::default(),
+                    None,
+                )
                 .unwrap();
             let current = pending.boundary.as_ref().unwrap();
             if let Some(previous) = &prior {
@@ -663,7 +732,43 @@ mod tests {
         assert!(
             prior
                 .unwrap()
-                .patch(&tools, &site, &graph.draft, &graph.rules, None)
+                .patch(
+                    &tools,
+                    &site,
+                    &graph.draft,
+                    &graph.rules,
+                    Default::default(),
+                    None
+                )
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn explicit_helpers_obey_the_project_rules_and_transform_exclusions() {
+        let source = "export const price=()=>TOTAL";
+        let draft = Draft::from_sources(Site::from([
+            ("src/db/price.ts".into(), source.to_owned().into()),
+            ("src/db/supabase.ts".into(), source.to_owned().into()),
+        ]))
+        .unwrap();
+        let pending = super::Pending {
+            base: 0,
+            name: "src/db/App.tsx".into(),
+            old: String::new().into(),
+            label: None,
+            boundary: None,
+            added: Default::default(),
+        };
+        let rules = livepage_rs::Rules::parse("export default {define:{TOTAL:42}}").unwrap();
+        let names = ["price".to_owned()].into();
+        let js = pending
+            .helper("./price.ts", &names, &draft, &rules)
+            .unwrap();
+        assert!(js.contains("42") && !js.contains("TOTAL"));
+        assert!(
+            pending
+                .helper("./supabase.ts", &names, &draft, &rules)
                 .is_none()
         );
     }

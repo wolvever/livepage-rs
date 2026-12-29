@@ -18,11 +18,20 @@ pub type Database = Arc<Journal>;
 pub struct Journal {
     path: PathBuf,
     pool: bool,
+    warming: std::sync::atomic::AtomicBool,
     connection: once_cell::sync::OnceCell<Mutex<Connection>>,
     // Drop the directory lease after SQLite closes, including when a background
     // warmup still owns the journal after the HTTP session has shut down.
     #[cfg(unix)]
     pub(crate) lease: std::sync::OnceLock<Arc<fs::File>>,
+}
+
+impl Journal {
+    pub(crate) fn directory(&self) -> Result<&Path> {
+        let dir = self.path.parent().context("missing storage directory")?;
+        ensure!(!dir.is_symlink(), "symlinked storage directory");
+        Ok(dir)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -113,6 +122,7 @@ fn connect(
     access: FirstAccess,
     initialize: impl FnOnce(&Connection) -> Result<()>,
 ) -> Result<Mutex<Connection>> {
+    let mut timing = crate::profile::Startup::start();
     let path = &journal.path;
     let pool = journal.pool;
     ensure!(!path.is_symlink(), "symlinked storage file");
@@ -149,8 +159,11 @@ fn connect(
         CREATE TABLE IF NOT EXISTS pins(id TEXT, rev INTEGER, mode TEXT, manifest TEXT, PRIMARY KEY(id,rev,mode));
         CREATE TABLE IF NOT EXISTS notes(id TEXT,rev INTEGER,body TEXT);
         ")?;
+    timing.mark("journal-open");
     initialize(&tx)?;
+    timing.mark("journal-first-write");
     tx.commit()?;
+    timing.mark("journal-first-sync");
     if pool {
         drop(db.prepare_cached(APPEND)?);
     }
@@ -160,10 +173,14 @@ fn connect(
 // Overlap schema setup with the first load. A racing write joins the same
 // OnceCell and must still complete its FULL commit before returning.
 pub fn warm(db: &Database) {
-    if db.connection.get().is_none() {
+    use std::sync::atomic::Ordering;
+    // One shared connection can have thousands of concurrent readers. Never
+    // queue a separate blocking task per reader during a slow first sync.
+    if db.connection.get().is_none() && !db.warming.swap(true, Ordering::Relaxed) {
         let journal = Arc::clone(db);
         tokio::task::spawn_blocking(move || {
             if let Err(error) = lock(&journal) {
+                journal.warming.store(false, Ordering::Relaxed);
                 eprintln!("journal warmup: {error}");
             }
         });
@@ -433,9 +450,17 @@ impl Workspace {
             saved = head(&conn, &id)?;
             if saved > 0 {
                 if pool {
-                    project
-                        .graph
-                        .apply(&edit(0, overlay(&conn, &id, saved, &project.graph.draft)?))?;
+                    // Replay the entire saved overlay as one change from the
+                    // immutable page, even when it spans several revisions.
+                    let patch = edit(0, overlay(&conn, &id, saved, &project.graph.draft)?);
+                    if project.prepared_page() {
+                        project.pending = crate::prepared::component::Pending::new(
+                            &project.graph.draft,
+                            &patch,
+                            None,
+                        );
+                    }
+                    project.graph.apply(&patch)?;
                 }
                 project.graph.draft.revision = saved;
             }

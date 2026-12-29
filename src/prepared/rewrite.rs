@@ -192,7 +192,7 @@ fn covered(site: &Site, css: &str, unit: &Unit) -> bool {
                 .iter()
                 .any(|(path, text)| path.ends_with(".css") && contains(text))
         {
-            if std::env::var_os("LIVEPAGE_PROFILE").is_some() {
+            if std::env::var_os("LIVEPAGE_PROFILE").is_some_and(|v| v == "1") {
                 eprintln!("livepage missing utility {word}");
             }
             return false;
@@ -225,11 +225,28 @@ impl Replacement<'_> {
                 continue;
             }
             let path = resolve(self.name, id, &index, draft);
-            if let Some(path) = path.as_ref().and_then(|p| self.added.get(p)) {
-                if !used.insert(path) {
+            // A template can already contain the helper an agent imports.
+            // Preserve captured namespaces. An uncaptured sibling must contain
+            // only exported functions, with no module initialization to replay.
+            if let Some(path) = path
+                .as_ref()
+                .filter(|p| self.added.contains(*p) || !index.modules.contains(*p))
+            {
+                let text = draft.text(path)?;
+                if let Some(added) = self.added.get(path) {
+                    if !used.insert(added) {
+                        return None;
+                    }
+                } else if self.before.contains_key(id)
+                    || !id.starts_with("./")
+                    || id[2..].contains('/')
+                    || !matches!(path.rsplit_once('.'), Some((_, "ts" | "js")))
+                    || text.len() > 32768
+                    || !super::component::unmodified(path)
+                    || super::component::functions(&text).is_none()
+                {
                     return None;
                 }
-                let text = draft.text(path)?;
                 let literal = serde_json::to_string(id).ok()?;
                 if path.ends_with(".css") {
                     // A map does not preserve source order across stylesheets.
@@ -281,7 +298,10 @@ impl Replacement<'_> {
             }
         }
         if self.added.len() != used.len()
-            || !index.tailwind && imports.is_empty() && used.is_empty()
+            // Keep using the same runtime when the last helper goes away.
+            // It also resets the previous CSS and version before a redo.
+            || !index.tailwind && imports.is_empty() && locals.is_empty()
+                && !site.get(binding::SCRIPT).is_some_and(|s| s.starts_with("globalThis.__lpEdit="))
             || index.tailwind && !covered(site, &css, self.after)
         {
             return None;
@@ -310,6 +330,44 @@ impl Replacement<'_> {
 mod tests {
     use super::*;
     use livepage_rs::compile;
+    #[test]
+    fn an_existing_namespace_cannot_be_extended_by_inlining_a_second_copy() {
+        let site = Site::from([
+            ("index.html".into(), "<head></head>".to_owned().into()),
+            (
+                INDEX.into(),
+                r#"{"alias":true,"tailwind":false,"modules":[]}"#.to_owned().into(),
+            ),
+        ]);
+        let draft = Draft::from_sources(Site::from([(
+            "src/math.ts".into(),
+            "export function f(){} export function g(){}"
+                .to_owned()
+                .into(),
+        )]))
+        .unwrap();
+        let name = "src/App.tsx";
+        let before = compile(
+            name,
+            "import {f} from './math';export default function App(){return f()}",
+        )
+        .unwrap();
+        let after = compile(
+            name,
+            "import {f,g} from './math';export default function App(){return f()===g()}",
+        )
+        .unwrap();
+        let change = Replacement {
+            name,
+            key: "app",
+            added: &BTreeSet::new(),
+            rules: &Rules::default(),
+            before: &before.imports,
+            after: &after,
+        };
+        assert!(change.patch(&site, &draft).is_none());
+    }
+
     #[test]
     fn new_react_child_requires_prepared_styles_and_shared_dependencies() {
         let name = "src/Card.tsx";

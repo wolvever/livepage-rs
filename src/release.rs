@@ -262,7 +262,14 @@ impl Release {
             SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
         for (name, asset) in files {
             writer.start_file(name, options)?;
-            writer.write_all(&crate::assets::bytes(name, asset)?)?;
+            if crate::assets::mime(name).is_some() {
+                // Decode directly into the ZIP, keeping memory bounded even
+                // when one public image accounts for most of the download.
+                let mut raw = base64::read::DecoderReader::new(asset.as_bytes(), &STANDARD);
+                std::io::copy(&mut raw, &mut writer)?;
+            } else {
+                writer.write_all(asset.as_bytes())?;
+            }
         }
         Ok(writer.finish()?.into_inner())
     }
@@ -464,6 +471,17 @@ mod tests {
             }
         });
         assert_eq!(builds.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn zip_streams_large_binary_with_padding() -> Result<()> {
+        let data = vec![0xab; (2 << 20) + 2];
+        let files = BTreeMap::from([("media.png".into(), Arc::new(STANDARD.encode(&data)))]);
+        let mut zip = zip::ZipArchive::new(Cursor::new(Release::zip(&files)?))?;
+        let mut decoded = Vec::new();
+        std::io::Read::read_to_end(&mut zip.by_name("media.png")?, &mut decoded)?;
+        assert_eq!(decoded, data);
+        Ok(())
     }
 
     #[test]
