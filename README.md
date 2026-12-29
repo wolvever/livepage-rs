@@ -89,6 +89,8 @@ Use `--outDir /scratch/shop` to keep the cache outside the project. The printed 
 
 For a fast first download of an unchanged Vite app, run `livepage cache ./shop --build` on the builder. It runs the production compiler once and prints an export command. The larger `.lp` file contains both the preview and the deployable files. Use `livepage build ./shop --zip ../site.zip` for the current checkout. Add `--cache FILE.lp` to export [the exact published revision](docs/vite-workspaces.md#preview-and-export-the-same-revision), even after edits.
 
+For an app that changes during preview, run `livepage dev ./shop --build -d`. Open the URL or run `livepage -C ./shop preview --sandbox body`. After a successful preview settles, LivePage can run the production build in the background. Use `livepage -C ./shop build --zip ../site.zip` to export that saved revision. This is optional because project build hooks run code and use CPU. See [when a preview speeds up a build](docs/cli.md#build-after-preview).
+
 ## Run in a sandbox
 
 Prepare once with `livepage cache ./shop --vite --json`. Use the returned `path` for `livepage serve ./shop --cache FILE.lp --pool` at sandbox startup. Leave it running. An unnamed [workspace](docs/api.md) can claim the first prepared Chrome page even when it requests writable files. Pass `{"files":["src/App.tsx"]}` and edit inside the returned `directory`. Check `savedRevision` before closing. Set `LIVEPAGE_STORE` to fast persistent storage with local filesystem semantics when the project is on a network mount. The journal uses FULL sync.

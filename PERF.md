@@ -1,5 +1,57 @@
 # LivePage preview performance
 
+## Does previewing an app make the next build faster?
+
+**Only when production output is available.** In the real Miaoda sandbox, a ZIP requested as soon as Field Notes appeared took **3,319 ms p95** with a preview-only cache. The same request took **87 ms p95** with production files already in the cache. Preview code contains edit hooks and uses a different base URL. Exporting it as a deployment would be incorrect.
+
+- **For a reusable starter**, run `livepage cache ./app --build`. A matching `dev --template` checkout now keeps the verified production files. Preparing the preview once took 5.15 s. Adding production files took another 3.38 s and grew the cache from 6.68 to 12.68 MB. Rechecking it took 24 ms. These are single measurements.
+- **For a changing app**, start `livepage dev ./app --build -d` or add `--build` to the pool command. Open the preview or inspect it with `livepage -C ./app preview --sandbox body`. The service waits 750 ms after a successful render before it can run project code. A superseding edit cancels a pending build. An unsaved draft waits for a save. Only one background compiler runs per service, subject to spare capacity.
+- **For a ZIP**, run `livepage -C ./app build --zip ../site.zip`. Request it when needed. A request can start the build before the timer fires or share work already in progress. `preview --json` reports `buildReady: true` when the default production output is in memory. A different base or preset can require another build. See [CLI details](docs/cli.md#build-after-preview).
+
+### Export from the same visible workspace
+
+We used a dedicated four-vCPU, 8 GiB Miaoda development sandbox with Node 24.22.3 and Chromium 156. The Field Notes app uses React 18.3.1, Vite 8.3.8 and Tailwind 3.4.19. Each test used an installed checkout. Each sample started a fresh service with a new journal and empty release directory, except the shared pool test. A running Chrome instance checked visible text. The API timer includes the full 15.47 MB ZIP response to Node over loopback. The toolbar test reads the actual link from Chrome and times its HTTP GET. It includes saving a durable copy. Neither timer includes a user's remote network or browser save dialog.
+
+| Step | n | Median ms | p95 ms | CPU ms p95 | Peak anon MiB | Peak total MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Immediate API ZIP, preview only | 20 | 3,169.0 | 3,319.4 | 7,480.8 | 1,465 | 5,143 |
+| Immediate API ZIP, production cache | 20 | 69.1 | 87.1 | 181.7 | 708 | 3,962 |
+| Preview to build ready, no production cache | 20 | 3,949.9 | 4,443.9 | 8,245.8 | 1,456 | 5,421 |
+| API ZIP after that wait | 20 | 46.2 | 74.1 | 96.9 | 678 | 4,650 |
+| Visible text edit to build ready | 20 | 4,043.3 | 4,488.7 | 7,935.7 | 1,469 | 5,449 |
+| API ZIP after the edited build is ready | 20 | 49.8 | 61.0 | 88.5 | 703 | 4,679 |
+| Production cache to ready after preview | 20 | 721.7 | 727.9 | 224.7 | 697 | 3,909 |
+| Toolbar ZIP, new service | 20 | 88.7 | 123.5 | 148.4 | 704 | 3,935 |
+| Toolbar ZIP, shared pool | 20 | 57.1 | 75.3 | 153.7 | 663 | 4,557 |
+
+The wait includes the quiet period, compilation or decoding, and polling every 50 ms. It starts when the probe sees the expected text, which can be later than the viewer receipt. **Do not count the subsequent ZIP time as the whole build.** The background work uses CPU and memory even if nobody downloads the result. All 120 unedited HTTP downloads matched by SHA-256, including the serial comparison below. The retained CLI archives also matched. The 20 edited downloads had 20 distinct digests. Every ZIP passed a CRC check and contained the expected label in production JavaScript.
+
+The toolbar runs ZIP creation in parallel with the SQLite transaction for large releases when there is spare capacity. It waits for both, with FULL sync enabled. In a separate earlier run with serial writes, the median was 114.8 ms and p95 was 131.8 ms. That earlier run used the previous preview bundle. The new result with a fresh journal still misses 100 ms. The pool used a cache containing production output. The first download took 129.2 ms. We closed the workspace and created a new one for each of the next 19 downloads. The service could reuse the release and SQLite could reuse asset contents. At n = 20, p95 is the second-slowest sample.
+
+### Comparison with vite-sandbox and the previous release
+
+| Operation | Service | n | Median ms | p95 ms | CPU ms p95 | Peak anon MiB | Peak total MiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Reopen URL | vite-sandbox | 120 | 547.0 | 626.5 | 1,508.1 | 1,795 | 3,687 |
+| Reopen URL | LivePage `2c208d2` | 120 | 86.8 | 105.2 | 219.8 | 537 | 2,336 |
+| Reopen URL | LivePage now | 120 | 83.3 | 102.6 | 210.2 | 550 | 3,514 |
+| Edit and verify | vite-sandbox | 100 | 117.6 | 134.5 | 225.3 | 1,942 | 3,735 |
+| Edit and verify | LivePage `2c208d2` | 100 | 26.6 | 35.4 | 54.1 | 534 | 2,252 |
+| Edit and verify | LivePage now | 100 | 27.1 | 35.6 | 62.5 | 554 | 3,432 |
+| Compile and write ZIP | Vite CLI + ZIP | 20 | 3,574.6 | 4,033.0 | 8,473.3 | 2,765 | 4,645 |
+| Compile and write ZIP | LivePage `2c208d2` | 20 | 3,248.0 | 3,508.8 | 8,569.5 | 1,351 | 3,157 |
+| Compile and write ZIP | LivePage now | 20 | 3,181.9 | 3,525.4 | 7,524.7 | 1,370 | 4,318 |
+| First ZIP with production cache | LivePage CLI | 20 | 57.0 | 64.4 | 78.4 | 504 | 3,407 |
+| Repeat ZIP | LivePage CLI | 20 | 57.2 | 63.5 | 75.7 | 1,163 | 4,171 |
+
+We ran the sandbox image’s vite-sandbox service with its usual proxy on a private copy of the same app. Its export row uses the project’s Vite CLI followed by a stored ZIP. LivePage used the default service settings here, without background compilation. The CLI tests export the original source, independent of the private edits. Every cold build used a new output directory. Three launches to visible text took 5.02–6.54 s for vite-sandbox and 246–579 ms for LivePage. The open rows start in a blank tab after launch and include all 120 navigations.
+
+**Remaining costs.** Opening fell from 105.2 to 102.6 ms p95. 109 of 120 opens met the 100 ms target. A local comparison of the same source showed that skipping automatic React Router namespace imports when named imports exist reduced the entry script from 1,372,307 to 1,210,807 characters. New router exports outside the precompiled set can start Vite. Chrome still has to execute the app and lay it out. First compilation stayed near 3.5 s, despite lower p95 CPU. A fresh launch and an uncached production build still miss the target.
+
+Each edit included a synced source write and a visible text check. LivePage also verified the saved revision. Text, component logic, imported calls, removing the import and restoring it took 25.2, 38.3, 34.4, 32.8 and 32.4 ms p95 respectively. No edit reloaded the page. Edit p95 CPU rose from 54.1 to 62.5 ms. The build peak rose 19 MiB in anonymous memory and 1,161 MiB in total memory. Total memory includes the file cache accumulated over successive tests in the same sandbox. Use the anonymous column to compare memory with most disk cache excluded.
+
+CPU is cgroup CPU time. Memory includes the service, workers, Chrome and driver. We sampled the whole cgroup at both endpoints and every 25 ms. Short peaks can be missed. We use nearest-rank p95. See the [driver](bench/sandbox/README.md) and [numeric samples](bench/sandbox/after.csv).
+
 ## Reopening a preview and exporting a production ZIP
 
 We repeated the Field Notes test in a dedicated Miaoda development sandbox with four vCPUs, 8 GiB of memory, Node 24.22.3 and Chromium 156. The React 18.3.1 app uses Vite 8.3.8, Tailwind 3.4.19, SVG imports and the Miaoda tagger. This is the same app as in the previous test below. The baseline used a private copy of the sandbox image’s vite-sandbox server with its normal development proxy and configuration. The earlier LivePage commit was `4d22921`. All services used installed dependencies and the same application source. The private app and server are excluded. See the [driver and fixture contract](bench/sandbox/README.md) and [individual samples](bench/sandbox/results.csv).

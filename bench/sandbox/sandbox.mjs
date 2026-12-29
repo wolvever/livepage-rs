@@ -9,7 +9,7 @@ import {pathToFileURL} from 'node:url';
 import {setTimeout as wait} from 'node:timers/promises';
 import {openChrome} from './sandbox-browser.mjs';
 import {elapsed,measure} from './sandbox-metrics.mjs';
-import {builds} from './sandbox-build.mjs';
+import {builds,download} from './sandbox-build.mjs';
 
 const [fixture,root,output,engine,arg]=process.argv.slice(2);
 if(!arg)throw Error('Expected FIXTURE APP OUT LIVEPAGE CACHE or FIXTURE APP OUT --vite-sandbox SERVER_DIR');
@@ -18,12 +18,16 @@ const binary=engine==='--vite-sandbox'?null:resolve(engine);
 const app=resolve(root),dir=resolve(output),cache=resolve(arg);
 const starts=Number(process.env.STARTS??3),count=Number(process.env.SAMPLES??20);
 const steps=new Set((process.env.STEPS??'preview,edit,build').split(','));
+const shared=steps.has('pool');
+const warm=shared||steps.has('idle')||steps.has('toolbar');
+const after=steps.has('immediate')||warm;
+if(after&&(!binary||steps.size!==1))throw Error('Use immediate, idle, toolbar or pool with a LivePage binary');
 const original=readFileSync(join(app,file),'utf8');
 const baseUrl='http://127.0.0.1:18082/';
 mkdirSync(dir);
 const record=row=>appendFileSync(join(dir,'samples.jsonl'),JSON.stringify(row)+'\n');
 const chrome=await openChrome(dir,selector);
-let server,workspace,sourceFile,origin,url,revision=0;
+let server,pool,workspace,sourceFile,origin,url,revision=0;
 
 function save(source){
   const fd=openSync(sourceFile,'w');
@@ -53,9 +57,10 @@ async function launch(n){
   const result=await measure(async t=>{
     let ready;
     if(binary){
-      server=spawn(binary,['serve',app,'--pool','--cache',cache],{env,stdio:['ignore','pipe',log]});
+      if(after)env.LIVEPAGE_CACHE_DIR=join(dir,'cache-'+n);
+      server=spawn(binary,['serve',app,'--pool','--cache',cache,...(warm?['--build']:[])],{env,stdio:['ignore','pipe',log]});
       const [buf]=await once(server.stdout,'data',{signal:AbortSignal.timeout(15000)});
-      const pool=JSON.parse(buf);
+      pool=JSON.parse(buf);
       ready=elapsed(t);
       workspace=await rpc(pool,'workspaces',{files:[file]});
       url=workspace.previewUrl;
@@ -100,11 +105,59 @@ async function change(kind,n){
   record({kind,n,...result});
 }
 
+async function exportPreview(n,base,expected){
+  if(warm){
+    const ready=await measure(async t=>{
+      for(;;){
+        const status=await rpc(workspace,'preview',{});
+        if(status.error||status.savedRevision!==base)throw Error('Expected a saved preview');
+        if(status.buildReady)return;
+        if(elapsed(t)>20000)throw Error('No build after preview');
+        await wait(50);
+      }
+    });
+    record({kind:base?'editWait':'wait',n,...ready});
+  }
+  let href;
+  if(shared||steps.has('toolbar')){
+    href=await chrome.evaluate(`new Promise(resolve=>{
+      const begin=performance.now();
+      function check(){
+        const href=document.querySelector('[data-livepage-toolbar]')?.shadowRoot.querySelector('a[download]:not([hidden])')?.href;
+        if(href||performance.now()-begin>5000)resolve(href);
+        else requestAnimationFrame(check);
+      }
+      check();
+    })`);
+    if(!href||new URL(href).origin!==new URL(workspace.previewUrl).origin)throw Error('No local ZIP link');
+  }
+  const zip=await download(workspace,base,expected,href);
+  record({kind:base?'editZip':'zip',n,...zip});
+}
+
 try{
-  const launches=steps.has('preview')?starts:1;
+  const launches=after?count:steps.has('preview')?starts:1;
   for(let i=1;i<=launches;i++){
-    await launch(i);
-    if(i<launches){await chrome.blank();await stop();await wait(300)}
+    if(shared&&i>1){
+      await chrome.blank();
+      const closed=await fetch(pool.url+'v2/workspaces/'+encodeURIComponent(workspace.id),{
+        method:'DELETE',headers:{authorization:'Bearer '+pool.token}
+      });
+      if(!closed.ok)throw Error('Workspace close failed');
+      workspace=await rpc(pool,'workspaces',{files:[file]});
+      await chrome.navigate(workspace.previewUrl);
+      await chrome.visible(label);
+    }else await launch(i);
+    if(after){
+      await exportPreview(i,0,label);
+      if(steps.has('idle')){
+        const {source,text}=edit(original,'text',i);
+        save(source);
+        await chrome.visible(text);
+        await exportPreview(i,1,text);
+      }
+    }
+    if(!shared&&i<launches){await chrome.blank();await stop();await wait(300)}
   }
   if(steps.has('preview'))for(let n=1;n<=count;n++){
     await chrome.blank();

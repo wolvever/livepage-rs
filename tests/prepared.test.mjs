@@ -1442,3 +1442,110 @@ test('only versioned assets of the prepared page are immutable across visits',as
   assert.equal(await next.evaluate(el=>getComputedStyle(el).color),'rgb(0, 0, 255)');
   assert.ok(!(await index()).includes(css));
 });
+
+test('dev --template keeps the verified production build when the starter is unchanged',async t=>{
+  const {app,layer}=await fixture(t);
+  const cache=run(['cache',app,'--build']);
+  const out=join(app,'..','pinned.zip');
+  const noNode={...env,PATH:'',LIVEPAGE_VITE_WARM:'0'};
+  run(['build',app,'--cache',cache.path,'--zip',out],{env:noNode});
+  const [info]=run(['dev','--template',app,layer,'--vite','-d'],{env:noNode});
+  try{
+    assert.equal(info.prepared,true);
+    const zip=join(app,'..','workspace.zip');
+    const result=run(['build',layer,'--zip',zip],{env:noNode});
+    assert.equal(result.source,'memory');
+    assert.deepEqual(await readFile(zip),await readFile(out));
+    assert.throws(()=>run(['build',layer,'--base','/changed/','--zip',zip],{env:noNode,stdio:'pipe'}));
+  }finally{run(['stop',layer])}
+});
+
+test('serve --build prepares one default export per displayed, saved Vite revision',async t=>{
+  const {app}=await fixture(t);
+  const {request,rpc}=await import('./http.mjs');
+  const record=join(app,'..','production');
+  await writeFile(join(app,'vite.config.mjs'),`
+    import {appendFileSync} from 'node:fs';
+    let base;
+    export default {plugins:[{name:'count-exports',
+      configResolved(config){base=config.base},
+      async generateBundle(){
+        if(base!=='./')return;
+        appendFileSync(${JSON.stringify(record)},'x');
+        await new Promise(resolve=>setTimeout(resolve,150));
+        setInterval(()=>{},5000);
+      }
+    }]}`);
+  const pack=run(['cache',app,'--vite']);
+  const child=spawn(bin,['serve',app,'--cache',pack.path,'--pool','--build'],{
+    env:{...env,LIVEPAGE_MAX_FRAMEWORKS:'3',LIVEPAGE_STORE:join(app,'..','store')},stdio:['ignore','pipe','pipe']
+  });
+  const exited=once(child,'exit');
+  t.after(async()=>{child.kill();await exited});
+  const [line]=await Promise.race([
+    once(child.stdout,'data'),exited.then(()=>[null])
+  ]);
+  assert.ok(line,'failed to start the build-enabled pool');
+  const admin=JSON.parse(line);
+  const w=await rpc(admin,'workspaces',{});
+  const browser=await chromium.launch({channel:'chrome'});
+  t.after(()=>browser.close());
+  const page=await browser.newPage();
+  const count=async()=>readFile(record,'utf8').catch(e=>{if(e.code==='ENOENT')return '';throw e});
+  async function compiled(expected){
+    const deadline=Date.now()+12000;
+    while(await count()!==expected&&Date.now()<deadline)await new Promise(r=>setTimeout(r,50));
+    assert.equal(await count(),expected);
+  }
+  assert.equal(await count(),'');
+  await page.goto(w.previewUrl);
+  const heading=page.frameLocator('iframe[data-livepage]').locator('h1');
+  assert.equal(await heading.innerText({timeout:8000}),'Before');
+  await compiled('x');
+  const zip=async base=>{
+    const r=await request(w,'build',{base},{accept:'application/zip'});
+    assert.equal(r.status,200);
+    return Buffer.from(await r.arrayBuffer());
+  };
+  assert.ok((await zip(0)).includes('Before'));
+  await page.reload();
+  for(const [base,label] of ['First','Latest'].entries()){
+    const edit=await rpc(w,'editor/draft',{base,changes:{'src/main.ts':"document.querySelector('h1').textContent='"+label+"'"}});
+    assert.equal(edit.savedRevision,base+1,edit.error);
+  }
+  await heading.filter({hasText:'Latest'}).waitFor({timeout:10000});
+  await compiled('xx');
+  const result=await zip(2);
+  assert.ok(result.includes('Latest')&&!result.includes('Before'));
+  assert.equal(await count(),'xx');
+  assert.equal((await rpc(w,'preview',{})).buildReady,true);
+  const changes={'src/main.ts':"document.querySelector('h1').textContent='Draft'"};
+  const pending=await rpc(w,'editor/draft',{base:2,draft:true,changes});
+  assert.equal(pending.savedRevision,2);
+  await heading.filter({hasText:'Draft'}).waitFor({timeout:10000});
+  await new Promise(r=>setTimeout(r,1000));
+  assert.equal(await count(),'xx');
+  assert.equal((await rpc(w,'preview',{})).buildReady,undefined);
+  assert.equal((await rpc(w,'PUT editor/draft',{base:3})).savedRevision,3);
+  await compiled('xxx');
+  assert.ok((await zip(3)).includes('Draft'));
+});
+
+test('dev --build waits for a real inspection and respects the compiler budget',async t=>{
+  const {app}=await fixture(t);
+  run(['cache',app,'--vite']);
+  const active=()=>run(['-C',app,'preview']);
+  for(const [flags,slots,expected] of [[[],3,false],[['--build'],1,false],[['--build'],3,true]]){
+    const {stop}=await launch(app,['--vite',...flags],{LIVEPAGE_MAX_FRAMEWORKS:String(slots)});
+    try{
+      assert.equal(active().buildReady,undefined);
+      await new Promise(r=>setTimeout(r,900));
+      assert.equal(active().buildReady,undefined);
+      const seen=run(['-C',app,'preview','--sandbox','h1','--expect','Before','--wait','5000']);
+      assert.equal(seen.ok,true);
+      const deadline=Date.now()+(expected?12000:1600);
+      while(Date.now()<deadline&&!active().buildReady)await new Promise(r=>setTimeout(r,100));
+      assert.equal(Boolean(active().buildReady),expected);
+    }finally{await stop()}
+  }
+});

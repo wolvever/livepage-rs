@@ -1,6 +1,8 @@
 // CLI timers start at spawn, finish on exit, and exclude output validation.
 // Use fresh result directories so the benchmark never deletes a user's cache.
-import {spawn} from 'node:child_process';
+import {spawn,spawnSync} from 'node:child_process';
+import {createHash} from 'node:crypto';
+import {request} from 'node:http';
 import {once} from 'node:events';
 import {closeSync,mkdtempSync,openSync,rmSync,statSync} from 'node:fs';
 import {join} from 'node:path';
@@ -55,4 +57,33 @@ export async function builds({binary,cache,app,dir,count,record,prebuilt}){
       record({kind:'repeat',n,...result,bytes:statSync(zip).size});
     }
   }finally{closeSync(log)}
+}
+
+// Measure a download on the same session and revision as the visible page.
+export async function download(session,base,text,href){
+  let bytes;
+  const timing=await measure(async()=>{
+    // Receive directly into the final buffer. Keep the full HTTP transfer
+    // in the timer without additional copies of a large binary response.
+    const req=href?request(href):request(session.url+'v2/build',{
+      method:'POST',headers:{authorization:'Bearer '+session.token,'content-type':'application/json',accept:'application/zip'}
+    });
+    const reply=once(req,'response');
+    req.end(href?undefined:JSON.stringify({base}));
+    const [res]=await reply;
+    if(res.statusCode!==200)throw Error('Build request failed '+res.statusCode);
+    bytes=Buffer.allocUnsafe(Number(res.headers['content-length']));
+    let offset=0;
+    res.on('data',chunk=>{chunk.copy(bytes,offset);offset+=chunk.length});
+    await once(res,'end');
+    if(offset!==bytes.length)throw Error('Incomplete ZIP');
+  });
+  const check=spawnSync('python3',['-c',`
+import io,sys,zipfile
+with zipfile.ZipFile(io.BytesIO(sys.stdin.buffer.read())) as z:
+    assert z.testzip() is None and z.read('index.html')
+    assert any(sys.argv[1].encode() in z.read(n) for n in z.namelist() if n.endswith('.js'))
+`,text],{input:bytes});
+  if(check.status!==0)throw Error('Bad ZIP or missing production label');
+  return {...timing,bytes:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex')};
 }

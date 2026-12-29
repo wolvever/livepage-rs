@@ -493,6 +493,28 @@ echo '{"diagnostics":[]}'
   assert.match(await args(),/ src\s*$/);
 });
 
+test('lint --changed rechecks once if a save completes during the check',async t=>{
+  const {app}=await setup(t);
+  const bin=join(app,'node_modules/.bin');
+  await mkdir(bin,{recursive:true});
+  await mkdir(join(app,'src'));
+  await writeFile(join(app,'src/a.js'),'one');
+  await writeFile(join(app,'index.html'),'<h1>Ready</h1>');
+  await writeFile(join(app,'biome.json'),'{}');
+  await writeFile(join(bin,'biome'),`#!/bin/sh
+if test ! -f changed;then
+  touch changed
+  echo two >src/a.js
+  sleep 0.5
+fi
+echo '{"diagnostics":[]}'
+`,{mode:0o755});
+  raw(app,'dev','-d');
+  const result=raw(app,'lint','--changed');
+  assert.equal(result.revision,1);
+  assert.equal(result.savedRevision,1);
+});
+
 test('a covered control is rejected before click and a mid-click edit reports completion once',async t=>{
   const {app}=await setup(t);
   const {createServer}=await import('node:http');

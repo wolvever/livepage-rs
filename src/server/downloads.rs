@@ -308,7 +308,22 @@ pub(super) async fn download(
             w.project.clone()
         };
         let release = project.output(base, mode)?;
-        app.pin_release(&db, &id, base, mode, &release)?;
+        // For a large first download, pack the same immutable files while
+        // SQLite commits them. Never send a response before the FULL sync.
+        static PACKER: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let pin = || app.pin_release(&db, &id, base, mode, &release);
+        if crate::limits::workers() > 1
+            && !crate::limits::pressure()
+            && release.files().map(|(_, data)| data.len()).sum::<usize>() >= 1 << 20
+            && let Ok(_permit) = PACKER.try_acquire()
+        {
+            return std::thread::scope(|scope| {
+                let archive = scope.spawn(|| release.archive());
+                pin()?;
+                archive.join().map_err(|_| anyhow!("archive unavailable"))?
+            });
+        }
+        pin()?;
         release.archive()
     })
     .await;
