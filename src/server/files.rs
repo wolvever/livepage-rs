@@ -264,6 +264,23 @@ pub(super) fn without_notifications(app: &Shared) {
     });
 }
 
+// Some inputs (Markdown, JSON, styles, .mts) are valid only below src.
+// A basename alone loses that context. refresh validates the full path again.
+fn watch_input(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    name == "tasks"
+        || livepage_rs::valid_name(name)
+        || path
+            .ancestors()
+            .find(|dir| dir.ends_with("src"))
+            .and_then(Path::parent)
+            .and_then(|root| path.strip_prefix(root).ok())
+            .and_then(Path::to_str)
+            .is_some_and(livepage_rs::valid_name)
+}
+
 fn watch(
     dir: &Path,
     local: Option<&Shared>,
@@ -282,11 +299,7 @@ fn watch(
                 // Do not wake the compiler for SQLite, session and temp files.
                 // Preserve directory removals to retire weak registry entries.
                 if !event.kind.is_remove() {
-                    event.paths.retain(|path| {
-                        path.file_name()
-                            .and_then(|s| s.to_str())
-                            .is_some_and(|name| name == "tasks" || livepage_rs::valid_name(name))
-                    });
+                    event.paths.retain(|path| watch_input(path));
                 }
                 if !event.paths.is_empty()
                     && let Err(e) = tx.send(Notice::Paths(event.paths))
@@ -393,6 +406,28 @@ pub(super) fn read(path: &Path) -> Result<Source> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    #[test]
+    fn watch_src_only_files_without_waking_for_session_data() {
+        for file in [
+            "src/data.json",
+            "src/docs/en/note.md",
+            "src/base.scss",
+            "src/price.mts",
+            "App.tsx",
+            "tasks",
+        ] {
+            assert!(watch_input(&Path::new("/pool/id").join(file)), "{file}");
+        }
+        for file in [
+            ".livepage/session.json",
+            "package.json",
+            "COPYING.md",
+            "src/types.d.mts",
+        ] {
+            assert!(!watch_input(&Path::new("/pool/id").join(file)), "{file}");
+        }
+    }
+
     #[test]
     fn checked_read_rejects_symlinks_and_tracks_real_deletions() -> Result<()> {
         use std::os::unix::fs::symlink;

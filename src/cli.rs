@@ -259,7 +259,7 @@ fn build(mut args: Vec<String>, url: Option<&str>, machine: Format) -> Result<bo
         let mut project = Project::unpack(path.clone(), &file)?;
         (bundle::archive(&mut project, &options)?, "cache")
     } else if let Some(client) = session {
-        (client.bundle(&options)?, "memory")
+        (client.bundle(&options)?.into(), "memory")
     } else {
         let mut project = if vite || web {
             Project::discover(path.clone(), entry)?

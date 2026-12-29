@@ -4,6 +4,7 @@ use crate::{
     release::Release,
 };
 use anyhow::{Context, Result, ensure};
+use axum::body::Bytes;
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -13,7 +14,7 @@ use std::{
 };
 use zip::ZipArchive;
 
-pub fn archive(project: &mut Project, options: &Value) -> Result<Vec<u8>> {
+pub fn archive(project: &mut Project, options: &Value) -> Result<Bytes> {
     let base = options["baseUrl"].as_str().unwrap_or("./");
     ensure!(
         (base.starts_with('/')
@@ -49,39 +50,45 @@ pub fn archive(project: &mut Project, options: &Value) -> Result<Vec<u8>> {
             )?
             .archive();
     }
-    let output = project.output(rev, "client")?;
+    let output = project.output_at(rev, "client", &base)?;
     let native = project.frame.as_ref().is_some_and(|f| f.site.is_none());
     if !native && base == "./" {
         return output.archive();
     }
-    let mut files = output.shared_files();
-    let mut html = files.remove("index.html").context("missing index.html")?;
-    if native {
-        for (name, stem, ext) in [
-            ("vendor.js", "vendor", "js"),
-            ("app.js", "app", "js"),
-            ("style.css", "style", "css"),
-        ] {
-            let file = files.remove(name).context("missing application asset")?;
-            let path = format!("assets/{stem}-{}.{ext}", &output.hash(name)?[..16]);
-            *Arc::make_mut(&mut html) =
-                html.replace(&format!("./{name}"), &format!("{base}{path}"));
-            ensure!(
-                files.insert(path, file).is_none(),
-                "conflicting public asset"
-            );
-        }
-    } else {
-        let tag = format!(r#"<base href="{base}">"#);
-        let source = if html.contains("<head>") {
-            html.replacen("<head>", &format!("<head>{tag}"), 1)
+    let deployment = || -> Result<Vec<u8>> {
+        let mut files = output.shared_files();
+        let mut html = files.remove("index.html").context("missing index.html")?;
+        if native {
+            for (name, stem, ext) in [
+                ("vendor.js", "vendor", "js"),
+                ("app.js", "app", "js"),
+                ("style.css", "style", "css"),
+            ] {
+                let file = files.remove(name).context("missing application asset")?;
+                let path = format!("assets/{stem}-{}.{ext}", &output.hash(name)?[..16]);
+                html = Arc::new(html.replace(&format!("./{name}"), &format!("{base}{path}")));
+                ensure!(
+                    files.insert(path, file).is_none(),
+                    "conflicting public asset"
+                );
+            }
         } else {
-            format!("{tag}{html}")
-        };
-        html = Arc::new(source);
+            let tag = format!(r#"<base href="{base}">"#);
+            let source = if html.contains("<head>") {
+                html.replacen("<head>", &format!("<head>{tag}"), 1)
+            } else {
+                format!("{tag}{html}")
+            };
+            html = Arc::new(source);
+        }
+        files.insert("index.html".into(), html);
+        Release::zip(&files)
+    };
+    if native {
+        output.native_archive(deployment)
+    } else {
+        deployment().map(Bytes::from)
     }
-    files.insert("index.html".into(), html);
-    Release::zip(&files)
 }
 
 fn write(path: &Path, data: &[u8]) -> Result<()> {
@@ -142,14 +149,34 @@ fn register(project: &Path, out: &Path) -> Result<()> {
     )
 }
 
-pub fn save(data: Vec<u8>, project: &Path, out: &Path, target: Target) -> Result<Value> {
+// Compare actual bytes rather than trusting an old ZIP index or timestamps.
+// Bound memory even if a previous output is much larger than its replacement.
+fn unchanged(path: &Path, data: &[u8], meta: Option<&fs::Metadata>) -> bool {
+    if !meta.is_some_and(|m| m.is_file() && m.len() == data.len() as u64) {
+        return false;
+    }
+    let Ok(mut file) = crate::volume::open(path) else {
+        return false;
+    };
+    let mut buf = [0; 32768];
+    data.chunks(buf.len()).all(|chunk| {
+        let old = &mut buf[..chunk.len()];
+        file.read_exact(old).is_ok() && old == chunk
+    }) && matches!(file.read(&mut buf[..1]), Ok(0))
+}
+
+pub fn save(data: Bytes, project: &Path, out: &Path, target: Target) -> Result<Value> {
     if target == Target::Zip {
         ensure!(
             out.extension().is_some_and(|e| e == "zip"),
             "--zip needs a .zip file"
         );
-        write(out, &data)?;
-        return Ok(json!({"output":out,"bytes":data.len(),"changed":1}));
+        let meta = crate::volume::symlink_metadata(out).ok();
+        let changed = !unchanged(out, &data, meta.as_ref());
+        if changed {
+            write(out, &data)?;
+        }
+        return Ok(json!({"output":out,"bytes":data.len(),"changed":usize::from(changed)}));
     }
     ensure!(!out.is_symlink(), "output directory is a symlink");
     fs::create_dir_all(out)?;
@@ -168,6 +195,7 @@ pub fn save(data: Vec<u8>, project: &Path, out: &Path, target: Target) -> Result
         .map(|s| s.map(|name| name.into_owned()))
         .collect::<zip::result::ZipResult<_>>()?;
     names.sort_by_key(|name| name == "index.html");
+    let mut bytes = Vec::new();
     for name in &names {
         let entry = archive.by_name(name)?;
         let relative = entry.enclosed_name().context("unsafe bundle path")?;
@@ -178,15 +206,20 @@ pub fn save(data: Vec<u8>, project: &Path, out: &Path, target: Target) -> Result
             "unsafe bundle path"
         );
         let mut path = root.clone();
+        let mut meta = None;
         for part in relative.components() {
             path.push(part);
-            ensure!(!path.is_symlink(), "symlink in output path");
+            meta = crate::volume::symlink_metadata(&path).ok();
+            ensure!(
+                !meta.as_ref().is_some_and(fs::Metadata::is_symlink),
+                "symlink in output path"
+            );
         }
-        let mut bytes = Vec::new();
+        bytes.clear();
         entry.take((128 << 20) + 1).read_to_end(&mut bytes)?;
         total += bytes.len();
         ensure!(total <= 128 << 20, "bundle exceeds 128 MiB");
-        if fs::read(&path).is_ok_and(|old| old == bytes) {
+        if unchanged(&path, &bytes, meta.as_ref()) {
             continue;
         }
         write(&path, &bytes)?;
@@ -274,4 +307,98 @@ pub fn pack(dir: &Path, out: &Path) -> Result<Value> {
     let bytes = tmp.as_file().metadata()?.len();
     tmp.persist(out)?;
     Ok(json!({"output":out,"bytes":bytes,"source":"dist","changed":count}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_archive_reuses_complete_output_until_base_or_revision_changes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        fs::create_dir(root.join("public"))?;
+        fs::create_dir(root.join("tasks"))?;
+        fs::write(root.join("public/icon.png"), [0, 255, 1])?;
+        fs::write(root.join("tasks/report.html"), "before")?;
+        fs::write(root.join("main.js"), "document.title='main'")?;
+        let mut project = Project::open(root, "main.js".into())?;
+        project.render()?;
+        let options = json!({"baseUrl": "/one"});
+        let first = archive(&mut project, &options)?;
+        let repeated = archive(&mut project, &options)?;
+        assert_eq!(first, repeated);
+        assert_eq!(repeated.as_ptr(), archive(&mut project, &options)?.as_ptr());
+
+        // Plain downloads keep their original asset names.
+        let revision = project.graph.draft.revision;
+        let plain = project.output_at(revision, "client", "/one/")?.archive()?;
+        let mut raw = ZipArchive::new(Cursor::new(plain))?;
+        assert!(raw.by_name("app.js").is_ok());
+        let mut zip = ZipArchive::new(Cursor::new(first))?;
+        assert!(zip.by_name("app.js").is_err());
+        let mut icon = Vec::new();
+        zip.by_name("icon.png")?.read_to_end(&mut icon)?;
+        assert_eq!(icon, [0, 255, 1]);
+        let mut html = String::new();
+        zip.by_name("index.html")?.read_to_string(&mut html)?;
+        assert!(html.contains("/one/assets/app-"));
+        let other = archive(&mut project, &json!({"baseUrl": "/two"}))?;
+        let mut zip = ZipArchive::new(Cursor::new(other))?;
+        html.clear();
+        zip.by_name("index.html")?.read_to_string(&mut html)?;
+        assert!(html.contains("/two/assets/app-"));
+
+        project.graph.apply(&serde_json::from_value(json!({
+            "base": revision, "changes": {"tasks/report.html": "after"}
+        }))?)?;
+        project.render()?;
+        let mut updated = ZipArchive::new(Cursor::new(archive(&mut project, &options)?))?;
+        let mut task = String::new();
+        updated.by_name("report.html")?.read_to_string(&mut task)?;
+        assert_eq!(task, "after");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_rechecks_files_and_rejects_a_symlink_to_same_bytes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let out = dir.path().join("dist");
+        let bytes = Bytes::from(Release::zip(&std::collections::BTreeMap::from([(
+            "assets/app.js".into(),
+            Arc::new("alpha".into()),
+        )]))?);
+        let publish = || save(bytes.clone(), dir.path(), &out, Target::Directory);
+        assert_eq!(publish()?["changed"], 1);
+        assert_eq!(publish()?["changed"], 0);
+        let script = out.join("assets/app.js");
+        fs::write(&script, "bravo")?;
+        assert_eq!(publish()?["changed"], 1);
+        let outside = dir.path().join("original.js");
+        fs::rename(&script, &outside)?;
+        std::os::unix::fs::symlink(&outside, &script)?;
+        assert!(publish().is_err());
+        assert_eq!(fs::read_to_string(outside)?, "alpha");
+        Ok(())
+    }
+
+    #[test]
+    fn identical_zip_skips_write_but_same_length_damage_is_repaired() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let out = dir.path().join("release.zip");
+        let data = Release::zip(&std::collections::BTreeMap::from([(
+            "index.html".into(),
+            Arc::new("a".repeat(100_000)),
+        )]))?;
+        let publish = || save(data.clone().into(), dir.path(), &out, Target::Zip);
+        assert_eq!(publish()?["changed"], 1);
+        assert_eq!(publish()?["changed"], 0);
+        let mut damaged = data.clone();
+        damaged[90_000] = b'b';
+        fs::write(&out, damaged)?;
+        assert_eq!(publish()?["changed"], 1);
+        assert_eq!(fs::read(out)?, data);
+        Ok(())
+    }
 }

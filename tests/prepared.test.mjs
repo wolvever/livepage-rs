@@ -808,6 +808,51 @@ for(const vue of [false,true])test('prepared '+(vue?'Vue':'React')+' applies a l
   await check('Total 21');
 });
 
+test('prepared React edits new TSX and JSX children without starting Vite',async t=>{
+  const {app}=await fixture(t);
+  const {rpc}=await import('./http.mjs');
+  await writeFile(join(app,'index.html'),'<div id="root"></div><script type="module" src="/src/main.jsx"></script>');
+  await writeFile(join(app,'vite.config.mjs'),"export default {esbuild:{jsx:'automatic'}}");
+  await writeFile(join(app,'src/main.jsx'),"import {createRoot} from 'react-dom/client';import App from './App';createRoot(document.getElementById('root')).render(<App/>)");
+  await writeFile(join(app,'src/App.jsx'),'export default function App(){return <p>Ready</p>}');
+  run(['cache',app,'--vite']);
+  const worker=spawn(bin,['serve',app,'--pool','--vite'],{env:{...env,PATH:'',LIVEPAGE_STORE:join(app,'.livepage-store')},stdio:['ignore','pipe','inherit']});
+  t.after(()=>worker.kill());
+  const admin=JSON.parse((await once(worker.stdout,'data',{signal:AbortSignal.timeout(15000)}))[0]);
+  const w=await rpc(admin,'workspaces',{});
+  const chrome=await chromium.launch({channel:'chrome'});
+  t.after(()=>chrome.close());
+  const page=await chrome.newPage();
+  await page.goto(w.previewUrl);
+  const frame=page.frameLocator('iframe[data-livepage]');
+  const check=text=>frame.getByText(text,{exact:true}).waitFor({timeout:5000});
+  await check('Ready');
+  await frame.locator('body').evaluate(body=>body.dataset.mounted='yes');
+  const save=async(base,changes)=>{
+    const result=await rpc(w,'editor/draft',{base,changes});
+    assert.equal(result.savedRevision,base+1);
+    assert.equal((await rpc(w,'preview',{waitMs:5000})).displayed,base+1);
+  };
+  // A watcher can deliver a newly created file before the parent imports it.
+  const counter="import {useState} from 'react';export default function Counter({start}:{start:number}){const [n,set]=useState(start);return <button onClick={()=>set(n+1)}>Count {n}</button>}";
+  await save(0,{'src/Counter.tsx':counter});
+  await check('Ready');
+  await save(1,{
+    'src/App.jsx':"import Counter from './Counter';import {Title} from './Title.jsx';export default function App(){return <><Title/><Counter start={3}/></>}",
+    'src/Title.jsx':'export function Title(){return <h1>Items</h1>}'
+  });
+  await check('Items');
+  await check('Count 3');
+  await frame.getByRole('button').click();
+  await check('Count 4');
+  await save(2,{'src/Counter.tsx':counter.replace('Count {n}','Total {n*2}')});
+  await check('Total 6');
+  assert.equal(await frame.locator('body').getAttribute('data-mounted'),'yes');
+  await page.reload();
+  await check('Items');
+  await check('Total 6');
+});
+
 test('prepared browser defaults preserve explicit project targets and preload options',async()=>{
   const {bindings}=await import('../scripts/bindings.mjs');
   const {config}=bindings('/app',{},()=>({version:'19.0.0'}));
@@ -954,6 +999,57 @@ test('a local Vite session reuses its production builder across source edits',as
   assert.equal(root(second),root(first));
 });
 
+test('Vite cache references distinguish explicit source entries',async t=>{
+  const {app}=await fixture(t);
+  await writeFile(join(app,'src/second.ts'),'console.log("second")');
+  const cache=entry=>run(['cache',app,'--vite','--entry',entry]);
+  const first=cache('src/main.ts');
+  const second=cache('src/second.ts');
+  assert.equal(second.hit,false);
+  assert.notEqual(first.path,second.path);
+  assert.equal(cache('src/main.ts').path,first.path);
+  assert.equal(cache('src/second.ts').hit,true);
+});
+
+test('production builds refresh Vite config imports under src',async t=>{
+  const {app,file}=await fixture(t);
+  const {rpc,asset}=await import('./http.mjs');
+  await writeFile(join(app,'src/version.ts'),"export default 'config-one'");
+  await writeFile(join(app,'vite.config.mjs'),"import version from './src/version.ts'; export default {define:{VERSION:JSON.stringify(version)}}");
+  await writeFile(file,'console.log(VERSION)');
+  const alias=join(app,'..','alias');
+  await symlink(tmpdir(),alias,'junction');
+  const worker=await launch(app,['--vite'],{LIVEPAGE_BUILD_REUSE:'1',TMPDIR:alias});
+  t.after(worker.stop);
+  const session=JSON.parse(await readFile(join(app,'.livepage/session.json'),'utf8'));
+  const release=async()=>{
+    const build=await rpc(session,'build',{mode:'vite'});
+    return asset(build,build.changed.find(name=>name.endsWith('.js')));
+  };
+  assert.match(await release(),/config-one/);
+  await rpc(session,'PATCH source',{path:'src/version.ts',old:'config-one',new:'config-two'});
+  assert.match(await release(),/config-two/);
+});
+
+test('alternate Vite exports keep the cached relative bundle',async t=>{
+  const {app,file}=await fixture(t);
+  const {request}=await import('./http.mjs');
+  await writeFile(join(app,'vite.config.mjs'),'export default {define:{BUILD_ID:JSON.stringify(crypto.randomUUID())}}');
+  await writeFile(file,'console.log(BUILD_ID)');
+  const worker=await launch(app,['--vite']);
+  t.after(worker.stop);
+  const session=JSON.parse(await readFile(join(app,'.livepage/session.json'),'utf8'));
+  const bundle=async baseUrl=>{
+    const response=await request(session,'build',{vite:true,baseUrl},{accept:'application/zip'});
+    assert.equal(response.status,200);
+    return Buffer.from(await response.arrayBuffer());
+  };
+  const first=await bundle('./');
+  assert.ok(!first.equals(await bundle('/one/')));
+  assert.ok(!first.equals(await bundle('/two/')));
+  assert.ok(first.equals(await bundle('./')));
+});
+
 test('fresh Vite builds do not retain module state from a discarded checkout',async t=>{
   const {app,file}=await fixture(t);
   const {rpc,asset}=await import('./http.mjs');
@@ -1076,6 +1172,34 @@ test('S3 and BOS imports use the configured client once and validate the local c
     assert.throws(()=>run(['cache',app],opt));
     await writeFile(file,'document.querySelector("h1").textContent="Before"');
   }
+});
+
+test('concurrent pinned object imports share one verified download and retry corruption',async t=>{
+  const {app,layer,mount}=await fixture(t);
+  const {digest,path}=run(['cache',app,'--outDir',layer]);
+  const {promisify}=await import('node:util');
+  const execute=promisify((await import('node:child_process')).execFile);
+  const {readdir}=await import('node:fs/promises');
+  const calls=join(mount,'calls'),cache=join(mount,'cache'),bad=join(mount,'bad.lp');
+  const local=join(cache,digest+'.lp');
+  await mkdir(mount);
+  await writeFile(join(mount,'aws'),'#!/bin/sh\necho copy >> "$CALLS"\n/bin/sleep 0.15\n/bin/cp "$FILE" "$4"\n',{mode:0o755});
+  const bytes=await readFile(path);
+  await writeFile(bad,bytes.subarray(0,bytes.length-1));
+  const settings={...env,PATH:mount,CALLS:calls,FILE:path,LIVEPAGE_CACHE_DIGEST:digest,LIVEPAGE_CACHE_DIR:cache};
+  const args=['cache',app,'--from','s3://my-bucket/a b.lp'];
+  const rejects=re=>e=>e.status===1&&re.test(JSON.parse(e.stdout).error);
+  assert.throws(()=>run(args,{env:{...settings,FILE:bad},stdio:'pipe'}),rejects(/damaged or oversized cache/));
+  await assert.rejects(stat(local),{code:'ENOENT'});
+  const results=await Promise.all(Array.from({length:4},async()=>{
+    const {stdout}=await execute(bin,[...args,'--json'],{env:settings,timeout:10000});
+    return JSON.parse(stdout);
+  }));
+  assert.equal(results.filter(r=>!r.hit).length,1);
+  assert.deepEqual(await readFile(local),bytes);
+  assert.equal((await readFile(calls,'utf8')).trim().split('\n').length,2);
+  assert.ok(!(await readdir(cache)).some(name=>name.startsWith('.lp-download-')));
+  assert.throws(()=>run(['cache',app,'--from','s3://my-bucket/../bad.lp'],{env:settings,stdio:'pipe'}),rejects(/expected one bucket/));
 });
 
 test('large cached files revalidate across workspaces and change with the cache',async t=>{

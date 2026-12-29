@@ -31,6 +31,7 @@ function webPreset(project,files){
 // The tool worker serializes builds and expires after an idle burst. Hold at
 // most one production context. No development hooks are added to releases.
 let active,started=false;
+export const hasBuilder=()=>!!active;
 export function closeBuilder(){
   const prior=active;
   active=undefined;
@@ -42,13 +43,13 @@ function changes(previous,next){
   const edits=Object.create(null);
   for(const [name,data] of Object.entries(next)){
     if(previous[name]===data)continue;
-    if(!Object.hasOwn(previous,name)||!/^src\/.*\.(?:[mc]?[jt]sx?|vue|css)$/.test(name))return;
+    if(!Object.hasOwn(previous,name))return;
     edits[name]=data;
   }
   return edits;
 }
 
-export async function buildSite(files,base='./',preset=false,binary=[],preview=false,owner,restart) {
+export async function buildSite(files,base='./',preset=false,binary=[],preview=false,owner,restart,incremental) {
   let start=process.env.LIVEPAGE_PROFILE==='1'?performance.now():undefined;
   function mark(stage){
     if(start===undefined)return;
@@ -60,15 +61,19 @@ export async function buildSite(files,base='./',preset=false,binary=[],preview=f
   const {build,createBuilder}=await projectVite(project);
   mark('import');
   const reuse=owner&&!preview&&!preset&&createBuilder&&process.env.LIVEPAGE_BUILD_REUSE!=='0';
-  const edits=reuse&&active?.owner===owner&&active.base===base&&changes(active.files,files);
-  if(edits){
+  // The worker sends a delta only for the exact retained checkout. Direct
+  // callers supply the full tree. Config imports require a fresh builder.
+  const edits=reuse&&active?.owner===owner&&active.base===base&&
+    (incremental?files:active.files&&changes(active.files,files));
+  if(edits&&Object.keys(edits).every(name=>
+    /^src\/.*\.(?:[mc]?[jt]sx?|vue|css)$/.test(name)&&!active.configFiles.has(resolve(active.root,name)))){
     const cwd=process.cwd();
     try{
       active.sync(edits,binary);
       process.chdir(active.root);
       mark('sync');
       const output=await active.compile(mark);
-      active.files=files;
+      if(active.files)active.files=files;
       return output;
     }catch(error){
       process.chdir(cwd);
@@ -78,10 +83,10 @@ export async function buildSite(files,base='./',preset=false,binary=[],preview=f
   }
   // Framework modules may cache process.cwd() at import. Once this worker
   // has used a checkout, a different root requires a fresh module cache.
-  if(started&&restart)return restart;
+  if(incremental||started&&restart)return restart;
   started=true;
   closeBuilder();
-  const context=reuse?{owner,base,files}:undefined;
+  const context=reuse?{owner,base,files:incremental===undefined?files:undefined}:undefined;
   const output=await snapshot(files,binary,async root=>{
     mark('snapshot');
     const input=Object.keys(files).filter(name=>!name.includes('/')&&name.endsWith('.html'));
@@ -111,6 +116,8 @@ export async function buildSite(files,base='./',preset=false,binary=[],preview=f
     }
     const builder=await createBuilder(config,true);
     const environment=Object.values(builder.environments)[0];
+    const deps=builder.config?.configFileDependencies??environment.config.configFileDependencies??[];
+    context.configFiles=new Set(deps.map(path=>resolve(root,path)));
     mark('config');
     context.compile=async profile=>collect(await builder.build(environment),profile);
     return context.compile(mark);

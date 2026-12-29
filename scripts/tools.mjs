@@ -138,7 +138,11 @@ async function sheet({sheet,path,source}){
 
 async function run(request) {
   if(request.sheet)return sheet(request);
-  if(request.vite)return (await import('./site.mjs')).buildSite(request.vite,request.base,request.preset,request.binary,request.preview,request.owner,restart);
+  if(request.vite){
+    const {buildSite,hasBuilder}=await import('./site.mjs');
+    const site=await buildSite(request.vite,request.base,request.preset,request.binary,request.preview,request.owner,restart,request.incremental);
+    return site===restart?restart:{site,retained:hasBuilder()};
+  }
   if(request.select||request.mark){
     const {mark,select}=await import('./selection.mjs');
     return JSON.stringify(request.mark?mark(request.mark):select(request.select));
@@ -173,7 +177,7 @@ if(process.argv[2]==='--runtimes'){
       respond({restart:true},()=>process.exit(0));
       break;
     }
-    respond(request.vite?{site:output}:{output});
+    respond(request.vite?output:{output});
   } catch (e) {
     respond({error:String(e)});
   }

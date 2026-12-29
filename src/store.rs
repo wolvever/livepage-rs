@@ -177,6 +177,17 @@ pub fn lock(db: &Database) -> Result<std::sync::MutexGuard<'_, Connection>> {
         .map_err(|_| anyhow::anyhow!("store unavailable"))
 }
 
+// Pinned releases add whole production chunks to the local edit journal.
+// Let SQLite batch about 4 MiB of pages before copying them back. Commits
+// still sync the WAL in FULL mode. Pools have a separate, larger interval.
+pub fn build_lock(db: &Database) -> Result<std::sync::MutexGuard<'_, Connection>> {
+    let conn = lock(db)?;
+    if !db.pool {
+        conn.pragma_update(None, "wal_autocheckpoint", 1000)?;
+    }
+    Ok(conn)
+}
+
 // When this is the first write, include it in the schema transaction.
 // OnceCell also serializes this with readers opening the same journal.
 fn transaction(db: &Database, apply: impl Fn(&Connection) -> Result<()>) -> Result<()> {
@@ -581,8 +592,10 @@ impl Workspace {
                             .tools
                             .run(json!({"vue":name,"source":text}))
                             .map(|_| ())
-                    } else if name.ends_with(".js") || name.ends_with(".ts") || name.ends_with("sx")
-                    {
+                    } else if matches!(
+                        name.rsplit_once('.'),
+                        Some((_, "js" | "ts" | "jsx" | "tsx" | "mjs" | "mts"))
+                    ) {
                         livepage_rs::compile(name, &text).map(|_| ())
                     } else {
                         Ok(())
@@ -762,6 +775,32 @@ mod tests {
         assert_eq!(append.execute(params!["b", 1, "{}", "{}", 0])?, 1);
         assert_eq!(append.execute(params!["a", 9, "{}", "{}", 3])?, 1);
         assert_eq!(head(&conn, "a")?, 9);
+        Ok(())
+    }
+
+    #[test]
+    fn build_checkpoints_preserve_full_sync_and_pool_settings() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        for (pool, initial, after) in [(false, 256, 1000), (true, 8192, 8192)] {
+            let db = Arc::new(Journal {
+                path: temp.path().join(format!("{pool}.sqlite")),
+                pool,
+                ..Default::default()
+            });
+            let interval = |conn: &Connection| {
+                conn.query_row("PRAGMA wal_autocheckpoint", [], |r| r.get::<_, i64>(0))
+            };
+            {
+                let conn = lock(&db)?;
+                assert_eq!(interval(&conn)?, initial);
+            }
+            let conn = build_lock(&db)?;
+            assert_eq!(interval(&conn)?, after);
+            assert_eq!(
+                conn.query_row("PRAGMA synchronous", [], |r| r.get::<_, i64>(0))?,
+                2
+            );
+        }
         Ok(())
     }
 

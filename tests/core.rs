@@ -153,14 +153,22 @@ fn reuse_resolution_only_for_single_existing_module_with_stable_imports() -> any
     )?;
     assert!(std::sync::Arc::ptr_eq(&initial.links, &edited.links));
     assert_eq!(edited.delta(Some(&initial)).len(), 1);
-    let shadow = apply(
+    // Vite prefers .js over .ts, and .ts over .tsx.
+    let lower = apply(
         2,
         serde_json::json!({"n.tsx":"export default 3"}),
         Some(&edited),
     )?;
-    assert!(shadow.modules.contains_key("n.tsx"));
-    let changed = apply(
+    assert_eq!(lower.links["App.tsx"]["./n"], "n.ts");
+    let shadow = apply(
         3,
+        serde_json::json!({"n.js":"export default 4"}),
+        Some(&lower),
+    )?;
+    assert_eq!(shadow.links["App.tsx"]["./n"], "n.js");
+    assert!(!shadow.modules.contains_key("n.ts"));
+    let changed = apply(
+        4,
         serde_json::json!({"App.tsx":"export default ()=><h1/>"}),
         Some(&shadow),
     )?;

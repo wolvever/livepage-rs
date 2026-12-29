@@ -6,13 +6,13 @@ Start with `livepage dev -d .`. Run `livepage preview --json` to see the active 
 
 | Engine | Typical inputs | Edit behavior |
 | --- | --- | --- |
-| `rust` | React or DOM entry, Vue entry, local literal imports, basic CSS modules and public asset URLs | Reuse unchanged modules, prepared styles and npm code. Send changed modules to the page. |
+| `rust` | React or DOM entry, Vue entry, static aliases, local imports, CSS modules and asset URLs | Reuse unchanged modules, prepared styles and npm code. Send changed modules to the page. |
 | `html` | Full HTML, named `.htm` pages and nested index pages | Patch text and attributes when the structure permits. Reload changed scripts. |
 | `vite` | Computed imports, complex globs, advanced CSS modules, typed HTML entries and project configuration | Build a snapshot with project Vite. Reuse the output for a matching revision and relative base. |
 | `vite-dev` | `livepage dev --vite .` or [automatic dev selection](startup.md) with installed project Vite and `index.html` | Keep one project server for the local checkout. Send changed files and deletions after the initial sync. Use the project's hot updates. Production export is a separate build. |
 | `project` | A trusted installed project with its own dev or build scripts | Runs in the checkout. The framework owns the page and the file watcher. |
 
-The native engine resolves single-target local `paths` mappings from JSON `tsconfig.json`, `tsconfig.app.json` and `jsconfig.json`. It accepts exact names and trailing wildcards. It loads local `import("./path")` targets into the same bundle. It does not split the bundle into chunks. The CSS module subset covers local class selectors with a default export. Use Vite for compositions, nested selectors, global rules and project-specific CSS transforms. See [prepared previews and project scripts](cli.md#cached-previews).
+See [native React and Vue support](#react-and-vue-compatibility) for import rules, assets and build settings. See [prepared previews and project scripts](cli.md#cached-previews) for the Vite path.
 
 Automatic detection handles common syntax. It cannot infer arbitrary JavaScript configuration. Select `dev --vite` explicitly for development transforms. The Vite worker runs trusted project code. Its HTTP and hot update connections use loopback. The browser must be on the same machine for this hot update connection. Use the normal service preview for remote viewers. The local HTTP forwarder serves Vite GET requests under `/site/` with a 32 MiB response limit and a 15-second deadline. It does not forward credentials, cookies or application API requests. Restart the session after changes to dependencies, environment, immutable inputs or the configuration.
 
@@ -52,8 +52,16 @@ The design takes short references from [agent-browser](https://github.com/vercel
 
 The [100-app comparison](../bench/compat/README.md) checks 50 React and 50 Vue applications against stock Vite. Each application reads and writes data through a Node service. See [results by app](../bench/compat/results.csv) for the actual engines before and after each edit.
 
-A successful Rust entry can include a fallback to project Vite. Check `livepage preview --json` for the active engine. The native graph resolves literal imports, relative globs, basic CSS modules, local media and self-contained workers. It supports a limited set of static Vite configuration rules.
+LivePage can switch to project Vite. Check `livepage preview --json` for the active engine before and after an edit.
 
+The [Chrome comparison](../PERF.md#native-rust-and-vite-compatibility) checks preview, direct edits and production files. Use the native engine for these cases. A standard Vue shell can also point to `src/main.mts` or `src/main.mjs`. For a project with a shared framework install, LivePage checks the resolved dependency directory and the installed React or Vue manifests before using its bundled runtime. Separate installations use their own packages.
+
+- Imports prefer the exact file. A missing `.js`, `.jsx` or `.mjs` import can resolve to TypeScript. An extensionless path checks `.mjs`, `.js`, `.mts`, `.ts`, `.jsx`, `.tsx`, `.json`, then `.vue` before trying the same list under `index`. Keep `.mts` and JSON files in `src/`.
+- Use a local `resolve.alias` object with `fileURLToPath(new URL('./src', import.meta.url))` or `path.resolve(__dirname, 'src')`. JSON `paths` mappings in `tsconfig.json`, `tsconfig.app.json` and `jsconfig.json` accept one target per exact name or trailing wildcard.
+- `import.meta.glob` accepts relative literals, arrays, exclusions, a single `**/` directory match, extension sets such as `./pages/**/*.{ts,tsx}`, eager or lazy loads, named exports, text `?raw` and SVG `?url`. Local lazy imports load from the same bundle. Use Vite for code splitting or arbitrary patterns.
+- Static imports preserve the CSS cascade. CSS modules support local classes, `:global(.name)`, selector lists in `:is()`, `:where()`, `:not()` and `:has()`, and nested `@media`, `@supports`, `@layer` and `@container` rules. Use Vite for composition and nested selectors with `&`.
+- Relative CSS URLs resolve from the owning stylesheet. Local SVGs and supported media can be inlined. Use `?inline` to request a data URL from an image import. The native inliner checks a 16 MiB budget before each asset.
+- `import.meta.env` exposes public `VITE_*` process values, `MODE`, `BASE_URL`, `DEV`, `PROD` and `SSR`. Native preview uses development mode and `/`. The client build uses production mode and defaults to `./`. A custom `--base` also sets the value in the exported code. Use Vite for project-specific environment loading and modes.
 - A primitive `define` value can replace a free identifier. A relative `new URL(..., import.meta.url).pathname` alias can point to a local file or directory.
 - A pair of literal `resolveId` and `load` hooks can supply a self-contained virtual module. A transform can match a filename suffix and replace one literal string in JSX or TSX.
 - The native graph uses installed processors on a cache miss for supported standalone Less, SCSS and PostCSS styles. Reusing an unchanged style block avoids that work on the next script edit. Plain Vue CSS modules use the native CSS parser.

@@ -45,6 +45,7 @@ pub struct Unit {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style_source: Option<String>,
     #[serde(default)]
+    // Static dependencies in source order, including intermediate JS modules.
     pub(crate) styles: Vec<String>,
     #[serde(default)]
     pub(crate) contextual: bool,
@@ -243,10 +244,7 @@ fn compile_source(
                         };
                         match decl {
                             ModuleDecl::Import(import) => {
-                                let names = unit
-                                    .imports
-                                    .entry(import.src.value.to_string_lossy().into_owned())
-                                    .or_default();
+                                let names = unit.static_import(&import.src);
                                 for spec in &import.specifiers {
                                     let symbol = match spec {
                                         ImportSpecifier::Named(n) => {
@@ -262,17 +260,11 @@ fn compile_source(
                                 }
                             }
                             ModuleDecl::ExportAll(n) => {
-                                unit.imports
-                                    .entry(n.src.value.to_string_lossy().into_owned())
-                                    .or_default()
-                                    .insert("*".into());
+                                unit.static_import(&n.src).insert("*".into());
                             }
                             ModuleDecl::ExportNamed(n) => {
                                 if let Some(src) = &n.src {
-                                    unit.imports
-                                        .entry(src.value.to_string_lossy().into_owned())
-                                        .or_default()
-                                        .insert("*".into());
+                                    unit.static_import(src).insert("*".into());
                                 }
                             }
                             _ => {}
@@ -312,6 +304,12 @@ fn compile_source(
 // Only reuse a literal if SWC mapped this exact JSX node to an unescaped JS string.
 // The template is immutable. Each workspace compares against those same source bytes.
 impl Unit {
+    fn static_import(&mut self, src: &Str) -> &mut BTreeSet<String> {
+        let spec = src.value.to_string_lossy().into_owned();
+        self.styles.push(spec.clone());
+        self.imports.entry(spec).or_default()
+    }
+
     fn record_text(
         &mut self,
         source: &str,
@@ -400,6 +398,7 @@ impl Unit {
             vite: self.vite,
             shape: self.shape.clone(),
             imports: self.imports.clone(),
+            styles: self.styles.clone(),
             tokens: self.tokens.clone(),
             candidates: self.candidates,
             ..Self::default()

@@ -265,7 +265,10 @@ pub fn transforms(files: &Site) -> Transforms {
         .iter()
         .any(|key| option(text, key))
             || custom_integration(name, text);
+        // A computed or shorthand alias can hide the literal "alias:" key.
+        // Let the static rules parser prove that a resolver is safe to use.
         result.project |= result.scripts
+            || option(text, "resolve")
             || option(text, "alias")
             || text.contains("@tailwindcss/vite")
             || text.contains("rolldownOptions")
@@ -279,6 +282,18 @@ pub fn transforms(files: &Site) -> Transforms {
 mod tests {
     use super::*;
     use std::sync::Arc;
+    #[test]
+    fn computed_aliases_stay_with_vite() {
+        for config in [
+            "export default {resolve:{['alias']:getAliases()}}",
+            "const alias=getAliases();export default {resolve:{alias}}",
+        ] {
+            let files = Site::from([("vite.config.ts".into(), Arc::new(config.into()))]);
+            assert!(transforms(&files).project);
+            assert!(livepage_rs::Rules::parse(config).is_none());
+        }
+    }
+
     #[test]
     fn script_transforms_require_project_compilation() {
         for config in [

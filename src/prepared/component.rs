@@ -3,28 +3,84 @@
 // If the edit needs resolution or a transform we cannot reproduce, use Vite.
 use super::binding;
 use crate::project::{Site, sha256};
-use livepage_rs::{Draft, Edit, compile};
-use std::{collections::BTreeSet, sync::Arc};
+use livepage_rs::{Draft, Edit, Imports, Unit, compile};
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, Weak},
+};
 use swc_core::{
     common::{FileName, SourceMap},
     ecma::{
-        ast::{Decl, Expr, Module, ModuleDecl, ModuleItem, Pat},
+        ast::{Decl, DefaultDecl, Expr, Module, ModuleDecl, ModuleItem, Pat, Stmt},
         parser::{Syntax, TsSyntax, parse_file_as_module},
     },
 };
 
 fn parse(source: &str) -> Option<Module> {
+    parse_module(source, TsSyntax::default())
+}
+
+fn parse_module(source: &str, syntax: TsSyntax) -> Option<Module> {
     let file = SourceMap::default().new_source_file(FileName::Anon.into(), source.to_owned());
     let mut errors = Vec::new();
     let module = parse_file_as_module(
         &file,
-        Syntax::Typescript(TsSyntax::default()),
+        Syntax::Typescript(syntax),
         Default::default(),
         None,
         &mut errors,
     )
     .ok()?;
     errors.is_empty().then_some(module)
+}
+
+// SWC lowers imports to property reads, so missing exports would otherwise
+// reach React as undefined. Leave re-exports and ambiguous bindings to Vite.
+pub(super) fn provides(path: &str, source: &str, names: &BTreeSet<String>) -> bool {
+    fn declares(decl: &Decl, name: &str) -> bool {
+        match decl {
+            Decl::Fn(f) => !f.declare && f.function.body.is_some() && f.ident.sym == name,
+            Decl::Class(c) => !c.declare && c.ident.sym == name,
+            Decl::Var(v) => {
+                !v.declare
+                    && v.decls.iter().any(|d| {
+                        d.init.is_some() && matches!(&d.name, Pat::Ident(i) if i.id.sym == name)
+                    })
+            }
+            _ => false,
+        }
+    }
+    if names.is_empty() {
+        return true;
+    }
+    let Some(module) = parse_module(
+        source,
+        TsSyntax {
+            tsx: path.ends_with('x') || path.ends_with(".js"),
+            ..Default::default()
+        },
+    ) else {
+        return false;
+    };
+    names.iter().all(|name| module.body.iter().any(|item| {
+        let ModuleItem::ModuleDecl(export) = item else {return false};
+        match export {
+            ModuleDecl::ExportDecl(d) => declares(&d.decl, name),
+            ModuleDecl::ExportDefaultDecl(d) if name == "default" => match &d.decl {
+                DefaultDecl::Class(_) => true,
+                DefaultDecl::Fn(f) => f.function.body.is_some(),
+                _ => false,
+            },
+            ModuleDecl::ExportDefaultExpr(d) if name == "default" => match &*d.expr {
+                Expr::Ident(i) => module.body.iter().any(|item| {
+                    matches!(item, ModuleItem::Stmt(Stmt::Decl(decl)) if declares(decl, &i.sym))
+                }),
+                Expr::Arrow(_) | Expr::Fn(_) | Expr::Class(_) | Expr::Call(_) | Expr::Lit(_) => true,
+                _ => false,
+            },
+            _ => false,
+        }
+    }))
 }
 
 // A new, unreferenced helper has no render work. Keep Vite responsible for
@@ -145,10 +201,60 @@ fn functions(source: &str) -> Option<Vec<String>> {
     Some(names)
 }
 
+// Repeated edits use the same original Vite module. Retain just its imports
+// and marker, never its compiled JS or a strong reference to the output chunk.
+struct Boundary {
+    key: String,
+    path: String,
+    chunk: Weak<String>,
+    imports: Imports,
+}
+
+impl Boundary {
+    fn get(
+        slot: &mut Option<Arc<Self>>,
+        site: &Site,
+        name: &str,
+        old: &str,
+        compile_old: impl FnOnce() -> Option<Unit>,
+    ) -> Option<Arc<Self>> {
+        if let Some(saved) = slot {
+            let chunk = site.get(&saved.path)?;
+            return saved
+                .chunk
+                .ptr_eq(&Arc::downgrade(chunk))
+                .then(|| Arc::clone(saved));
+        }
+        let kind = if name.ends_with(".vue") {
+            "vue"
+        } else {
+            "module"
+        };
+        let hash = sha256(&format!("{name}\0{old}"));
+        let key = format!("lp-{kind}-{}", &hash[..32]);
+        let (path, chunk) = site
+            .iter()
+            .find(|(p, src)| p.ends_with(".js") && src.contains(&key))?;
+        let unit = compile_old()?;
+        if unit.vite {
+            return None;
+        }
+        let boundary = Arc::new(Self {
+            key,
+            path: path.clone(),
+            chunk: Arc::downgrade(chunk),
+            imports: unit.imports,
+        });
+        *slot = Some(Arc::clone(&boundary));
+        Some(boundary)
+    }
+}
+
 #[derive(Clone)]
 pub struct Pending {
     name: String,
     old: Arc<String>,
+    boundary: Option<Arc<Boundary>>,
     added: BTreeSet<String>,
 }
 
@@ -157,7 +263,11 @@ impl Pending {
         // Recompile against the original Vite boundary. A later write may
         // change any subset of the helpers, or introduce another helper.
         let mut pending = previous
-            .filter(|p| !p.added.is_empty() || edit.changes.contains_key(&p.name))
+            // A full replacement owns the script until Vite takes over. Keep
+            // that owner so a different component is rejected below.
+            .filter(|p| {
+                p.boundary.is_some() || !p.added.is_empty() || edit.changes.contains_key(&p.name)
+            })
             .cloned();
         let mut added: BTreeSet<_> = draft
             .local_names()
@@ -175,6 +285,7 @@ impl Pending {
                     pending = Some(Self {
                         name: key.clone(),
                         old,
+                        boundary: None,
                         added: BTreeSet::new(),
                     });
                 }
@@ -204,7 +315,8 @@ impl Pending {
                 self.old = draft.shared_text(name)?;
                 return Some(page);
             }
-            if !rules.replaces_source(name)
+            if self.boundary.is_none()
+                && !rules.replaces_source(name)
                 && let Some(page) = binding::patch(site, name, old, &new)
                     .or_else(|| super::literal(tools, site, name, old, &new))
             {
@@ -216,12 +328,19 @@ impl Pending {
             return None;
         }
         if name.ends_with(".vue") {
-            return self
-                .vue(site, draft, &new)
-                .or_else(|| self.vue_component(tools, site, &new, rules));
+            if self.boundary.is_none()
+                && let Some(page) = self.vue(site, draft, &new)
+            {
+                return Some(page);
+            }
+            return self.vue_component(tools, site, &new, rules);
         }
-        let hash = sha256(&format!("{name}\0{old}"));
-        let key = format!("lp-module-{}", &hash[..32]);
+        let before = Boundary::get(&mut self.boundary, site, name, old, || {
+            rules
+                .compile(name, &super::factories::bind(site, name, old)?)
+                .ok()
+        })?;
+        let key = &before.key;
         if let Some(script) = site.get(binding::SCRIPT)
             && (!binding::active(site)
                 || (!script.starts_with("/*lp-css*/")
@@ -230,27 +349,18 @@ impl Pending {
         {
             return None;
         }
-        if !site
-            .iter()
-            .any(|(p, src)| p.ends_with(".js") && src.contains(&key))
-        {
-            return None;
-        }
-        let before = rules
-            .compile(name, &super::factories::bind(site, name, old)?)
-            .ok()?;
         let after = rules
             .compile(name, &super::factories::bind(site, name, &new)?)
             .ok()?;
-        if before.vite || after.vite || !after.code.contains("default") || new.contains("require(")
-        {
+        if after.vite || !after.code.contains("default") || new.contains("require(") {
             return None;
         }
         if let Some(page) = (super::rewrite::Replacement {
             name,
-            key: &key,
+            key,
             added: &self.added,
-            before: &before,
+            rules,
+            before: &before.imports,
             after: &after,
         })
         .patch(site, draft)
@@ -343,7 +453,7 @@ return exports.default}}}};"#
     // Recompile a plain SFC against imports captured by the prepared Vite build.
     // Never apply a partial update if another module already owns the script.
     fn vue_component(
-        &self,
+        &mut self,
         tools: &crate::tools::Tools,
         site: &Site,
         new: &str,
@@ -366,18 +476,6 @@ return exports.default}}}};"#
             return None;
         }
         let name = &self.name;
-        let hash = sha256(&format!("{name}\0{}", self.old));
-        let key = format!("lp-vue-{}", &hash[..32]);
-        let prefix = format!(r#"globalThis.__lpVue={{"{key}":"#);
-        if site
-            .get(binding::SCRIPT)
-            .is_some_and(|previous| !previous.starts_with(&prefix))
-            || !site
-                .iter()
-                .any(|(path, chunk)| path.ends_with(".js") && chunk.contains(&key))
-        {
-            return None;
-        }
         let (old, new) = if self.old.contains("<style") || new.contains("<style") {
             let (before, css) = crate::stylesheet::split(&self.old)?;
             let (after, next) = crate::stylesheet::split(new)?;
@@ -401,8 +499,15 @@ return exports.default}}}};"#
             unit.imports.remove("vue");
             (!unit.vite && sfc.css.is_empty()).then_some(unit)
         };
+        let before = Boundary::get(&mut self.boundary, site, name, &self.old, || build(old))?;
+        let prefix = format!(r#"globalThis.__lpVue={{"{}":"#, before.key);
+        if site
+            .get(binding::SCRIPT)
+            .is_some_and(|previous| !previous.starts_with(&prefix))
+        {
+            return None;
+        }
         let after = build(new)?;
-        let before = build(old)?;
         if before.imports != after.imports
             || after.imports.values().any(|names| names.contains("*"))
         {
@@ -484,6 +589,100 @@ return exports.default}}}};"#
 #[cfg(test)]
 mod tests {
     use super::{Draft, Site, functions, standalone};
+
+    #[test]
+    fn repeated_logic_edits_reuse_only_the_original_component_imports() {
+        check_edits(
+            "src/App.tsx",
+            "module",
+            "import {value} from './price';export default function App(){return <p>{value+1}</p>}",
+        );
+        if crate::vue::available() {
+            check_edits(
+                "src/App.vue",
+                "vue",
+                "<script setup>import {value} from './price';const cost=value+1</script><template><p>{{cost}}</p></template>",
+            );
+        }
+    }
+
+    fn check_edits(name: &str, kind: &str, original: &str) {
+        use super::{Pending, sha256};
+        use livepage_rs::{Change, Edit, Graph};
+        use std::{collections::BTreeMap, sync::Arc};
+
+        let key = sha256(&format!("{name}\0{original}"));
+        let mut site = Site::from([
+            ("index.html".into(), Arc::new("<head></head>".into())),
+            (
+                "app.js".into(),
+                Arc::new(format!("lp-{kind}-{}", &key[..32])),
+            ),
+        ]);
+        let mut graph = Graph::new(name.into());
+        let other = "src/Other.jsx";
+        let sibling = "export default function Other(){return <p>Before</p>}";
+        graph.draft = Draft::from_sources(Site::from([
+            (name.into(), Arc::new(original.into())),
+            (other.into(), Arc::new(sibling.into())),
+        ]))
+        .unwrap();
+        graph.freeze().unwrap();
+        let tools = crate::tools::Tools::new(std::path::Path::new("."));
+        let mut prior = None;
+        for step in [2, 3, 4] {
+            let source = original.replace("+1", &format!("+{step}"));
+            let edit = Edit {
+                base: graph.draft.revision,
+                changes: BTreeMap::from([(name.to_owned(), Some(Change::Set(source)))]),
+            };
+            let mut pending = Pending::new(&graph.draft, &edit, prior.as_ref()).unwrap();
+            graph.apply(&edit).unwrap();
+            let next = pending
+                .patch(&tools, &site, &graph.draft, &graph.rules, None)
+                .unwrap();
+            let current = pending.boundary.as_ref().unwrap();
+            if let Some(previous) = &prior {
+                assert!(Arc::ptr_eq(current, previous.boundary.as_ref().unwrap()));
+                assert_ne!(site[super::binding::SCRIPT], next[super::binding::SCRIPT]);
+            }
+            assert!(current.imports["./price"].contains("value"));
+            site = next;
+            prior = Some(pending);
+        }
+        // A literal change in another root cannot replace the first root's script.
+        let switch = Edit {
+            base: graph.draft.revision,
+            changes: BTreeMap::from([(
+                other.to_owned(),
+                Some(Change::Set(sibling.replace("Before", "After"))),
+            )]),
+        };
+        assert!(Pending::new(&graph.draft, &switch, prior.as_ref()).is_none());
+        site.insert("app.js".into(), Arc::new("unrelated".into()));
+        assert!(
+            prior
+                .unwrap()
+                .patch(&tools, &site, &graph.draft, &graph.rules, None)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn child_imports_need_runtime_exports() {
+        let names = ["Title", "count"].map(String::from).into();
+        let accepts = |source| super::provides("src/Title.tsx", source, &names);
+        assert!(accepts(
+            "export function Title(){return <h1/>} export const count=2"
+        ));
+        assert!(!accepts(
+            "export default function Title(){return <h1/>} export const count=2"
+        ));
+        assert!(!accepts("export type Title=string;export const count=2"));
+        assert!(!accepts(
+            "export declare function Title():string;export const count=2"
+        ));
+    }
 
     #[test]
     fn helper_must_be_independent_of_module_discovery() {

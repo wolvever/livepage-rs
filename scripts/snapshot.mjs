@@ -7,7 +7,7 @@ import {tmpdir} from 'node:os';
 
 export async function snapshot(files,binary,run,mount,overlay,retain){
   const original=process.cwd();
-  const root=overlay?join(overlay.slot,'app'):mount?realpathSync(mount):mkdtempSync(join(tmpdir(),'livepage-build-'));
+  const root=overlay?join(overlay.slot,'app'):mount?realpathSync(mount):realpathSync(mkdtempSync(join(tmpdir(),'livepage-build-')));
   const cleanup=()=>{if(!mount)rmSync(root,{recursive:true,force:true})};
   process.once('exit',cleanup);
   function sync(next,binary,fresh=false){
