@@ -1,4 +1,7 @@
 // Keep framework tools warm during a burst. The Rust graph needs none for ordinary TSX edits.
+mod build;
+
+use crate::project::Site;
 use crate::vite_pool::{Layers, Overlay, delta};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
@@ -17,6 +20,7 @@ pub const ROOT: &str = env!("CARGO_MANIFEST_DIR");
 
 struct Job {
     input: Value,
+    files: Option<Site>,
     reply: SyncSender<Result<Reply>>,
 }
 
@@ -39,6 +43,8 @@ struct Reply {
     error: Option<String>,
     #[serde(default)]
     restart: bool,
+    #[serde(default)]
+    retained: bool,
 }
 
 impl Tools {
@@ -94,19 +100,25 @@ impl Tools {
     }
 
     pub fn run(&self, input: Value) -> Result<String> {
-        self.request(input)?.output.context("missing output")
+        self.request(input, None)?.output.context("missing output")
     }
 
-    pub fn site(&self, input: Value) -> Result<crate::project::Site> {
-        self.request(input)?.site.context("missing site")
+    pub fn site(&self, input: Value, files: Site) -> Result<Site> {
+        self.request(input, Some(files))?
+            .site
+            .context("missing site")
     }
 
-    fn request(&self, input: Value) -> Result<Reply> {
+    fn request(&self, input: Value, files: Option<Site>) -> Result<Reply> {
         let (reply, result) = mpsc::sync_channel(1);
         self.0
             .sender
             .get_or_init(|| self.start())
-            .send(Job { input, reply })
+            .send(Job {
+                input,
+                files,
+                reply,
+            })
             .map_err(|_| anyhow!("tool worker stopped"))?;
         result.recv().context("tool stopped before replying")?
     }
@@ -182,11 +194,15 @@ fn batch(
     };
     let mut input = child.stdin.take().context("missing tool input")?;
     let mut reader = BufReader::new(child.stdout.take().context("missing tool output")?);
+    let mut build = build::Build::default();
     let mut first = true;
     let pending = loop {
-        let mut response = String::new();
         let mut request = || -> Result<Reply> {
-            let mut line = serde_json::to_vec(&job.input)?;
+            let mut response = String::new();
+            let mut line = match &job.files {
+                Some(files) => build.encode(&job.input, files)?,
+                None => serde_json::to_vec(&job.input)?,
+            };
             line.push(b'\n');
             input.write_all(&line)?;
             reader.read_line(&mut response)?;
@@ -206,9 +222,6 @@ fn batch(
             }
             Ok(reply)
         });
-        if job.reply.send(result).is_err() || stopped {
-            break None;
-        }
         let idle_ms = match script {
             "vite-dev.mjs" if job.input["warm"] != true => None,
             "vite-dev.mjs" => Some(15000),
@@ -218,6 +231,15 @@ fn batch(
             }
             _ => Some(1500),
         };
+        if job.files.is_some() {
+            let retained = result.as_ref().is_ok_and(|r| r.retained);
+            build.remember(job.input, job.files.filter(|_| retained));
+        } else {
+            drop(job.input);
+        }
+        if job.reply.send(result).is_err() || stopped {
+            break None;
+        }
         let Some(next) = next_job(rx, idle_ms) else {
             break None;
         };

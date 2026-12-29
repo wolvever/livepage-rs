@@ -641,3 +641,15 @@ test('repeated dev reuses an explicit entry and rejects switching entries',async
   }
   assert.match(fail(app,'dev','--entry','Other.tsx','-d'),/switching entries/);
 });
+
+test('native build keeps import.meta.env.BASE_URL local to each export',async t=>{
+  const {app}=await setup(t);
+  await writeFile(join(app,'App.tsx'),'export default () => <h1>{import.meta.env.BASE_URL}</h1>');
+  run(app,'dev','-d');
+  assert.equal(raw(app,'preview').engine,'rust');
+  for(const base of ['./','/nested/','./']){
+    run(app,'build','--zip','release.zip','--base',base);
+    const js=execFileSync('unzip',['-p',join(app,'release.zip'),'assets/app-*.js'],{encoding:'utf8'});
+    assert.equal(js.includes('"BASE_URL":'+JSON.stringify(base)),true,base);
+  }
+});

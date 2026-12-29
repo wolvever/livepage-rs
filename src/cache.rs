@@ -99,6 +99,7 @@ fn stamp() -> blake3::Hasher {
             hash.update(include_bytes!("stylesheet.rs"));
             hash.update(include_bytes!("meta.rs"));
             hash.update(include_bytes!("resources.rs"));
+            hash.update(include_bytes!("css_assets.rs"));
             hash.update(include_bytes!("css_module.rs"));
             hash.update(include_bytes!("../Cargo.lock"));
             hash.update(include_bytes!("../package-lock.json"));

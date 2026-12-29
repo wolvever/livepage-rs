@@ -11,13 +11,20 @@ use std::path::Path;
 
 const LIMIT: u64 = 64 << 20;
 
-pub(crate) fn key(root: &Path, files: &Site) -> Option<blake3::Hash> {
+pub(crate) fn key(root: &Path, entry: &str, files: &Site) -> Option<blake3::Hash> {
     let vite = fs::read(root.join("node_modules/vite/package.json")).ok()?;
-    key_with_vite(root, files, &vite)
+    key_with_vite(root, entry, files, &vite)
 }
 
-pub(crate) fn key_with_vite(root: &Path, files: &Site, vite: &[u8]) -> Option<blake3::Hash> {
+pub(crate) fn key_with_vite(
+    root: &Path,
+    entry: &str,
+    files: &Site,
+    vite: &[u8],
+) -> Option<blake3::Hash> {
     let mut hash = blake3::Hasher::new();
+    hash.update(&entry.len().to_le_bytes())
+        .update(entry.as_bytes());
     hash.update(vite);
     hash.update(include_bytes!("../scripts/site.mjs"));
     hash.update(include_bytes!("../scripts/bindings.mjs"));
@@ -103,8 +110,8 @@ pub(crate) fn materialize(root: &Path, sources: &Site) -> Result<()> {
     Ok(())
 }
 
-pub fn read(root: &Path, files: &Site) -> Option<Site> {
-    Project::cached_page(root, &crate::cache::configured(root).ok()?, files)
+pub fn read(root: &Path, entry: &str, files: &Site) -> Option<Site> {
+    Project::cached_page(root, &crate::cache::configured(root).ok()?, entry, files)
         .or_else(|| {
             let starter =
                 std::path::PathBuf::from(fs::read_to_string(root.join(".livepage/starter")).ok()?);
@@ -113,19 +120,23 @@ pub fn read(root: &Path, files: &Site) -> Option<Site> {
             {
                 return None;
             }
-            Project::cached_page(&starter, &starter.join(".livepage/cache"), files)
+            Project::cached_page(&starter, &starter.join(".livepage/cache"), entry, files)
         })
         .map(|(_, site)| site)
 }
 
 // Opt in by preparing the checkout. Never persist per-workspace edits or
 // publish preview bytes as production files. One relative-base release per root.
-pub fn production(project: &Project, build: impl FnOnce() -> Result<Site>) -> Result<Site> {
+pub fn production(
+    project: &Project,
+    checkout: Site,
+    build: impl FnOnce(Site) -> Result<Site>,
+) -> Result<Site> {
     let Ok(dir) = crate::cache::configured(&project.root) else {
-        return build();
+        return build(checkout);
     };
-    let Some(id) = key(&project.root, &project.checkout()) else {
-        return build();
+    let Some(id) = key(&project.root, &project.graph.entry, &checkout) else {
+        return build(checkout);
     };
     let mut hash = blake3::Hasher::new();
     hash.update(b"production:./");
@@ -134,14 +145,14 @@ pub fn production(project: &Project, build: impl FnOnce() -> Result<Site>) -> Re
     if let Some(digest) = project.cache_digest {
         hash.update(&digest);
     } else if !fs::is_file(dir.join(format!(".{id}.ref"))) {
-        return build();
+        return build(checkout);
     }
     hash.update(id.as_bytes());
     let id = hash.finalize();
     if let Some(site) = read_bytes(&dir, "vite-release", id) {
         return Ok(site);
     }
-    let files = build()?;
+    let files = build(checkout)?;
     if let Err(e) = write(&dir, "vite-release", id, &files) {
         eprintln!("release cache: {e}")
     }

@@ -10,7 +10,9 @@ use downloads::{asset, download, review, site_file};
 pub mod site;
 mod viewer;
 mod vite;
-use crate::project::{CLIENT, Frame, HTML, Project, RUNTIME, environment, source_root};
+use crate::project::{
+    CLIENT, ClientMode, Frame, HTML, Project, RUNTIME, client_environment, source_root,
+};
 use crate::release::Release;
 use crate::store::{self, Database, Workspace};
 use anyhow::{Result, anyhow};
@@ -79,7 +81,7 @@ fn bootstrap(frame: &Frame) -> Result<Bytes> {
     use std::fmt::Write;
     let mut js = format!("{RUNTIME}\n{CLIENT}\n");
     let metadata = json!({"entry":frame.entry,"revision":frame.revision,"incomplete":frame.incomplete,
-            "env":environment(),"css":frame.css});
+            "env":client_environment(ClientMode::Preview),"css":frame.css});
     writeln!(js, "let first={metadata}; first.changes={{}};")?;
     for (path, patch) in frame.view.delta(None) {
         if let Some(unit) = patch {
@@ -711,7 +713,7 @@ pub(crate) fn update(
     let css = prev
         .is_none_or(|last| !Arc::ptr_eq(&frame.css, &last.css))
         .then_some(frame.css.as_str());
-    json!({"revision":frame.revision,"incomplete":frame.incomplete,"entry":entry,"env":prev.is_none().then(environment),
+    json!({"revision":frame.revision,"incomplete":frame.incomplete,"entry":entry,"env":prev.is_none().then(||client_environment(ClientMode::Preview)),
         "changes":frame.view.delta(prev.map(|f|&f.view)), "css":css,"runtime":runtime})
     .to_string()
 }
@@ -946,6 +948,37 @@ fn entry_preload(site: &crate::project::Site) -> Option<String> {
     ))
 }
 
+// A literal closing tag ends an HTML script even inside a JS string.
+// Also avoid the HTML parser's double-escaped script state and retain an
+// external URL for code that locates its assets via currentScript.
+fn inline_script(source: &str) -> bool {
+    let has_comment = source.contains("<!--");
+    !source.contains(['\0', '\r'])
+        && !source.contains("currentScript")
+        && !source.split('<').skip(1).any(|part| {
+            (has_comment || part.starts_with('/'))
+                && part
+                    .strip_prefix('/')
+                    .unwrap_or(part)
+                    .get(..6)
+                    .is_some_and(|tag| tag.eq_ignore_ascii_case("script"))
+        })
+}
+
+#[test]
+fn script_markup_requires_external_loading() {
+    assert!(inline_script("a < b && c > 2"));
+    assert!(inline_script(r#"el.innerHTML = "<script><\/script>""#));
+    for code in [
+        "'</sCriPt >'",
+        "'<!--<SCRIPT>'",
+        "document.currentScript.src",
+        "a\0",
+    ] {
+        assert!(!inline_script(code));
+    }
+}
+
 fn inline_document(frame: &Frame) -> Option<Bytes> {
     // Skip serialization when the code alone exceeds the inline budget.
     let code: usize = frame.view.modules.values().map(|m| m.code.len()).sum();
@@ -953,23 +986,20 @@ fn inline_document(frame: &Frame) -> Option<Bytes> {
     if app > INLINE_LIMIT {
         return None;
     }
-    // A large dependency bundle need not block delivery of the app graph
-    // until after the WebSocket handshake and a second template request.
-    // Large runtime scripts can stream from the existing Arc. Avoid three
-    // copies through JSON, HTML and the browser's inline script text.
-    let external = frame.vendor.len() > 48 * 1024 || app + frame.vendor.len() > INLINE_LIMIT;
-    let runtime = (!external).then_some(frame.vendor.as_str());
+    // Keep tiny runtimes in the frame. Larger bundles must not pass
+    // through both JSON and an inline script allocation.
+    let separate = frame.vendor.len() > 48 * 1024 || app + frame.vendor.len() > INLINE_LIMIT;
+    let runtime = (!separate).then_some(frame.vendor.as_str());
     let payload = update(&frame.entry, frame, None, runtime);
     if payload.len() > INLINE_LIMIT {
         return None;
     }
     // A literal script end tag in a module cannot terminate the data element.
     let data = payload.replace('<', "\\u003c");
-    let vendor = if external {
-        r#"<script src="./vendor.js"></script>"#
-    } else {
-        ""
-    };
+    let embed = separate
+        && frame.site.is_none()
+        && data.len() + frame.vendor.len() <= INLINE_LIMIT
+        && inline_script(&frame.vendor);
     // Start the inner document while the browser is parsing the viewer.
     // The initial frame is selected by the server, never by a user path.
     let early = if frame.site.as_ref().is_some_and(|files| {
@@ -999,10 +1029,31 @@ fn inline_document(frame: &Frame) -> Option<Bytes> {
     } else {
         client()
     };
-    let scripts = format!(
-        r#"{early}{vendor}<script id="lp-first" type="application/json">{data}</script><script>{client}</script>"#
+    let (start, end) = HTML.split_once(TAGS)?;
+    let mut html = String::with_capacity(
+        HTML.len()
+            + early.len()
+            + data.len()
+            + client.len()
+            + 192
+            + if embed { frame.vendor.len() } else { 0 },
     );
-    Some(Bytes::from(HTML.replace(TAGS, &scripts)))
+    html.push_str(start);
+    html.push_str(&early);
+    if embed {
+        html.push_str("<script data-livepage-vendor>");
+        html.push_str(&frame.vendor);
+        html.push_str("\n;document.currentScript?.remove()</script>");
+    } else if separate {
+        html.push_str(r#"<script src="./vendor.js"></script>"#);
+    }
+    html.push_str(r#"<script id="lp-first" type="application/json">"#);
+    html.push_str(&data);
+    html.push_str("</script><script>");
+    html.push_str(&client);
+    html.push_str("</script>");
+    html.push_str(end);
+    Some(Bytes::from(html))
 }
 
 fn inner_route(app: &App, headers: &HeaderMap) -> bool {

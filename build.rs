@@ -6,6 +6,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // An empty project can start without reading npm files from the SSD.
     // The linker shares read-only pages across service processes.
     let out = PathBuf::from(env::var("OUT_DIR")?);
+    // Keep the install identity with each bundled runtime. A shared mount
+    // can be upgraded in place while an older binary is still in service.
+    for name in ["react", "react-dom", "vue"] {
+        let manifest = PathBuf::from("node_modules")
+            .join(name)
+            .join("package.json");
+        println!("cargo:rerun-if-changed={}", manifest.display());
+        fs::write(
+            out.join(format!("{name}.json")),
+            fs::read(manifest).unwrap_or_default(),
+        )?;
+    }
     for name in ["react.js", "vue.js"] {
         let file = PathBuf::from("node_modules/.cache/livepage").join(name);
         println!("cargo:rerun-if-changed={}", file.display());

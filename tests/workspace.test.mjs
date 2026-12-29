@@ -555,3 +555,18 @@ test('a small module graph stays inline even when the vendor script is large',as
   await page.goto(w.previewUrl);
   assert.equal(await page.locator('#root').textContent(),'hello');
 });
+
+test('a framework-sized native preview mounts without fetching the vendor again',async t=>{
+  const {start}=await fixture(t,'App.tsx','export default function App(){return <h1>Initial page</h1>}');
+  const w=await rpc(await start('pool'),'workspaces',{});
+  const {chromium}=await import('playwright-core');
+  const browser=await chromium.launch({channel:'chrome'});
+  t.after(()=>browser.close());
+  const page=await browser.newPage();
+  let requests=0;
+  page.on('request',r=>{if(new URL(r.url()).pathname==='/vendor.js')requests++});
+  await page.goto(w.url);
+  await page.getByRole('heading',{name:'Initial page'}).waitFor({timeout:5000});
+  assert.equal(requests,0);
+  assert.equal(await page.locator('script[data-livepage-vendor]').count(),0);
+});

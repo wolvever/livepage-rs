@@ -1,9 +1,9 @@
 // A replacement React module can use the prepared Vite namespaces, new
-// private TS helpers and plain styles. Never evaluate arbitrary library code
+// private React children, TS helpers and plain styles. Never evaluate arbitrary library code
 // in the server or patch the original production files.
 use super::binding;
 use crate::project::{Site, sha256};
-use livepage_rs::{Draft, Unit, compile};
+use livepage_rs::{Draft, Imports, Rules, Unit};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -27,7 +27,7 @@ pub(crate) fn unreferenced(draft: &Draft, site: &Site, base: &Site) -> bool {
         return false;
     }
     for (i, path) in paths.enumerate() {
-        let Some((stem, "css" | "ts" | "js")) = path.rsplit_once('.') else {
+        let Some((stem, "css" | "ts" | "js" | "tsx" | "jsx")) = path.rsplit_once('.') else {
             return false;
         };
         if i >= 8 || !path.starts_with("src/") || base.contains_key(path) || !draft.contains(path) {
@@ -157,6 +157,7 @@ pub(super) fn stylesheet(site: &Site, name: &str, old: &str, new: &str) -> Optio
 
 fn safe_source(text: &str) -> bool {
     text.len() <= 128 * 1024
+        && !text.contains("@jsx")
         && !text.contains("import.meta")
         && !text.contains("import(")
         && !text.contains("require(")
@@ -204,7 +205,8 @@ pub(super) struct Replacement<'a> {
     pub name: &'a str,
     pub key: &'a str,
     pub added: &'a BTreeSet<String>,
-    pub before: &'a Unit,
+    pub rules: &'a Rules,
+    pub before: &'a Imports,
     pub after: &'a Unit,
 }
 
@@ -218,11 +220,7 @@ impl Replacement<'_> {
         let mut used = BTreeSet::new();
         for (id, names) in &self.after.imports {
             if matches!(id.as_str(), "react" | "react/jsx-runtime")
-                || self
-                    .before
-                    .imports
-                    .get(id)
-                    .is_some_and(|old| names.is_subset(old))
+                || self.before.get(id).is_some_and(|old| names.is_subset(old))
             {
                 continue;
             }
@@ -246,11 +244,24 @@ impl Replacement<'_> {
                     css.push('\n');
                     locals.push_str(&format!("if(id==={literal})return {{}};"));
                 } else {
-                    if !safe_source(&text) || !path.ends_with(".ts") && !path.ends_with(".js") {
+                    // The parent supplies its own React and JSX runtime. Other
+                    // dependencies need Vite's resolver and module identity.
+                    if !safe_source(&text)
+                        || !matches!(
+                            path.rsplit_once('.'),
+                            Some((_, "ts" | "js" | "tsx" | "jsx"))
+                        )
+                    {
                         return None;
                     }
-                    let unit = compile(path, &text).ok()?;
+                    if self.rules.replaces_source(path)
+                        || !super::component::provides(path, &text, names)
+                    {
+                        return None;
+                    }
+                    let unit = self.rules.compile(path, &text).ok()?;
                     if unit.vite
+                        || index.tailwind && !covered(site, &css, &unit)
                         || unit
                             .imports
                             .keys()
@@ -298,6 +309,43 @@ impl Replacement<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use livepage_rs::compile;
+    #[test]
+    fn new_react_child_requires_prepared_styles_and_shared_dependencies() {
+        let name = "src/Card.tsx";
+        let mut site = Site::from([
+            ("index.html".into(), "<head></head>".to_owned().into()),
+            (
+                INDEX.into(),
+                r#"{"alias":true,"tailwind":true,"modules":[]}"#.to_owned().into(),
+            ),
+        ]);
+        let change = Replacement {
+            name: "src/App.tsx",
+            key: "app",
+            added: &BTreeSet::from([name.to_owned()]),
+            rules: &Rules::default(),
+            before: &Imports::new(),
+            after: &compile(
+                "src/App.tsx",
+                "import Card from '@/Card';export default function App(){return <Card/>}",
+            )
+            .unwrap(),
+        };
+        let child = |text: &str| {
+            Draft::from_sources(Site::from([(name.into(), text.to_owned().into())])).unwrap()
+        };
+        let card = child("export default function Card(){return <div className='p-2'/>}");
+        assert!(change.patch(&site, &card).is_none());
+        site.insert("style.css".into(), ".p-2{}".to_owned().into());
+        assert!(change.patch(&site, &card).is_some());
+        let missing = child("export function Card(){return <div/>}");
+        assert!(change.patch(&site, &missing).is_none());
+        let unknown =
+            child("import Button from './button';export default function Card(){return <Button/>}");
+        assert!(change.patch(&site, &unknown).is_none());
+    }
+
     #[test]
     fn retain_transformed_rules_when_appending_css() {
         let file = "src/card.css";

@@ -116,7 +116,9 @@ test('a large starter retains only reachable transforms and resolves new or dele
   await writeFile(join(root, 'src/unused.tsx'), 'unfinished <');
   assert.equal(warm(root, entry, noNode).compiled, 1001);
   assert.equal(warm(root, entry, noNode).reused, 1001);
-  await writeFile(join(root, 'src/page0.tsx'), 'export const moved=true;');
+  await writeFile(join(root, 'src/page0.tsx'), 'export const lower=true;');
+  assert.equal(warm(root, entry, noNode).reused, 1001);
+  await writeFile(join(root, 'src/page0.js'), 'export const moved=true;');
   assert.equal(warm(root, entry, noNode).compiled, 1);
   await rm(join(root, 'src/page1.ts'));
   assert.throws(() => warm(root, entry, noNode), /cannot resolve/);
@@ -124,7 +126,7 @@ test('a large starter retains only reachable transforms and resolves new or dele
   assert.equal(warm(root, entry, noNode).reused, 1001);
   const output = join(dir, 'built');
   execFileSync(bin, ['build',root,'--entry',entry,'--mode','client','--outDir',output], {env: noNode});
-  assert.match(await readFile(join(output, 'app.js'), 'utf8'), /page0\.tsx/);
+  assert.match(await readFile(join(output, 'app.js'), 'utf8'), /page0\.js/);
 });
 
 test('corruption is a miss and cache write failures do not block a normal build', async (t) => {
@@ -319,15 +321,15 @@ test('disk builds read only reachable sources and refresh import resolution',asy
   const entry='src/main.ts', output=join(dir,'out');
   const write=(name,text)=>writeFile(join(root,'src',name),text);
   await write('main.ts','import {value} from "./part"; export default (el:Element)=>el.textContent=value');
-  await write('part.js','export const value="old-js"');
+  await write('part.ts','export const value="old-ts"');
   await write('unrelated.ts',' '.repeat(4*1024*1024+1));
   assert.equal(warm(root,entry,noNode).compiled,2);
-  await write('part.ts','export const value="new-ts"');
+  await write('part.js','export const value="new-js"');
   const stats=warm(root,entry,noNode);
   assert.equal(stats.compiled,1);
   assert.equal(stats.reused,1);
   execFileSync(bin,['build',root,'--entry',entry,'--mode','client','--outDir',output],{env:noNode});
-  assert.match(await readFile(join(output,'app.js'),'utf8'),/new-ts/);
+  assert.match(await readFile(join(output,'app.js'),'utf8'),/new-js/);
   await rm(join(root,'src/part.ts'));
   await rm(join(root,'src/part.js'));
   await writeFile(join(dir,'else.ts'),'export const value="external"');

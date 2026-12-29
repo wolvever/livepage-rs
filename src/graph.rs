@@ -186,7 +186,7 @@ impl Graph {
                 if edit.changes.len() == 1
                     && matches!(
                         key.rsplit('.').next(),
-                        Some("js" | "mjs" | "ts" | "jsx" | "tsx")
+                        Some("js" | "mjs" | "ts" | "mts" | "jsx" | "tsx")
                     )
                     && !self.draft.is_open()
                     && trivia(append, tail) =>
@@ -242,21 +242,34 @@ impl Graph {
             }
         }
         let base = parts.join("/");
-        for suffix in [
-            "",
-            ".tsx",
-            ".ts",
-            ".jsx",
-            ".js",
-            ".vue",
-            "/index.tsx",
-            "/index.ts",
-            "/index.jsx",
-            "/index.js",
-        ] {
-            let key = format!("{base}{suffix}");
-            if self.draft.contains(&key) || self.media.contains_key(&key) || load(self, &key)? {
-                return Ok(key);
+        // Match Vite's exact-file and TypeScript output substitution order.
+        // Use the same probes for the draft and a one-shot build from disk.
+        let mut found = |key: &str| -> Result<bool> {
+            Ok(self.draft.contains(key) || self.media.contains_key(key) || load(self, key)?)
+        };
+        if found(&base)? {
+            return Ok(base);
+        }
+        if let Some((stem, extension)) = base.rsplit_once('.') {
+            let alternatives: &[&str] = match extension {
+                "js" => &["ts", "tsx"],
+                "jsx" => &["tsx"],
+                "mjs" => &["mts"],
+                _ => &[],
+            };
+            for extension in alternatives {
+                let key = format!("{stem}.{extension}");
+                if found(&key)? {
+                    return Ok(key);
+                }
+            }
+        }
+        for prefix in ["", "/index"] {
+            for extension in ["mjs", "js", "mts", "ts", "jsx", "tsx", "json", "vue"] {
+                let key = format!("{base}{prefix}.{extension}");
+                if found(&key)? {
+                    return Ok(key);
+                }
             }
         }
         bail!("{path}: cannot resolve {spec}")
@@ -351,6 +364,7 @@ impl Graph {
         if let Some((prev, base)) = previous
             && base.checked_add(1) == Some(self.draft.revision)
             && let Some(path) = self.single.take()
+            && !path.ends_with(".svg")
             && let Some(old) = prev.modules.get(&path)
             && !prev
                 .modules
@@ -387,12 +401,14 @@ impl Graph {
         let mut links = BTreeMap::<String, BTreeMap<String, String>>::new();
         let mut packages = Imports::new();
         let mut styles = Vec::new();
+        let mut has_css = false;
         let mut pending = vec![self.entry.to_owned()];
         while let Some(path) = pending.pop() {
             if modules.contains_key(&path) {
                 continue;
             }
             let unit = self.unit(&path, &mut sfc)?;
+            has_css |= !unit.css.is_empty();
             if !unit.css.is_empty() || !unit.styles.is_empty() {
                 styles.push(path.clone());
             }
@@ -490,7 +506,32 @@ impl Graph {
                 packages.entry(dep.into()).or_default().insert(name.into());
             }
         }
-        let css = resources::styles(styles, &modules, &links)?;
+        let css = if !has_css {
+            String::new()
+        } else {
+            resources::styles(styles, &modules, &links, |id, spec| {
+                use base64::{Engine, engine::general_purpose::STANDARD};
+                if let Some(asset) = spec.strip_prefix('/')
+                    && self.public.contains(asset)
+                {
+                    return Ok(spec.to_owned());
+                }
+                let alias = self.alias(spec);
+                let target = self.resolve(id, alias.as_deref().unwrap_or(spec), &mut load)?;
+                if let Some((mime, data)) = self.media.get(&target) {
+                    return Ok(format!("data:{mime};base64,{data}"));
+                }
+                if target.ends_with(".svg")
+                    && let Some(text) = self.draft.text(&target)
+                {
+                    return Ok(format!(
+                        "data:image/svg+xml;base64,{}",
+                        STANDARD.encode(text.as_bytes())
+                    ));
+                }
+                bail!("{id}: cannot resolve CSS asset {spec}")
+            })?
+        };
         self.cache.retain(|key, _| modules.contains_key(key));
         Ok(Snapshot {
             modules,

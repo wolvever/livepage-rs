@@ -36,6 +36,8 @@ pub const HTML: &str = r#"<!DOCTYPE html><html><head><meta charset="utf-8"><meta
 type Styles = Arc<Mutex<std::collections::VecDeque<(u64, Arc<String>)>>>;
 pub type Site = BTreeMap<String, Arc<String>>;
 
+type ViteOutput = (ViteConfig, String, Arc<Release>);
+
 pub struct Frame {
     pub entry: String,
     pub site: Option<Arc<Site>>,
@@ -50,8 +52,8 @@ pub struct Frame {
     pub css: Arc<String>,
     style_key: u64,
     pub prepared: Option<Arc<Prepared>>,
-    release: Mutex<Option<Arc<Release>>>,
-    vite_output: Mutex<std::collections::VecDeque<(String, Arc<Release>)>>,
+    release: Mutex<Option<(String, Arc<Release>)>>,
+    vite_output: Mutex<Vec<ViteOutput>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +87,7 @@ pub struct Project {
     imports_only: bool,
     pub root: PathBuf,
     pub assets: Arc<Site>,
+    public_index: Arc<once_cell::sync::OnceCell<Release>>,
     pub objects: Arc<objects::Objects>,
     inputs: Arc<Site>,
     transforms: crate::inputs::Transforms,
@@ -101,6 +104,28 @@ pub fn environment() -> BTreeMap<String, String> {
         .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
         .filter(|(k, _)| k.starts_with("VITE_"))
         .collect()
+}
+
+// Keep Vite's public strings and typed client flags separate from cache keys.
+pub enum ClientMode<'a> {
+    Preview,
+    Build(&'a str),
+    Prerender,
+}
+
+pub fn client_environment(mode: ClientMode<'_>) -> serde_json::Value {
+    let preview = matches!(mode, ClientMode::Preview);
+    let mut values = json!(environment());
+    values["MODE"] = json!(if preview { "development" } else { "production" });
+    values["BASE_URL"] = json!(match mode {
+        ClientMode::Preview => "/",
+        ClientMode::Build(url) => url,
+        ClientMode::Prerender => "./",
+    });
+    values["DEV"] = json!(preview);
+    values["PROD"] = json!(!preview);
+    values["SSR"] = json!(matches!(mode, ClientMode::Prerender));
+    values
 }
 
 pub fn source_root(root: &Path, entry: &str) -> PathBuf {
@@ -200,12 +225,27 @@ fn load(
     Ok(())
 }
 
+fn shared_install(modules: &Path, runtime: &str) -> bool {
+    let matches = |name: &str, expected: &[u8]| {
+        !expected.is_empty()
+            && fs::read(modules.join(name).join("package.json")).is_ok_and(|data| data == expected)
+    };
+    if runtime == "react.js" {
+        matches(
+            "react",
+            include_bytes!(concat!(env!("OUT_DIR"), "/react.json")),
+        ) && matches(
+            "react-dom",
+            include_bytes!(concat!(env!("OUT_DIR"), "/react-dom.json")),
+        )
+    } else {
+        matches("vue", include_bytes!(concat!(env!("OUT_DIR"), "/vue.json")))
+    }
+}
+
 fn runtime(root: &Path, view: &Snapshot) -> Option<Arc<String>> {
     static REACT: OnceLock<Option<Arc<String>>> = OnceLock::new();
     static VUE: OnceLock<Option<Arc<String>>> = OnceLock::new();
-    if root.join("package.json").exists() || root.join("node_modules").exists() {
-        return None;
-    }
     let (slot, name, bundled) = if view.packages.keys().all(|p| {
         matches!(
             p.as_str(),
@@ -226,6 +266,16 @@ fn runtime(root: &Path, view: &Snapshot) -> Option<Arc<String>> {
     } else {
         return None;
     };
+    // A sandbox can mount the same frozen dependencies used to prepare
+    // the bundled runtimes. Never substitute a different project install.
+    let modules = root.join("node_modules");
+    if (fs::is_dir(&modules) || fs::is_file(root.join("package.json")))
+        && (fs::canonicalize(&modules).ok()?
+            != fs::canonicalize(Path::new(ROOT).join("node_modules")).ok()?
+            || !shared_install(&modules, name))
+    {
+        return None;
+    }
     slot.get_or_init(|| {
         if !bundled.is_empty() {
             return Some(Arc::new(bundled.to_owned()));
@@ -263,6 +313,8 @@ pub(crate) fn detect(mut exists: impl FnMut(&str) -> bool) -> Option<String> {
         "main.js",
         "src/main.ts",
         "src/main.js",
+        "src/main.mts",
+        "src/main.mjs",
     ]
     .into_iter()
     .find(|name| exists(name))
@@ -305,21 +357,13 @@ fn disk_entry(root: &Path, index: &mut Checkout) -> Option<String> {
         let name = format!("vite.config.{ext}");
         if fs::present(&root.join(&name))
             && !small_text(&name).is_some_and(|text| {
-                let compact: String = text
-                    .trim()
-                    .trim_end_matches(';')
-                    .split_whitespace()
-                    .collect();
-                text.contains("@vitejs/plugin-vue")
-                    && (compact.ends_with("defineConfig({plugins:[vue()],})")
-                        || compact.ends_with("defineConfig({plugins:[vue()]})")
-                        || compact.ends_with("default{plugins:[vue()]}"))
+                text.contains("@vitejs/plugin-vue") && livepage_rs::Rules::parse(&text).is_some()
             })
         {
             return Some(entry);
         }
     }
-    for main in ["src/main.ts", "src/main.js"] {
+    for main in ["src/main.ts", "src/main.js", "src/main.mts", "src/main.mjs"] {
         if body == format!(r#"<divid="app"></div><scripttype="module"src="/{main}"></script>"#)
             && small_text(main).is_some_and(|text| {
                 text.contains("createApp")
@@ -336,7 +380,7 @@ fn disk_entry(root: &Path, index: &mut Checkout) -> Option<String> {
 pub(crate) fn history(path: &str, source: &str) -> bool {
     matches!(
         path.rsplit('.').next(),
-        Some("jsx" | "tsx" | "js" | "ts" | "vue")
+        Some("jsx" | "tsx" | "js" | "ts" | "mts" | "mjs" | "vue")
     ) && (source.contains("createWebHistory()")
         || (source.contains("BrowserRouter")
             && source.contains("react-router")
@@ -439,7 +483,7 @@ impl Project {
 
     pub fn open(root: PathBuf, entry: String) -> Result<Self> {
         let dir = crate::cache::configured(&root).ok();
-        Ok(Self::indexed(root, entry, dir.as_deref(), None)?.0)
+        Ok(Self::indexed(root, Some(entry), dir.as_deref(), None)?.0)
     }
 
     pub fn prepare_checkout(
@@ -448,9 +492,6 @@ impl Project {
         dir: &Path,
         usage: &Usage,
     ) -> Result<Self> {
-        let entry = entry
-            .or_else(|| disk_entry(&root, &mut Checkout::default()))
-            .unwrap_or_else(|| "index.html".into());
         Ok(Self::indexed(root, entry, Some(dir), Some(usage))?.0)
     }
 
@@ -462,7 +503,9 @@ impl Project {
     ) -> Result<serde_json::Value> {
         let entry = entry.or_else(|| disk_entry(&root, &mut Checkout::default()));
         let (mut project, unchanged) = match entry {
-            Some(name) if document(&name) => Self::indexed(root, name, Some(dir), Some(&usage))?,
+            Some(name) if document(&name) => {
+                Self::indexed(root, Some(name), Some(dir), Some(&usage))?
+            }
             other => (Self::for_build(root, other)?, false),
         };
         let mut value = serde_json::to_value(project.warm(dir, usage)?)?;
@@ -479,13 +522,16 @@ impl Project {
 
     fn indexed(
         root: PathBuf,
-        entry: String,
+        entry: Option<String>,
         cache: Option<&Path>,
         usage: Option<&Usage>,
     ) -> Result<(Self, bool)> {
         let mut index = cache
             .map(|dir| Checkout::open(dir, usage))
             .unwrap_or_default();
+        let entry = entry
+            .or_else(|| disk_entry(&root, &mut index))
+            .unwrap_or_else(|| "index.html".into());
         let project = Self::load_checkout(root, entry, &mut index)?;
         let unchanged = if let (Some(dir), Some(_)) = (cache, usage) {
             project.save_checkout(index, dir)?
@@ -529,7 +575,7 @@ impl Project {
 
     fn from_parts(root: PathBuf, mut graph: Graph, inputs: Arc<Site>, assets: Arc<Site>) -> Self {
         let mut transforms = crate::inputs::transforms(&inputs);
-        let mut aliases = crate::inputs::aliases(&inputs);
+        let (mut aliases, complete_paths) = crate::inputs::aliases(&inputs);
         let mut configs = inputs
             .iter()
             .filter(|(k, _)| k.starts_with("vite.config.") && !k.contains(".dev."));
@@ -537,6 +583,7 @@ impl Project {
             && let Some((_, text)) = configs.next()
             && configs.next().is_none()
             && let Some(plan) = livepage_rs::Rules::parse(text)
+            && (!plan.tsconfig_paths || complete_paths)
         {
             aliases.extend(plan.aliases.clone());
             graph.rules = Arc::new(plan);
@@ -576,6 +623,7 @@ impl Project {
             inputs,
             transforms,
             assets,
+            public_index: Arc::default(),
             tools: Tools::new(&root),
             dev: None,
             root,
@@ -598,8 +646,10 @@ impl Project {
     }
 
     pub fn vite_from_cache(mut self, dir: &Path) -> Result<Self> {
-        let (digest, site) = Self::cached_page(&self.root, dir, &self.checkout())
-            .ok_or_else(|| anyhow::anyhow!("missing or stale page, run livepage cache --vite"))?;
+        let (digest, site) =
+            Self::cached_page(&self.root, dir, &self.graph.entry, &self.checkout()).ok_or_else(
+                || anyhow::anyhow!("missing or stale page, run livepage cache --vite"),
+            )?;
         self.cache_digest = Some(digest);
         self.site(Backend::Prepared(Arc::new(site)))?;
         self.freeze_vite()
@@ -717,9 +767,9 @@ impl Project {
             site
         } else if self.cached_vite && self.frame.is_none() {
             Arc::new(
-                crate::prepared::read(&self.root, &self.checkout()).ok_or_else(|| {
-                    anyhow::anyhow!("missing or stale page, run livepage cache --vite")
-                })?,
+                crate::prepared::read(&self.root, &self.graph.entry, &self.checkout()).ok_or_else(
+                    || anyhow::anyhow!("missing or stale page, run livepage cache --vite"),
+                )?,
             )
         } else if let Some(dev) = &self.dev {
             let draft = &self.graph.draft;
@@ -734,7 +784,8 @@ impl Project {
             );
             if self.frame.is_none()
                 && changes.is_empty()
-                && let Some(site) = crate::prepared::read(&self.root, &dev.layers.files)
+                && let Some(site) =
+                    crate::prepared::read(&self.root, &self.graph.entry, &dev.layers.files)
             {
                 if crate::limits::can_warm(&site) {
                     dev.warm(changes);
@@ -802,24 +853,30 @@ impl Project {
             } else {
                 release.add_assets(&self.tasks())?;
             }
-            release.add_assets(&self.assets)?;
+            if !self.assets.is_empty() {
+                // Public inputs are immutable across revisions and workspace clones.
+                let public = self
+                    .public_index
+                    .get_or_try_init(|| Release::site(&self.assets))?;
+                release.add_public(public);
+            }
             let mut external = Site::new();
             self.objects.include(&mut external, "")?;
             release.add_assets(&external)?;
             Ok(Arc::new(release))
         };
         let build = || {
-            let generate = || self.vite(base, preset);
+            let files = self.checkout();
+            let generate = |files| self.vite_with_files(base, preset, files);
             if self.graph.draft.revision == 0 && base == "./" && preset == ViteConfig::Project {
-                assemble(crate::prepared::production(self, generate)?)
+                assemble(crate::prepared::production(self, files, generate)?)
             } else {
-                assemble(generate()?)
+                assemble(generate(files)?)
             }
         };
         if self.frame.is_none() && self.graph.draft.revision == 0 {
             return build();
         }
-        let key = format!("{preset:?}:{base}");
         let frame = self
             .frame
             .as_ref()
@@ -829,7 +886,10 @@ impl Project {
             .vite_output
             .lock()
             .map_err(|_| anyhow::anyhow!("build unavailable"))?;
-        if let Some((_, release)) = slot.iter().find(|(url, _)| url == &key) {
+        if let Some((_, _, release)) = slot
+            .iter()
+            .find(|(kind, url, _)| *kind == preset && url == base)
+        {
             return Ok(Arc::clone(release));
         }
         let release = if frame.vite
@@ -852,21 +912,22 @@ impl Project {
         // The frame owns one revision. Keep both its relative export and
         // one alternate base, without evicting either on each switch.
         if slot.len() == 2 {
-            slot.pop_front();
+            let keep_first = slot[0].0 == ViteConfig::Project && slot[0].1 == "./";
+            slot.remove(usize::from(keep_first));
         }
-        slot.push_back((key, Arc::clone(&release)));
+        slot.push((preset, base.to_owned(), Arc::clone(&release)));
         Ok(release)
     }
 
     pub(crate) fn vite(&self, base: &str, preset: ViteConfig) -> Result<Site> {
-        let mut files = self.checkout();
+        self.vite_with_files(base, preset, self.checkout())
+    }
+
+    fn vite_with_files(&self, base: &str, preset: ViteConfig, mut files: Site) -> Result<Site> {
         self.objects.include(&mut files, "public/")?;
-        let binary = files
-            .keys()
-            .filter(|p| crate::assets::mime(p).is_some())
-            .collect::<Vec<_>>();
         let site = self.tools.site(
-            json!({"vite":files,"binary":binary,"entry":self.graph.entry,"base":base,"preset":preset==ViteConfig::Web,"preview":preset==ViteConfig::Prepared,"owner":self.host}),
+            json!({"base":base,"preset":preset==ViteConfig::Web,"preview":preset==ViteConfig::Prepared,"owner":self.host}),
+            files,
         )?;
         ensure!(
             site.contains_key("index.html"),
@@ -906,7 +967,7 @@ impl Project {
         let html = self.graph.draft.text(&self.graph.entry).unwrap_or_default();
         self.transforms.project
             || html.contains("<script")
-                && [".tsx", ".jsx", ".vue", ".ts\"", ".ts'"]
+                && [".tsx", ".jsx", ".vue", ".ts\"", ".ts'", ".mts\"", ".mts'"]
                     .iter()
                     .any(|suffix| html.contains(suffix))
     }
@@ -1015,6 +1076,7 @@ impl Project {
             && let Some(frame) = &self.frame
             && frame.dev_port.is_none()
             && let Some(site) = &frame.site
+            && !self.transforms.scripts
             && (crate::prepared::rewrite::unreferenced(&self.graph.draft, site, &layers.files)
                 || self.dev.is_none()
                     && crate::prepared::component::standalone(&self.graph.draft, &layers.files))
@@ -1073,6 +1135,7 @@ impl Project {
                 text,
             )
         };
+        let mut profile = crate::profile::Startup::start();
         let render = if self.imports_only {
             self.graph.render_from(compile_vue, |graph, name| {
                 if !load_import(&self.root, graph, name)? {
@@ -1100,6 +1163,7 @@ impl Project {
             }
             Err(error) => return Err(error),
         };
+        profile.mark("native-graph");
         // Native styles are inlined, so a relative @import would otherwise
         // resolve against the page URL and skip project PostCSS transforms.
         if !view.css.is_empty()
@@ -1163,6 +1227,7 @@ impl Project {
             Arc::new(tools.run(json!({"packages":view.packages}))?)
         };
 
+        profile.mark("native-dependencies");
         let utilities = uses_tailwind(&view);
         let mut hash = DefaultHasher::new();
         view.css.hash(&mut hash);
@@ -1205,6 +1270,7 @@ impl Project {
         } else {
             Arc::clone(&view.css)
         };
+        profile.mark("native-css");
         let frame = Arc::new(Frame {
             tasks: self.tasks(),
             entry: self.graph.entry.to_owned(),
@@ -1271,7 +1337,7 @@ impl Project {
         );
         fs::write(out.join("vendor.js"), frame.vendor.as_bytes())?;
         fs::write(out.join("style.css"), frame.css.as_bytes())?;
-        fs::write(out.join("app.js"), self.script(&frame, output)?)?;
+        fs::write(out.join("app.js"), self.script(&frame, output, "./")?)?;
         if browser {
             let mut files = vec!["livepage.js", "livepage_bg.wasm"];
             if has_vue {
@@ -1336,8 +1402,16 @@ impl Project {
     }
 
     pub fn output(&mut self, base: u64, mode: &str) -> Result<Arc<Release>> {
-        let mut release = self.generate(base, mode)?;
-        if matches!(mode, "web" | "vite") || self.dev.is_some() || self.cached_vite {
+        self.output_at(base, mode, "./")
+    }
+
+    pub fn output_at(&mut self, base: u64, mode: &str, url: &str) -> Result<Arc<Release>> {
+        let mut release = self.generate(base, mode, url)?;
+        if matches!(mode, "web" | "vite")
+            || self.dev.is_some()
+            || self.cached_vite
+            || mode == "client" && self.frame.as_ref().is_some_and(|f| f.site.is_none())
+        {
             return Ok(release);
         }
         if let Some(frame) = &self.frame
@@ -1351,7 +1425,7 @@ impl Project {
         Ok(release)
     }
 
-    fn generate(&mut self, base: u64, mode: &str) -> Result<Arc<Release>> {
+    fn generate(&mut self, base: u64, mode: &str, url: &str) -> Result<Arc<Release>> {
         ensure!(base == self.graph.draft.revision, "revision conflict");
         let frame = self
             .frame
@@ -1362,7 +1436,7 @@ impl Project {
             || mode == "client" && (self.dev.is_some() || self.cached_vite)
         {
             return self.vite_release(
-                "./",
+                url,
                 if mode == "web" {
                     ViteConfig::Web
                 } else {
@@ -1382,13 +1456,13 @@ impl Project {
             return Ok(Arc::new(Release::site(&files)?));
         }
         if mode == "client" {
-            return self.release(base);
+            return self.release(base, url);
         }
         if mode == "chunks" {
             let mut files = BTreeMap::new();
             let mut html = static_html();
             let entry = serde_json::to_string(&self.graph.entry)?;
-            let env = serde_json::to_string(&environment())?;
+            let env = serde_json::to_string(&client_environment(ClientMode::Build(url)))?;
             files.insert(
                 "app.js".into(),
                 Arc::new(format!(
@@ -1412,7 +1486,7 @@ impl Project {
         }
         ensure!(matches!(mode, "static" | "hydrate"), "unknown release mode");
         let body = self.tools.run(
-            json!({"render":self.graph.entry,"modules":frame.view.delta(None),"env":environment()}),
+            json!({"render":self.graph.entry,"modules":frame.view.delta(None),"env":client_environment(ClientMode::Prerender)}),
         )?;
         let mut html = static_html();
         let mut files = BTreeMap::new();
@@ -1435,7 +1509,7 @@ impl Project {
             );
             files.insert(
                 "app.js".into(),
-                Arc::new(self.script(frame, Output::Static)?.replacen(
+                Arc::new(self.script(frame, Output::Static, url)?.replacen(
                     "preview.mount();",
                     "preview.mount(true);",
                     1,
@@ -1452,46 +1526,56 @@ impl Project {
         Ok(Arc::new(Release::new(files, None)))
     }
 
-    pub fn release(&mut self, base: u64) -> Result<Arc<Release>> {
+    fn release(&mut self, base: u64, url: &str) -> Result<Arc<Release>> {
         ensure!(base == self.graph.draft.revision, "revision conflict");
         ensure!(!self.graph.draft.is_open(), "incomplete draft");
         let Some(frame) = self.frame.as_ref().filter(|f| f.revision == base) else {
             anyhow::bail!("draft has errors")
         };
         // The initial frame is shared by the pool. Only materialize output
-        // when requested, once per successful revision, even across workspaces.
+        // when requested. Cache the last base URL used for this revision.
         let mut slot = frame
             .release
             .lock()
             .map_err(|_| anyhow::anyhow!("release unavailable"))?;
-        let release = if let Some(cached) = slot.as_ref() {
+        let release = if let Some((_, cached)) = slot.as_ref().filter(|(prefix, _)| prefix == url) {
             Arc::clone(cached)
         } else {
             let files = BTreeMap::from([
                 ("index.html".into(), Arc::new(static_html())),
                 (
                     "app.js".into(),
-                    Arc::new(self.script(frame, Output::Static)?),
+                    Arc::new(self.script(frame, Output::Static, url)?),
                 ),
                 ("vendor.js".into(), Arc::clone(&frame.vendor)),
                 ("style.css".into(), Arc::clone(&frame.css)),
             ]);
-            let current = Arc::new(Release::new(files, self.last_release.as_deref()));
-            *slot = Some(Arc::clone(&current));
+            // Include immutable inputs before sharing the release. Appending
+            // them on each download would discard its assembled archive.
+            let mut current = Release::new(files, self.last_release.as_deref());
+            current.add_assets(&frame.tasks)?;
+            if !self.assets.is_empty() {
+                let public = self
+                    .public_index
+                    .get_or_try_init(|| Release::site(&self.assets))?;
+                current.add_public(public);
+            }
+            let current = Arc::new(current);
+            *slot = Some((url.to_owned(), Arc::clone(&current)));
             current
         };
         self.last_release = Some(Arc::clone(&release));
         Ok(release)
     }
 
-    fn script(&self, frame: &Frame, mode: Output) -> Result<String> {
+    fn script(&self, frame: &Frame, mode: Output, url: &str) -> Result<String> {
         let mut js = String::new();
         let browser = matches!(mode, Output::Browser);
         let entry = serde_json::to_string(&self.graph.entry)?;
         writeln!(
             js,
             "(() => {{\n{RUNTIME}\nconst preview=createPreview({entry},{},{browser});",
-            serde_json::to_string(&environment())?
+            serde_json::to_string(&client_environment(ClientMode::Build(url)))?
         )?;
         for (name, unit) in frame.view.delta(None) {
             if let Some(patch) = unit {

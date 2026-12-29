@@ -4,7 +4,7 @@ The [source archive and prompt](../../dataset/README.md) and [per-app results](r
 
 ## Results
 
-Measured on an Apple M1 with Node 24.22.2, Chrome 159.0.8154.113, Electron 40.0.0, Vite 8.4.0, React 18.3.1 and Vue 3.5.48. Each pass requires a working preview, a verified live edit, and a working production build. The final run passed on the first attempt. See [timings and limits](../../PERF.md#100-react-and-vue-applications). The last two columns break down how LivePage served the preview after the edit.
+Measured on an Apple M1 with Node 24.22.2, Chrome 159.0.8154.113, Vite 8.4.0, React 18.3.1 and Vue 3.5.48. Each pass requires a working preview, a verified live edit, and a working production build. See [timings and limits](../../PERF.md#100-react-and-vue-applications). The last two columns break down how LivePage served the preview after the edit.
 
 | Round | Stock Vite | LivePage Rust entry | LivePage optimized Vite | Rust preview | Prepared after edit |
 |---|---:|---:|---:|---:|---:|
@@ -15,12 +15,12 @@ Measured on an Apple M1 with Node 24.22.2, Chrome 159.0.8154.113, Electron 40.0.
 | Desktop web | 20/20 | 20/20 | 20/20 | 20 | 20 |
 | **Total** | **100/100** | **100/100** | **100/100** | **100** | **100** |
 
-All 100 explicit entries stayed on Rust. All 100 optimized Vite sessions stayed on the prepared build during the first edit. Both the runner and CSV report fail on an engine change. All 60 desktop builds passed the additional Electron check. The Rust column describes the preview engine. It can use JavaScript tooling to bundle dependencies and the embedded Vue compiler. See [PERF.md](../../PERF.md) for measurements and methodology.
+All 100 explicit entries stayed on Rust. All 100 optimized Vite sessions stayed on the prepared build during the first edit. Both the runner and CSV report fail on an engine change. The current run uses Chrome. The [earlier comparison](../../PERF.md#previous-100-app-comparison) included 60 additional Electron checks. The Rust column describes the preview engine. It can use JavaScript tooling to bundle dependencies and the embedded Vue compiler. See [PERF.md](../../PERF.md) for measurements and methodology.
 
 ### Differences found and corrected
 
 - Rust resolves JSON exports, raw text, inline CSS, SVG and binary URL imports, WebAssembly initialization, simple CSS imports, self-contained workers and static relative glob patterns. New glob matches are resolved on each graph change. Dynamic patterns and worker dependencies go to Vite.
-- Rust supports local URL aliases, primitive defines, literal virtual modules, filename-based string replacement and Vue CSS modules. Cold style processing can use installed Sass, Less and PostCSS packages. The cache checks project configuration and processor dependencies. Use `--vite` for computed settings and complex transforms.
+- Rust supports simple static mappings with `resolve.tsconfigPaths: true`, local URL aliases, primitive defines, literal virtual modules, filename-based string replacement and Vue CSS modules. Cold style processing can use installed Sass, Less and PostCSS packages. The cache checks project configuration and processor dependencies. Use `--vite` for computed settings and complex transforms.
 - React and Vue components reuse Vite references for unchanged dynamic imports, globs, workers and asset URLs. The Vue adapter runs after the SFC compiler and before Vite processes URLs and globs. It keeps compiled CSS module names and scoped styles on a logic edit. A new import or changed style can require the development server.
 - A local stop now waits for the workspace lock before returning success on Unix. The journal retains that lock until SQLite closes, even during background startup. An immediate restart previously raced with graceful shutdown.
 - A prepared React edit could lose a Vite constant or a custom transform. LivePage applies supported static rules when it recompiles the component. Unrecognized hooks stay with the project compiler.
@@ -58,7 +58,7 @@ node bench/compat/report.mjs "$out"/*.jsonl > "$out/results.csv"
 
 In a separate terminal on the same disk, set `TMPDIR` to the benchmark scratch directory and run `python3 -B bench/compat/load.py`. Wait for `ready`. This helper overwrites and syncs one private 64 KiB file, then uses one CPU for the rest of each 50 ms period. Disk stalls can reduce both rates. Its CPU and memory stay outside the measured process tree. Stop it with Ctrl+C after the five rounds to see actual counts.
 
-Run the loop above with `PERF=1 LIVEPAGE_BROWSER_WARM=0 LIVEPAGE_WORKERS=2 RAYON_NUM_THREADS=2 GOMAXPROCS=2` exported, a local `LIVEPAGE_STORE` under `TMPDIR` and the same Electron executable for the desktop checks. Keep one timed worker. Record failures before retrying individual cases.
+Run the loop above with `PERF=1 LIVEPAGE_BROWSER_WARM=0 LIVEPAGE_WORKERS=2 RAYON_NUM_THREADS=2 GOMAXPROCS=2` exported, a local `LIVEPAGE_STORE` under `TMPDIR`. Leave `ELECTRON_BIN` unset for the Chrome-only run. Keep one timed worker. Record failures before retrying individual cases.
 
 Use `node bench/compat/run.mjs 3 1 2` for just the two Express cases. Set `ENGINES=rust,optimized` to run only LivePage. The report expects all five complete rounds and all three engines. The runner returns a nonzero status on failed checks. Keep the JSON lines for diagnostics.
 
@@ -88,7 +88,7 @@ To repeat the six slow cases from the prior report, keep `PERF=1` and run the fo
 1. Generate the same sources, lockfile and project configuration for each path. Use a new temporary checkout and a separate browser context. Each app has its own HTTP service on loopback.
 2. Open the page in Chrome and check the heading, loaded records and enabled action. Run the app-specific interaction. Require both a new server write and its expected value in the page. Check the computed color in style cases.
 3. Edit the mounted component on disk. Change its calculation and version, wait for the existing page to update, then repeat the interaction with the new expected answer. A framework reload is allowed. LivePage must also return the saved revision for the edited file via `preview --after`.
-4. Build the edited app and serve the files with the same static preview server. Run the interaction in a new Chrome context. In round five, also load this HTTP URL in an Electron BrowserWindow with context isolation and no Node access in the renderer.
+4. Build the edited app and serve the files with the same static preview server. Run the interaction in a new Chrome context. With the optional Electron executable, also load this HTTP URL in an Electron BrowserWindow with context isolation and no Node access in the renderer.
 
 The stock path runs unmodified Vite in the app's directory. The Rust path starts `livepage dev --entry src/main.tsx` or the corresponding JSX or Vue bootstrap and uses the default build. The optimized path prepares `livepage cache --vite`, starts `livepage dev --vite` and exports with `livepage build --vite`. Each LivePage case checks the running engine before and after editing. A Rust entry must report `rust` both times. The optimized session must start prepared and report `vite` before and after the edit. `vite-dev` indicates a development server. Leave `LIVEPAGE_VITE_WARM` unset to test the default behavior.
 
@@ -106,7 +106,7 @@ The generated apps use the same pinned dependencies. The Express cases hydrate f
 
 ## Additional host checks
 
-These checks came from the previous run. The latest comparison repeats the 60 Electron browser checks described above.
+The following host checks are historical. The current run covers web output in Chrome.
 
 - The packaged macOS Electron 40 app loaded case 081 from an ASAR archive with renderer Node access disabled. The keyboard shortcut and server save returned `Saved 8!`. A Tauri 2.13.1 macOS host loaded case 082 from embedded release files. Its native branch displayed `Tauri panels` and saved zero. These checks used local test builds without installer distribution or signing for release.
 - Capacitor 7.6.11 created an Android project for case 062 and synchronized every web release file byte for byte. This checks project generation and asset sync. There was no Android SDK or full Xcode for a native binary or device run.
@@ -135,4 +135,4 @@ Scan the QR code with Expo Go on the same network. Tap **Drink** twice and then 
 
 Run `node bench/compat/inspect.mjs` from the repository root after a release build. Set `BIN` to compare a second binary. The script uses the LivePage HTTP API, the Rust DevTools client and installed Chrome. It checks a page with 1,500 extra buttons. It measures 40 reads, 40 control queries, 40 fill and click operations with verified output, and ten PNG captures. Each line reports p50 and p95 in milliseconds. The first page load is outside this measurement. The separate 100-app runner uses Playwright as an external driver for all three paths.
 
-For a Rust foreground startup profile, run `node bench/compat/foreground.mjs` from the repository root. Set `CHROME` to the Chrome executable outside macOS. The runner uses a direct DevTools pipe and the same generated apps. It creates an isolated temporary directory, warms each entry with an HTTP request, stops the process and opens a blank browser context. It times the next foreground process from spawn to URL and to a visible heading, initial version and enabled control. The [stage data](foreground.csv) includes the journal within the workspace and render time. Browser launch, warmup and context creation are outside the clock. This profile omits edits and builds. Use the full comparison for those.
+For a Rust foreground startup profile, run `node bench/compat/foreground.mjs` from the repository root. Set `CHROME` to the Chrome executable outside macOS. The runner uses a direct DevTools pipe and the same generated apps. It creates an isolated temporary directory, warms each entry with an HTTP request, stops the process and opens a blank browser context. It times the next foreground process from spawn to URL and to a visible heading, initial version and enabled control. The [current stage data](native-stages.csv) includes the journal within the workspace and render time. Browser launch, warmup and context creation are outside the clock. This profile omits edits and builds. Use the full comparison for those.

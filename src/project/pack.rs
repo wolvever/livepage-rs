@@ -18,10 +18,9 @@ struct Pack {
     objects: objects::Index,
 }
 
-fn context(root: &Path) -> Result<String> {
-    let vite = fs::read(root.join("node_modules/vite/package.json"))
-        .context("cache requires local Vite dependencies")?;
-    context_with_vite(&vite)
+fn vite_manifest(root: &Path) -> Result<Vec<u8>> {
+    fs::read(root.join("node_modules/vite/package.json"))
+        .context("cache requires local Vite dependencies")
 }
 
 fn context_with_vite(vite: &[u8]) -> Result<String> {
@@ -211,16 +210,15 @@ fn store(dir: &Path, digest: blake3::Hash, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-// CLI only. The configured storage client owns authentication and endpoints.
-// Never pass object names to a shell or mix progress output into CLI JSON.
-fn download(path: &str, target: &Path) -> Result<()> {
-    use std::process::{Command, Stdio};
+fn remote(path: &str) -> Result<Option<(&'static str, &'static str, String)>> {
     let (client, scheme, key) = if let Some(key) = path.strip_prefix("s3://") {
         ("aws", "s3", key)
     } else if let Some(key) = path.strip_prefix("bos:/") {
         ("bcecmd", "bos", key.strip_prefix('/').unwrap_or(key))
-    } else {
+    } else if path.contains("://") {
         anyhow::bail!("use s3://bucket/key, bos://bucket/key or a mounted file");
+    } else {
+        return Ok(None);
     };
     ensure!(
         key.contains('/')
@@ -233,6 +231,13 @@ fn download(path: &str, target: &Path) -> Result<()> {
     } else {
         path.to_owned()
     };
+    Ok(Some((client, scheme, address)))
+}
+
+// CLI only. The configured storage client owns authentication and endpoints.
+// Never pass object names to a shell or mix progress output into CLI JSON.
+fn download((client, scheme, address): (&str, &str, String), target: &Path) -> Result<()> {
+    use std::process::{Command, Stdio};
     let status = Command::new(client)
         .args([scheme, "cp", &address])
         .arg(target)
@@ -246,38 +251,139 @@ fn download(path: &str, target: &Path) -> Result<()> {
     Ok(())
 }
 
-fn fetch(path: &str, pin: Option<blake3::Hash>) -> Result<([u8; 32], Vec<u8>)> {
-    if path == "-" {
-        return read(std::io::stdin().lock(), pin);
+struct Fetch {
+    digest: blake3::Hash,
+    bytes: Vec<u8>,
+    hit: bool,
+    stage: Option<tempfile::TempDir>,
+    // Hold the per-digest lock until publication, including import validation.
+    guard: Option<fs::File>,
+}
+
+fn guard(dir: &Path, digest: blake3::Hash) -> Result<fs::File> {
+    fs::create_dir_all(dir)?;
+    ensure!(!fs::is_symlink(dir), "symlinked cache directory");
+    let mut options = fs::File::options();
+    options.create(true).write(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
     }
-    if path.contains("://") || path.starts_with("bos:/") {
-        let temp = tempfile::tempdir()?;
+    let file = options.open(dir.join(format!(".{digest}.lock")))?;
+    file.lock()?;
+    Ok(file)
+}
+
+fn staging(dir: Option<&Path>) -> Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".lp-download-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    if let Some(dir) = dir
+        && fs::create_dir_all(dir).is_ok()
+        && !fs::is_symlink(dir)
+        && let Ok(stage) = builder.tempdir_in(dir)
+    {
+        return Ok(stage);
+    }
+    Ok(builder.tempdir()?)
+}
+
+fn fetch(path: &str, pin: Option<blake3::Hash>, dir: Option<&Path>) -> Result<Fetch> {
+    let client = remote(path)?;
+    let mut lock = None;
+    if let Some((dir, digest)) = dir.zip(pin).filter(|_| path != "-") {
+        let hit = |bytes| Fetch {
+            digest,
+            bytes,
+            hit: true,
+            stage: None,
+            guard: None,
+        };
+        if let Some(bytes) = cached(dir, digest) {
+            return Ok(hit(bytes));
+        }
+        // Read-only caches can still be consumed. Always recheck after taking
+        // a lock, as a separate process may already have filled this miss.
+        if client.is_some()
+            && let Ok(file) = guard(dir, digest)
+        {
+            if let Some(bytes) = cached(dir, digest) {
+                return Ok(hit(bytes));
+            }
+            lock = Some(file);
+        }
+    }
+    let mut stage = None;
+    let (expected, bytes) = if path == "-" {
+        read(std::io::stdin().lock(), pin)?
+    } else if let Some(client) = client {
+        let temp = staging(dir)?;
         let target = temp.path().join("download.lp");
-        download(path, &target)?;
-        return read(fs::open(&target)?, pin);
+        download(client, &target)?;
+        let meta = fs::symlink_metadata(&target)?;
+        ensure!(
+            meta.is_file() && meta.len() <= LIMIT + 32,
+            "invalid cache download"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600))?;
+        }
+        let result = read_sized(fs::open(&target)?, pin, usize::try_from(meta.len())?)?;
+        stage = Some(temp);
+        result
+    } else {
+        read(
+            fs::open(Path::new(path)).with_context(|| format!("open cache {path}"))?,
+            pin,
+        )?
+    };
+    Ok(Fetch {
+        digest: blake3::Hash::from_bytes(expected),
+        bytes,
+        hit: false,
+        stage,
+        guard: lock,
+    })
+}
+
+impl Fetch {
+    fn publish(&self, dir: &Path) -> Result<CacheResult> {
+        if self.hit || self.guard.is_none() && cached(dir, self.digest).is_some() {
+            return Ok(CacheResult::Reused);
+        }
+        if let Some(stage) = &self.stage
+            && stage.path().parent() == Some(dir)
+        {
+            fs::rename(
+                stage.path().join("download.lp"),
+                dir.join(format!("{}.lp", self.digest)),
+            )?;
+        } else {
+            store(dir, self.digest, &self.bytes)?;
+        }
+        Ok(CacheResult::Created)
     }
-    read(
-        fs::open(Path::new(path)).with_context(|| format!("open cache {path}"))?,
-        pin,
-    )
 }
 
 fn load(path: &str) -> Result<([u8; 32], Vec<u8>)> {
     let pin = pin()?;
-    let Some((digest, dir)) =
-        pin.zip(env::var_os("LIVEPAGE_CACHE_DIR").filter(|p| path != "-" && !p.is_empty()))
-    else {
-        return fetch(path, pin);
-    };
-    let dir = PathBuf::from(dir);
-    if let Some(bytes) = cached(&dir, digest) {
-        return Ok((*digest.as_bytes(), bytes));
-    }
-    let (expected, bytes) = fetch(path, pin)?;
-    if let Err(error) = store(&dir, digest, &bytes) {
+    let dir = env::var_os("LIVEPAGE_CACHE_DIR")
+        .filter(|p| pin.is_some() && path != "-" && !p.is_empty())
+        .map(PathBuf::from);
+    let fetch = fetch(path, pin, dir.as_deref())?;
+    if let Some(dir) = dir
+        && let Err(error) = fetch.publish(&dir)
+    {
         eprintln!("cache write: {error}");
     }
-    Ok((expected, bytes))
+    Ok((*fetch.digest.as_bytes(), fetch.bytes))
 }
 
 enum CacheResult {
@@ -310,9 +416,14 @@ fn reference(index: &Path) -> Option<blake3::Hash> {
 
 impl Project {
     // Both the editable checkout and the pinned runtime consume the same file.
-    pub fn cached_page(root: &Path, dir: &Path, files: &Site) -> Option<([u8; 32], Site)> {
+    pub fn cached_page(
+        root: &Path,
+        dir: &Path,
+        entry: &str,
+        files: &Site,
+    ) -> Option<([u8; 32], Site)> {
         let vite = fs::read(root.join("node_modules/vite/package.json")).ok()?;
-        let id = crate::prepared::key_with_vite(root, files, &vite)?;
+        let id = crate::prepared::key_with_vite(root, entry, files, &vite)?;
         let digest = reference(&dir.join(format!(".{id}.ref")))?;
         let data = cached(dir, digest)?;
         let (key, page): Page = if data.starts_with(FORMAT) {
@@ -331,8 +442,10 @@ impl Project {
         layer: Option<&Path>,
     ) -> Result<serde_json::Value> {
         let files = self.checkout();
-        let id = crate::prepared::key(&self.root, &files)
-            .context("cache requires installed dependencies and an app lockfile")?;
+        let requires = "cache requires installed dependencies and an app lockfile";
+        let vite = fs::read(self.root.join("node_modules/vite/package.json")).context(requires)?;
+        let id = crate::prepared::key_with_vite(&self.root, &self.graph.entry, &files, &vite)
+            .context(requires)?;
         let index = dir.join(format!(".{id}.ref"));
         if let Some(path) = layer {
             crate::prepared::write_layer(path, &files)?;
@@ -349,11 +462,11 @@ impl Project {
         if usage == Usage::Refresh && fs::try_exists(&dir.join("vite-release"))? {
             fs::remove_file(dir.join("vite-release"))?;
         }
-        let page = self.vite("/site/", ViteConfig::Prepared)?;
-        let context = context(&self.root)?;
+        let page = self.vite_with_files("/site/", ViteConfig::Prepared, files)?;
+        let context = context_with_vite(&vite)?;
         let mut inputs = Arc::clone(&self.inputs);
         let mut assets = Arc::clone(&self.assets);
-        let objects = objects::split(Arc::make_mut(&mut inputs), Arc::make_mut(&mut assets))?;
+        let objects = objects::split(&mut inputs, &mut assets)?;
         let object_count = objects.len();
         let bytes = encode_pack(&Pack {
             context,
@@ -379,28 +492,20 @@ impl Project {
     }
 
     pub fn import_cache(root: PathBuf, dir: &Path, path: &str) -> Result<serde_json::Value> {
-        let pin = pin()?;
-        let hit = pin
-            .filter(|_| path != "-")
-            .and_then(|digest| cached(dir, digest).map(|bytes| (digest, bytes)));
-        let (digest, bytes, state) = if let Some((digest, bytes)) = hit {
-            (digest, bytes, CacheResult::Reused)
-        } else {
-            let (expected, bytes) = fetch(path, pin)?;
-            (
-                blake3::Hash::from_bytes(expected),
-                bytes,
-                CacheResult::Created,
-            )
-        };
-        let project = Self::decode(root, *digest.as_bytes(), parse(&bytes)?)?;
-        let result = match state {
-            CacheResult::Reused => state.report(dir, digest, bytes.len()),
-            CacheResult::Created => install(dir, digest, &bytes)?,
-        };
+        let fetch = fetch(path, pin()?, Some(dir))?;
+        let digest = fetch.digest;
+        let vite = vite_manifest(&root)?;
+        let project = Self::decode(root, *digest.as_bytes(), parse(&fetch.bytes)?, &vite)?;
+        let result = fetch.publish(dir)?.report(dir, digest, fetch.bytes.len());
+        drop(fetch);
         // Key the reference by the downloaded sources. The dev server keys
         // its lookup by the actual checkout, so local edits always win.
-        if let Some(id) = crate::prepared::key(&project.root, &project.checkout()) {
+        if let Some(id) = crate::prepared::key_with_vite(
+            &project.root,
+            &project.graph.entry,
+            &project.checkout(),
+            &vite,
+        ) {
             let index = dir.join(format!(".{id}.ref"));
             if reference(&index) != Some(digest) {
                 fs::publish(&index, &[digest.as_bytes()], fs::Publish::Cache)?;
@@ -416,14 +521,15 @@ impl Project {
         let pack = parse(&bytes)?;
         drop(bytes);
         profile.mark("cache-parse");
-        let project = Self::decode(root, expected, pack)?.freeze_vite()?;
+        let vite = vite_manifest(&root)?;
+        let project = Self::decode(root, expected, pack, &vite)?.freeze_vite()?;
         profile.mark("cache-graph");
         Ok(project)
     }
 
-    fn decode(root: PathBuf, expected: [u8; 32], pack: Pack) -> Result<Self> {
+    fn decode(root: PathBuf, expected: [u8; 32], pack: Pack, vite: &[u8]) -> Result<Self> {
         ensure!(
-            pack.context == context(&root)?,
+            pack.context == context_with_vite(vite)?,
             "cache environment or Vite version changed"
         );
         ensure!(

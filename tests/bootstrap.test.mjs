@@ -129,3 +129,19 @@ test('native aliases, lazy import, public asset and CSS modules work together',t
     'src/app.css':'.title {color:red}',
     'public/icon.svg':'<svg width="12" height="12" xmlns="http://www.w3.org/2000/svg"></svg>'
   }));
+
+test('native Vue recognizes a static Vite alias in a standard shell without Node',t=>
+  check(t,'src/main.ts','src/App.vue',{
+    'index.html':'<div id="app"></div><script type="module" src="/src/main.ts"></script>',
+    'vite.config.ts':"import {defineConfig} from 'vite';import vue from '@vitejs/plugin-vue';import {fileURLToPath} from 'node:url';export default defineConfig({plugins:[vue()],resolve:{alias:{'~app':fileURLToPath(new URL('./src',import.meta.url))}}})",
+    'src/main.ts':"import {createApp} from 'vue';import App from './App.vue';import '~app/base.css';createApp(App).mount('#app');",
+    'src/App.vue':'<template><h1>Original</h1></template>',
+    'src/base.css':'#app h1{color:rgb(2,3,4)}'
+  }));
+
+test('a Vue MTS entry can mount, edit and export through a shared runtime',t=>
+  check(t,'src/main.mts','src/App.vue',{
+    'index.html':'<div id="app"></div><script type="module" src="/src/main.mts"></script>',
+    'src/main.mts':"import {createApp} from 'vue';import App from './App.vue';createApp(App).mount('#app');",
+    'src/App.vue':'<template><h1>Original</h1></template><style>h1{color:rgb(2,3,4)}</style>'
+  }));

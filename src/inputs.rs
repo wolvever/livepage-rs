@@ -152,9 +152,17 @@ pub fn capture(
 }
 
 // Only deterministic local mappings are safe to resolve without the project toolchain.
-pub fn aliases(files: &Site) -> std::collections::BTreeMap<String, String> {
+pub fn aliases(files: &Site) -> (std::collections::BTreeMap<String, String>, bool) {
     let mut result = std::collections::BTreeMap::new();
-    for name in ["jsconfig.json", "tsconfig.json", "tsconfig.app.json"] {
+    // Explicit Vite tsconfigPaths requires complete resolution. Keep the
+    // compiler for inheritance, multiple configs and partial path matches.
+    let configs = ["jsconfig.json", "tsconfig.json", "tsconfig.app.json"];
+    let mut complete = configs
+        .iter()
+        .filter(|name| files.contains_key(**name))
+        .count()
+        == 1;
+    for name in configs {
         let Some(config) = files
             .get(name)
             .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
@@ -170,6 +178,12 @@ pub fn aliases(files: &Site) -> std::collections::BTreeMap<String, String> {
         let Some(paths) = options["paths"].as_object() else {
             continue;
         };
+        complete &= config.get("extends").is_none()
+            && config.get("references").is_none()
+            && config.get("include").is_none()
+            && config.get("exclude").is_none()
+            && config.get("files").is_none()
+            && options.get("baseUrl").is_none();
         for (key, targets) in paths {
             let Some([target]) = targets.as_array().map(Vec::as_slice) else {
                 continue;
@@ -182,11 +196,19 @@ pub fn aliases(files: &Site) -> std::collections::BTreeMap<String, String> {
                 value = format!("{base}/{value}");
             }
             if !value.starts_with('/') && !value.split('/').any(|p| p == "..") && key != "*" {
+                let exact = !key.contains('*') && !value.contains('*');
+                let prefix = key.ends_with("/*")
+                    && value.ends_with("/*")
+                    && key.matches('*').count() == 1
+                    && value.matches('*').count() == 1;
+                complete &= (exact || prefix) && !value.is_empty();
                 result.insert(key.clone(), value);
             }
         }
+        complete &= paths.len() == result.len();
     }
-    result
+    complete &= !result.is_empty();
+    (result, complete)
 }
 
 // Inspect configuration once per project. A prepared page can still use
@@ -265,7 +287,10 @@ pub fn transforms(files: &Site) -> Transforms {
         .iter()
         .any(|key| option(text, key))
             || custom_integration(name, text);
+        // A computed or shorthand alias can hide the literal "alias:" key.
+        // Let the static rules parser prove that a resolver is safe to use.
         result.project |= result.scripts
+            || option(text, "resolve")
             || option(text, "alias")
             || text.contains("@tailwindcss/vite")
             || text.contains("rolldownOptions")
@@ -279,6 +304,41 @@ pub fn transforms(files: &Site) -> Transforms {
 mod tests {
     use super::*;
     use std::sync::Arc;
+    #[test]
+    fn tsconfig_paths_must_be_static_and_complete() {
+        let config = "export default {resolve:{tsconfigPaths:true}}";
+        assert!(livepage_rs::Rules::parse(config).is_some_and(|r| r.tsconfig_paths));
+        assert!(livepage_rs::Rules::parse(&config.replace("true", "enabled")).is_none());
+        let mapping = |paths: &str| {
+            aliases(&Site::from([(
+                "tsconfig.json".into(),
+                Arc::new(format!(r#"{{"compilerOptions":{{"paths":{{{paths}}}}}}}"#)),
+            )]))
+        };
+        let (aliases, complete) = mapping(r#""@/*":["./src/*"]"#);
+        assert!(complete);
+        assert_eq!(aliases["@/*"], "src/*");
+        for bad in [
+            r#""@/*":["./src/*","./alt/*"]"#,
+            r#""@/*":["../elsewhere/*"]"#,
+            r#""@/*":["./src/*"],"other/*":["src"]"#,
+        ] {
+            assert!(!mapping(bad).1);
+        }
+    }
+
+    #[test]
+    fn computed_aliases_stay_with_vite() {
+        for config in [
+            "export default {resolve:{['alias']:getAliases()}}",
+            "const alias=getAliases();export default {resolve:{alias}}",
+        ] {
+            let files = Site::from([("vite.config.ts".into(), Arc::new(config.into()))]);
+            assert!(transforms(&files).project);
+            assert!(livepage_rs::Rules::parse(config).is_none());
+        }
+    }
+
     #[test]
     fn script_transforms_require_project_compilation() {
         for config in [

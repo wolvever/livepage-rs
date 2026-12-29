@@ -9,7 +9,7 @@ use std::io::Read;
 
 pub type Index = BTreeMap<String, (String, u64)>;
 
-pub fn split(inputs: &mut Site, assets: &mut Site) -> Result<Index> {
+pub fn split(inputs: &mut Arc<Site>, assets: &mut Arc<Site>) -> Result<Index> {
     let mut objects = Index::new();
     let Some(dir) = env::var_os("LIVEPAGE_OBJECTS").map(PathBuf::from) else {
         return Ok(objects);
@@ -38,15 +38,18 @@ pub fn split(inputs: &mut Site, assets: &mut Site) -> Result<Index> {
             "object mismatch"
         );
         objects.insert(name.clone(), (id, u64::try_from(raw.len())?));
-        inputs.remove(&source);
+        Arc::make_mut(inputs).remove(&source);
     }
-    assets.retain(|name, _| !objects.contains_key(name));
+    if !objects.is_empty() {
+        Arc::make_mut(assets).retain(|name, _| !objects.contains_key(name));
+    }
     Ok(objects)
 }
 
 fn read(path: &Path, id: &str, len: u64) -> Result<Bytes> {
-    ensure!(fs::symlink_metadata(path)?.is_file(), "invalid object");
-    let mut raw = Vec::new();
+    let meta = fs::symlink_metadata(path)?;
+    ensure!(meta.is_file() && meta.len() == len, "invalid object");
+    let mut raw = Vec::with_capacity(usize::try_from(len + 1)?);
     fs::open(path)?.take(len + 1).read_to_end(&mut raw)?;
     ensure!(
         u64::try_from(raw.len())? == len && blake3::hash(&raw).to_hex().as_str() == id,

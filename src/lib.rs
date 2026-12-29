@@ -1,6 +1,7 @@
 mod compiler;
 mod config;
 pub use config::Rules;
+mod css_assets;
 mod css_module;
 pub use css_module::scoped_classes;
 mod draft;

@@ -12,6 +12,7 @@ use swc_core::{
 #[derive(Default, Debug)]
 pub struct Rules {
     pub aliases: BTreeMap<String, String>,
+    pub tsconfig_paths: bool,
     pub(crate) constants: BTreeMap<String, Lit>,
     pub(crate) modules: BTreeMap<String, String>,
     replacements: Vec<(String, String, String)>,
@@ -76,15 +77,88 @@ fn method<'a>(expr: &'a Expr, receiver: &str, name: &str) -> Option<Vec<&'a Expr
     args(&c.args)
 }
 
-fn alias_target(expr: &Expr) -> Option<&str> {
-    let Expr::Member(m) = expr else { return None };
-    let Expr::New(n) = &*m.obj else { return None };
+#[derive(PartialEq)]
+enum Binding {
+    Framework,
+    DefineConfig,
+    Path,
+    Resolve,
+    FileUrlToPath,
+    Url,
+}
+
+// Trust only bindings imported from the expected modules, including renamed imports.
+fn imports<'a>(decl: &'a ImportDecl, names: &mut BTreeMap<&'a str, Binding>) -> Option<()> {
+    if decl.type_only
+        || decl.specifiers.is_empty()
+        || decl.with.is_some()
+        || decl.phase != ImportPhase::Evaluation
+    {
+        return None;
+    }
+    for spec in &decl.specifiers {
+        let local = spec.local().sym.as_ref();
+        let imported = match spec {
+            ImportSpecifier::Named(n) if !n.is_type_only => match &n.imported {
+                Some(ModuleExportName::Ident(id)) => id.sym.as_ref(),
+                None => local,
+                _ => return None,
+            },
+            ImportSpecifier::Default(_) => "default",
+            ImportSpecifier::Namespace(_) => "*",
+            _ => return None,
+        };
+        let binding = match (decl.src.value.as_str()?, imported) {
+            ("@vitejs/plugin-react" | "@vitejs/plugin-vue", "default") => Binding::Framework,
+            ("vite", "defineConfig") => Binding::DefineConfig,
+            ("path" | "node:path", "default" | "*") => Binding::Path,
+            ("path" | "node:path", "resolve") => Binding::Resolve,
+            ("url" | "node:url", "fileURLToPath") => Binding::FileUrlToPath,
+            ("url" | "node:url", "URL") => Binding::Url,
+            _ => return None,
+        };
+        if matches!(local, "__dirname" | "JSON") || names.insert(local, binding).is_some() {
+            return None;
+        }
+    }
+    Some(())
+}
+
+fn alias_target<'a>(expr: &'a Expr, names: &BTreeMap<&str, Binding>) -> Option<&'a str> {
+    let url = match expr {
+        Expr::Member(m) if matches!(&m.prop, MemberProp::Ident(p) if p.sym=="pathname") => &*m.obj,
+        Expr::Call(c) => {
+            let Callee::Expr(func) = &c.callee else {
+                return None;
+            };
+            let binding = match &**func {
+                Expr::Member(m)
+                    if matches!(&m.prop, MemberProp::Ident(p) if p.sym=="resolve")
+                        && names.get(ident(&m.obj)?) == Some(&Binding::Path) =>
+                {
+                    &Binding::Resolve
+                }
+                _ => names.get(ident(func)?)?,
+            };
+            match (binding, &args(&c.args)?[..]) {
+                (Binding::FileUrlToPath, [value]) => *value,
+                (Binding::Resolve, [root, file]) if ident(root)? == "__dirname" => {
+                    let dir = string(file)?;
+                    let path = dir.strip_prefix("./").unwrap_or(dir).trim_end_matches('/');
+                    return crate::valid_path(path).then_some(path);
+                }
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    let Expr::New(n) = url else { return None };
     let [file, base] = args(n.args.as_ref()?)?[..] else {
         return None;
     };
     let Expr::Member(url) = base else { return None };
-    if ident(&n.callee)? != "URL"
-        || !matches!(&m.prop,MemberProp::Ident(i) if i.sym=="pathname")
+    let ctor = ident(&n.callee)?;
+    if !(names.get(ctor) == Some(&Binding::Url) || ctor == "URL" && !names.contains_key(ctor))
         || !matches!(&*url.obj,Expr::MetaProp(p) if p.kind==MetaPropKind::ImportMeta)
         || !matches!(&url.prop,MemberProp::Ident(i) if i.sym=="url")
     {
@@ -223,28 +297,33 @@ impl Rules {
             return None;
         }
         let mut config = None;
-        let mut framework = None;
+        let mut names = BTreeMap::new();
         for item in &module.body {
             match item {
-                ModuleItem::ModuleDecl(ModuleDecl::Import(i))
-                    if matches!(
-                        i.src.value.as_str()?,
-                        "@vitejs/plugin-react" | "@vitejs/plugin-vue"
-                    ) =>
-                {
-                    let [ImportSpecifier::Default(spec)] = &i.specifiers[..] else {
-                        return None;
-                    };
-                    framework = Some(spec.local.sym.as_ref());
-                }
-                ModuleItem::ModuleDecl(ModuleDecl::ExportDefaultExpr(e)) => {
-                    config = Some(object(&e.expr)?)
+                ModuleItem::ModuleDecl(ModuleDecl::Import(i)) => imports(i, &mut names)?,
+                ModuleItem::ModuleDecl(ModuleDecl::ExportDefaultExpr(e)) if config.is_none() => {
+                    config = Some(e.expr.as_ref())
                 }
                 _ => return None,
             }
         }
+        let config = match config? {
+            Expr::Call(c) => {
+                let Callee::Expr(func) = &c.callee else {
+                    return None;
+                };
+                if names.get(ident(func)?) != Some(&Binding::DefineConfig) {
+                    return None;
+                }
+                let [one] = args(&c.args)?[..] else {
+                    return None;
+                };
+                object(one)?
+            }
+            expr => object(expr)?,
+        };
         let mut plan = Self::default();
-        for (k, v) in config? {
+        for (k, v) in config {
             match k {
                 "cacheDir" if string(v).is_some() => {}
                 "define" => {
@@ -260,8 +339,24 @@ impl Rules {
                     if opts.len() != 1 {
                         return None;
                     }
+                    if matches!(opts.get("tsconfigPaths"), Some(Expr::Lit(Lit::Bool(b))) if b.value)
+                    {
+                        plan.tsconfig_paths = true;
+                        continue;
+                    }
                     for (name, value) in object(opts.get("alias")?)? {
-                        let target = alias_target(value)?;
+                        // Vite uses first-match order. The graph uses longest-prefix
+                        // matching and interprets '*' as a wildcard.
+                        if name.is_empty()
+                            || name.contains('*')
+                            || name.ends_with('/')
+                            || name
+                                .match_indices('/')
+                                .any(|(i, _)| plan.aliases.contains_key(&name[..i]))
+                        {
+                            return None;
+                        }
+                        let target = alias_target(value, &names)?;
                         plan.aliases.insert(name.into(), target.into());
                         plan.aliases
                             .insert(format!("{name}/*"), format!("{target}/*"));
@@ -277,7 +372,7 @@ impl Rules {
                         match &*item.expr {
                             Expr::Call(c)
                                 if c.args.is_empty()
-                                    && matches!(&c.callee,Callee::Expr(f) if framework.is_some() && ident(f)==framework) =>
+                                    && matches!(&c.callee,Callee::Expr(f) if names.get(ident(f)?) == Some(&Binding::Framework)) =>
                                 {}
                             Expr::Object(o) => plan.hook(o)?,
                             _ => return None,
@@ -353,8 +448,62 @@ mod tests {
     }
 
     #[test]
+    fn static_vite_aliases_require_known_imports_and_local_targets() -> Result<()> {
+        let rules = Rules::parse(
+            r#"
+            import {defineConfig} from 'vite'
+            import react from '@vitejs/plugin-react'
+            import {URL, fileURLToPath} from 'node:url'
+            import path from 'node:path'
+            export default defineConfig({plugins:[react()], resolve:{alias:{
+              '@':fileURLToPath(new URL('./src', import.meta.url)),
+              '~lib':path.resolve(__dirname,'src/lib')
+            }}})
+        "#,
+        )
+        .context("static project aliases")?;
+        assert_eq!(rules.aliases["@"], "src");
+        assert_eq!(rules.aliases["@/*"], "src/*");
+        assert_eq!(rules.aliases["~lib/*"], "src/lib/*");
+        let renamed = Rules::parse(
+            r#"
+            import {defineConfig as config} from 'vite'
+            import {resolve as dir} from 'path'
+            import {fileURLToPath as file} from 'url'
+            export default config({resolve:{alias:{
+              '@':file(new URL('./src', import.meta.url)),
+              '~lib':dir(__dirname,'./src/lib')
+            }}})
+        "#,
+        )
+        .context("renamed imports")?;
+        assert_eq!(rules.aliases, renamed.aliases);
+        for target in [
+            "path.resolve(process.cwd(),'src')",
+            "path.resolve(__dirname,'../outside')",
+            "path.resolve(__dirname,process.env.DIR)",
+            "path['resolve'](__dirname,'src')",
+            "fileURLToPath(new URL('./src',base))",
+            "fileURLToPath(new URL('../src',import.meta.url))",
+        ] {
+            let config = format!(
+                "import path from 'node:path';import {{fileURLToPath}} from 'url';export default {{resolve:{{alias:{{'@':{target}}}}}}}"
+            );
+            assert!(Rules::parse(&config).is_none(), "{config}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn dynamic_rules_cannot_silently_bypass_the_project_compiler() {
         for config in [
+            "import {defineConfig} from 'vite';export default defineConfig(()=>({}))",
+            "import path from 'path';export default {resolve:{alias:{'*':path.resolve(__dirname,'src')}}}",
+            "import path from 'path';export default {resolve:{alias:{'@':path.resolve(__dirname,'src'),'@/a':path.resolve(__dirname,'b')}}}",
+            "import {defineConfig} from './helper';export default defineConfig({})",
+            "import type path from 'path';export default {resolve:{alias:{x:path.resolve(__dirname,'src')}}}",
+            "export default {resolve:{alias:{x:fileURLToPath(new URL('./src',import.meta.url))}}}",
+            "import {resolve as URL} from 'path';export default {resolve:{alias:{x:new URL('./src',import.meta.url).pathname}}}",
             "export default {define:{TITLE:process.env.NAME}}",
             "export default {define:{TITLE:'compute()'}}",
             "export default {resolve:{alias:{'~':new URL('../app',import.meta.url).pathname}}}",

@@ -1,11 +1,14 @@
 use anyhow::Result;
+use axum::body::Bytes;
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     io::{Cursor, Write},
-    sync::Arc,
+    sync::{Arc, Mutex, OnceLock},
 };
+use tokio::sync::{Semaphore, SemaphorePermit};
 use zip::{ZipWriter, write::SimpleFileOptions};
 
 #[derive(Clone, Serialize)]
@@ -16,9 +19,80 @@ struct Asset {
     hash: String,
 }
 
-#[derive(Clone)]
+impl Asset {
+    // SQLite deduplicates by the decoded content hash. The first file with
+    // those bytes may have supplied either UTF-8 or Base64, even in old pins.
+    fn restore(name: &str, hash: String, mut data: String) -> Result<Self> {
+        let expected = blake3::Hash::from_hex(&hash)?;
+        let binary = crate::assets::mime(name).is_some();
+        let bytes;
+        if blake3::hash(data.as_bytes()) == expected {
+            bytes = data.len();
+            if binary {
+                data = STANDARD.encode(data);
+            }
+        } else {
+            let raw = STANDARD.decode(&data)?;
+            anyhow::ensure!(blake3::hash(&raw) == expected, "damaged pinned asset");
+            bytes = raw.len();
+            if !binary {
+                data = String::from_utf8(raw)?;
+            }
+        }
+        Ok(Self {
+            data: Arc::new(data),
+            bytes,
+            hash,
+        })
+    }
+}
+
+type Assets = BTreeMap<String, Asset>;
+
+// One budget for all revisions, base URLs and workspaces in a process.
+static ZIP_BUDGET: Semaphore = Semaphore::const_new(4 << 20);
+
+#[derive(Clone, Default)]
 pub struct Release {
-    files: BTreeMap<String, Asset>,
+    files: Arc<Assets>,
+    public: Option<Arc<Assets>>,
+    archive: Arc<Archive>,
+    native: Arc<Archive>,
+}
+
+#[derive(Default)]
+struct Archive {
+    exported: Mutex<bool>,
+    bytes: OnceLock<(Bytes, SemaphorePermit<'static>)>,
+}
+
+impl Archive {
+    fn get_or_build(&self, build: impl FnOnce() -> Result<Vec<u8>>) -> Result<Bytes> {
+        if let Some((bytes, _)) = self.bytes.get() {
+            return Ok(bytes.clone());
+        }
+        // Requests for one revision can arrive together. Only serialize
+        // its cache misses. Other releases and warm readers stay independent.
+        let mut exported = self
+            .exported
+            .lock()
+            .map_err(|_| anyhow::anyhow!("archive unavailable"))?;
+        if let Some((bytes, _)) = self.bytes.get() {
+            return Ok(bytes.clone());
+        }
+        let data = build()?;
+        // One-off builds leave no second copy of the output in memory. On
+        // repeat use, charge the allocation, including unused ZIP capacity.
+        if std::mem::replace(&mut *exported, true)
+            && !crate::limits::pressure()
+            && let Ok(size) = u32::try_from(data.capacity())
+            && let Ok(space) = ZIP_BUDGET.try_acquire_many(size)
+        {
+            let (bytes, _) = self.bytes.get_or_init(|| (Bytes::from(data), space));
+            return Ok(bytes.clone());
+        }
+        Ok(data.into())
+    }
 }
 
 impl Release {
@@ -44,21 +118,38 @@ impl Release {
                 )
             })
             .collect();
-        Self { files }
+        Self {
+            files: Arc::new(files),
+            ..Self::default()
+        }
     }
 
     pub fn site(files: &crate::project::Site) -> Result<Self> {
-        let mut release = Self {
-            files: BTreeMap::new(),
-        };
+        let mut release = Self::default();
         release.add_assets(files)?;
         Ok(release)
     }
 
     pub fn add_assets(&mut self, assets: &crate::project::Site) -> Result<()> {
+        if assets.is_empty() {
+            return Ok(());
+        }
+        self.archive = Arc::default();
+        self.native = Arc::default();
+        let files = Arc::make_mut(&mut self.files);
         for (name, data) in assets {
+            if self
+                .public
+                .as_ref()
+                .is_some_and(|map| map.contains_key(name))
+            {
+                continue;
+            }
+            let std::collections::btree_map::Entry::Vacant(slot) = files.entry(name.clone()) else {
+                continue;
+            };
             let raw = crate::assets::bytes(name, data)?;
-            self.files.entry(name.clone()).or_insert_with(|| Asset {
+            slot.insert(Asset {
                 data: Arc::clone(data),
                 hash: blake3::hash(&raw).to_hex().to_string(),
                 bytes: raw.len(),
@@ -66,41 +157,106 @@ impl Release {
         }
         Ok(())
     }
-    pub fn shared_files(&self) -> crate::project::Site {
+
+    pub fn add_public(&mut self, public: &Self) {
+        self.archive = Arc::default();
+        self.native = Arc::default();
+        if self.public.is_none() && public.public.is_none() {
+            self.public = Some(Arc::clone(&public.files));
+            return;
+        }
+        for (name, asset) in public.entries() {
+            if self.lookup(name).is_none() {
+                Arc::make_mut(&mut self.files).insert(name.clone(), asset.clone());
+            }
+        }
+    }
+
+    fn lookup(&self, name: &str) -> Option<&Asset> {
         self.files
-            .iter()
+            .get(name)
+            .or_else(|| self.public.as_ref()?.get(name))
+    }
+
+    // Merge sorted maps without copying public paths or hashes into every
+    // edited workspace. Generated files win ties, including index.html.
+    fn entries(&self) -> impl Iterator<Item = (&String, &Asset)> {
+        let mut local = self.files.iter().peekable();
+        let mut public = self.public.iter().flat_map(|map| map.iter()).peekable();
+        std::iter::from_fn(move || match (local.peek(), public.peek()) {
+            (Some((a, _)), Some((b, _))) if a == b => {
+                public.next()?;
+                local.next()
+            }
+            (Some((a, _)), Some((b, _))) if a < b => local.next(),
+            (_, Some(_)) => public.next(),
+            _ => local.next(),
+        })
+    }
+
+    pub fn shared_files(&self) -> crate::project::Site {
+        self.entries()
             .map(|(k, v)| (k.clone(), Arc::clone(&v.data)))
             .collect()
     }
     pub fn hash(&self, name: &str) -> Result<&str> {
-        self.files
-            .get(name)
+        self.lookup(name)
             .map(|v| v.hash.as_str())
             .ok_or_else(|| anyhow::anyhow!("missing asset {name}"))
     }
 
     pub fn asset(&self, name: &str) -> Option<&Arc<String>> {
-        self.files.get(name).map(|asset| &asset.data)
+        self.lookup(name).map(|asset| &asset.data)
     }
 
     pub fn manifest(&self) -> Value {
-        json!(self.files)
+        json!(self.entries().collect::<BTreeMap<_, _>>())
     }
 
     pub fn delta(&self, known: &BTreeMap<String, String>) -> BTreeMap<&str, &str> {
-        self.files
-            .iter()
+        self.entries()
             .filter(|(name, asset)| known.get(*name) != Some(&asset.hash))
             .map(|(name, asset)| (name.as_str(), asset.data.as_str()))
             .collect()
     }
 
-    // Never retain a second copy of large npm bundles inside a cached ZIP.
-    pub fn archive(&self) -> Result<Vec<u8>> {
-        Self::zip(&self.shared_files())
+    pub fn archive(&self) -> Result<Bytes> {
+        self.archive.get_or_build(|| {
+            let capacity = self.entries().map(|(_, a)| a.bytes + 256).sum();
+            Self::zip_entries(self.files(), capacity)
+        })
     }
+
+    // Native releases already belong to one revision and one base URL. The
+    // deployable archive renames assets, unlike a plain release download.
+    pub fn native_archive(&self, build: impl FnOnce() -> Result<Vec<u8>>) -> Result<Bytes> {
+        self.native.get_or_build(build)
+    }
+
     pub fn zip(files: &crate::project::Site) -> Result<Vec<u8>> {
-        let capacity: usize = files.values().map(|v| v.len() + 256).sum();
+        // Limit spare capacity to the ZIP headers. Binary inputs are Base64,
+        // but only their decoded payload belongs in the output allocation.
+        let capacity = files
+            .iter()
+            .map(|(name, value)| {
+                let payload = if crate::assets::mime(name).is_some() {
+                    value.len() / 4 * 3
+                } else {
+                    value.len()
+                };
+                payload + 256
+            })
+            .sum();
+        Self::zip_entries(
+            files.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+            capacity,
+        )
+    }
+
+    fn zip_entries<'a>(
+        files: impl Iterator<Item = (&'a str, &'a str)>,
+        capacity: usize,
+    ) -> Result<Vec<u8>> {
         let mut writer = ZipWriter::new(Cursor::new(Vec::with_capacity(capacity)));
         let options =
             SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
@@ -134,19 +290,14 @@ impl Release {
     }
 
     pub fn files(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.files
-            .iter()
+        self.entries()
             .map(|(name, file)| (name.as_str(), file.data.as_str()))
     }
 
     pub fn pin(&self, db: &Database, id: &str, rev: u64, mode: &str) -> Result<()> {
-        let index: Index = self
-            .files
-            .iter()
-            .map(|(k, v)| (k.clone(), v.hash.clone()))
-            .collect();
+        let index: BTreeMap<_, _> = self.entries().map(|(k, v)| (k, &v.hash)).collect();
         let manifest = serde_json::to_string(&index)?;
-        let mut conn = lock(db)?;
+        let mut conn = crate::store::build_lock(db)?;
         let tx = conn.transaction()?;
         let inserted = tx.execute(
             "INSERT OR IGNORE INTO pins VALUES(?,?,?,?)",
@@ -154,7 +305,12 @@ impl Release {
         )?;
         if inserted == 1 {
             let mut insert = tx.prepare_cached("INSERT OR IGNORE INTO assets VALUES(?,?)")?;
-            for asset in self.files.values() {
+            let mut stored = tx.prepare_cached("SELECT 1 FROM assets WHERE hash=?")?;
+            for (_, asset) in self.entries() {
+                // Binding a large value copies it even if SQLite ignores the insert.
+                if asset.bytes >= 256 * 1024 && stored.exists([&asset.hash])? {
+                    continue;
+                }
                 insert.execute(params![asset.hash, asset.data.as_str()])?;
             }
         } else {
@@ -202,23 +358,151 @@ impl Release {
             return Ok(None);
         };
         let mut files = BTreeMap::new();
+        let mut read = conn.prepare_cached("SELECT content FROM assets WHERE hash=?")?;
         for (name, hash) in serde_json::from_str::<Index>(&manifest)? {
             if only.is_some_and(|requested| name != requested) {
                 continue;
             }
-            let data: String =
-                conn.query_row("SELECT content FROM assets WHERE hash=?", [&hash], |r| {
-                    r.get(0)
-                })?;
-            files.insert(
-                name,
-                Asset {
-                    bytes: data.len(),
-                    hash,
-                    data: Arc::new(data),
-                },
-            );
+            let data = read.query_row([&hash], |r| r.get(0))?;
+            let asset = Asset::restore(&name, hash, data)?;
+            files.insert(name, asset);
         }
-        Ok(Some(Self { files }))
+        Ok(Some(Self {
+            files: Arc::new(files),
+            ..Self::default()
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn public_files_reuse_decoded_lengths_without_replacing_generated_files() -> Result<()> {
+        let mut release = Release::site(&BTreeMap::from([(
+            "index.html".into(),
+            Arc::new("generated".into()),
+        )]))?;
+        let public = Release::site(&BTreeMap::from([
+            ("index.html".into(), Arc::new("original".into())),
+            ("icon.png".into(), Arc::new("AQI=".into())),
+        ]))?;
+        release.add_public(&public);
+        assert_eq!(release.files["index.html"].data.as_str(), "generated");
+        assert_eq!(release.manifest()["icon.png"]["bytes"], 2);
+        assert_eq!(release.files.len(), 1);
+        assert!(
+            release
+                .public
+                .as_ref()
+                .is_some_and(|map| Arc::ptr_eq(map, &public.files))
+        );
+        assert_eq!(
+            release.files().map(|(name, _)| name).collect::<Vec<_>>(),
+            ["icon.png", "index.html"]
+        );
+        assert_eq!(release.hash("icon.png")?, public.hash("icon.png")?);
+        assert_eq!(release.delta(&BTreeMap::new())["icon.png"], "AQI=");
+        Ok(())
+    }
+
+    #[test]
+    fn pins_restore_same_content_in_either_encoding_and_order() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        std::fs::write(root.join("index.html"), "app")?;
+        let project = crate::project::Project::open(root, "index.html".into())?;
+        let db = crate::store::open(&project, crate::store::Storage::Local)?;
+
+        // Both text values also parse as Base64. Insertion order must not
+        // decide the representation served for any particular path.
+        let mut release = Release::site(&BTreeMap::from([
+            ("a.png".into(), Arc::new(STANDARD.encode("YWJj"))),
+            ("a.txt".into(), Arc::new("abcd".into())),
+        ]))?;
+        let public = Release::site(&BTreeMap::from([
+            ("z.txt".into(), Arc::new("YWJj".into())),
+            ("z.png".into(), Arc::new(STANDARD.encode("abcd"))),
+            ("icon.png".into(), Arc::new(STANDARD.encode([0, 255]))),
+        ]))?;
+        release.add_public(&public);
+        release.pin(&db, "w", 1, "client")?;
+        let hashes = Release::index(&db, "w", 1, "client")?;
+        assert_eq!(hashes["a.png"], hashes["z.txt"]);
+        assert_eq!(hashes["a.txt"], hashes["z.png"]);
+        let loaded = Release::pinned(&db, "w", 1, "client", None)?
+            .ok_or_else(|| anyhow::anyhow!("missing pin"))?;
+        assert_eq!(loaded.shared_files(), release.shared_files());
+        assert_eq!(loaded.manifest(), release.manifest());
+        assert_eq!(loaded.archive()?, release.archive()?);
+        loaded.pin(&db, "w", 1, "client")?;
+        let only = Release::pinned(&db, "w", 1, "client", Some("z.png"))?
+            .ok_or_else(|| anyhow::anyhow!("missing pin"))?;
+        assert_eq!(only.files().count(), 1);
+        assert_eq!(only.asset("z.png"), public.asset("z.png"));
+        assert_eq!(only.manifest()["z.png"]["bytes"], 4);
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_downloads_share_the_repeated_build() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let archive = Archive::default();
+        let builds = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    let bytes = archive
+                        .get_or_build(|| {
+                            builds.fetch_add(1, Ordering::Relaxed);
+                            Ok(vec![1, 2, 3])
+                        })
+                        .unwrap();
+                    assert_eq!(bytes.as_ref(), &[1, 2, 3]);
+                });
+            }
+        });
+        assert_eq!(builds.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn oversized_archives_stay_transient() -> Result<()> {
+        let release = Release::site(&BTreeMap::from([(
+            "large.js".into(),
+            Arc::new("x".repeat(4 << 20)),
+        )]))?;
+        for _ in 0..2 {
+            assert!(release.archive()?.len() > 4 << 20);
+        }
+        assert!(release.archive.bytes.get().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_zip_reuses_bytes_until_assets_change() -> Result<()> {
+        let release = Release::site(&BTreeMap::from([(
+            "index.html".into(),
+            Arc::new("hello".into()),
+        )]))?;
+        let first = release.archive()?;
+        assert!(release.archive.bytes.get().is_none());
+        let repeated = release.archive()?;
+        assert_eq!(first, repeated);
+        assert_eq!(repeated.as_ptr(), release.archive()?.as_ptr());
+
+        let mut extended = release.clone();
+        extended.add_assets(&BTreeMap::from([(
+            "icon.png".into(),
+            Arc::new("AP8B".into()),
+        )]))?;
+        let next = extended.archive()?;
+        assert_ne!(next, repeated);
+        assert_eq!(repeated.as_ptr(), release.archive()?.as_ptr());
+        let mut zip = zip::ZipArchive::new(Cursor::new(next))?;
+        let mut icon = Vec::new();
+        std::io::Read::read_to_end(&mut zip.by_name("icon.png")?, &mut icon)?;
+        assert_eq!(icon, [0, 255, 1]);
+        Ok(())
     }
 }

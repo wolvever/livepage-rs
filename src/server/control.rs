@@ -427,7 +427,7 @@ async fn build(
         {
             return bad("invalid archive options");
         }
-        let work = spawn_blocking(move || -> Result<Vec<u8>> {
+        let work = spawn_blocking(move || -> Result<Bytes> {
             let mut project = {
                 let w = app
                     .project
