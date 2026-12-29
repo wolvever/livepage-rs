@@ -1,3 +1,8 @@
+import {createHash} from 'node:crypto';
+import {readFileSync} from 'node:fs';
+import {createRequire} from 'node:module';
+import {dirname,join,sep} from 'node:path';
+
 // Ask the installed Tailwind compiler for common rules and their actual cascade positions.
 // Extra selectors live only in the cache. Page CSS gets just the requested rules.
 export async function prepareStyles(postcss,tailwind,config,source,content) {
@@ -43,4 +48,66 @@ export async function prepareStyles(postcss,tailwind,config,source,content) {
   const numbers=!config.plugins?.length&&!config.presets?.length&&!config.content?.extract&&
     !config.content?.transform&&!config.separator&&!config.corePlugins;
   return JSON.stringify({css,rules:supported,numbers});
+}
+
+// A default content list is replaced with the actual in-memory graph.
+// Config expressions, other options and mixed processors require the usual loader.
+export function stockProcessor(source){
+  const match=/^\s*import\s+([a-zA-Z_$][\w$]*)\s+from\s+(['"])tailwindcss\2\s*;\s*export\s+default\s*\{\s*plugins\s*:\s*\[\s*\1\(\s*\{\s*content\s*:\s*\[([^\]]*)\]\s*\}\s*\)\s*\]\s*\}\s*;?\s*$/.exec(source);
+  return !!match&&match[3].split(',').every(path=>/^(['"])[\w./*?-]+\1$/.test(path.trim()));
+}
+
+function fingerprint(project,files){
+  const root=dirname(project.resolve('tailwindcss/package.json'));
+  const hash=createHash('sha256');
+  for(const path of files)hash.update(readFileSync(join(root,path)));
+  hash.update(readFileSync(createRequire(project.resolve('tailwindcss')).resolve('postcss/package.json')));
+  return hash.update(readFileSync(new URL(import.meta.url))).digest('hex');
+}
+
+// At installation, ask the same compiler for a table with no selected rules.
+// Keep its exact order and all potential utility families for miss detection.
+export async function stockTable(project){
+  const tw=project('tailwindcss');
+  const postcss=createRequire(project.resolve('tailwindcss'))('postcss');
+  const config={content:[{raw:'',extension:'tsx'}]};
+  const {rules}=JSON.parse(await prepareStyles(postcss,tw,config,'@tailwind utilities;',''));
+  const options=project('tailwindcss/resolveConfig')(config);
+  const ctx=project('tailwindcss/lib/lib/setupContextUtils').createContext(options);
+  const keys=[...ctx.candidateRuleMap.keys()].filter(k=>typeof k==='string');
+  const bare=ctx.getClassOrder(keys).filter(([,order])=>order!==null).map(([name])=>name);
+  const root=dirname(project.resolve('tailwindcss/package.json'));
+  const files=['package.json',...Object.keys(project.cache)
+    .filter(p=>p.startsWith(root+sep+'lib'+sep)||p.startsWith(root+sep+'stubs'+sep))
+    .map(p=>p.slice(root.length+1).split(sep).join('/'))];
+  return {files,digest:fingerprint(project,files),keys,bare,rules};
+}
+
+export function stockStyles(project,table){
+  if(table.digest!==fingerprint(project,table.files))return;
+  return content=>select(project,table,content);
+}
+
+function select(project,table,content){
+  const extract=project('tailwindcss/lib/lib/defaultExtractor').defaultExtractor({tailwindConfig:{separator:':',prefix:''}});
+  const families=new Set(table.keys),bare=new Set(table.bare);
+  const selected=new Set();
+  for(const line of content.split('\n'))for(const name of extract(line.trim())){
+    if(name.includes('['))return;
+    const base=name.split(':').at(-1).replace(/^!?-?/,'');
+    if(bare.has(base)){selected.add(name);continue}
+    for(const match of base.matchAll(/[-/]/g)){
+      if(families.has(base.slice(0,match.index))){selected.add(name);break}
+    }
+  }
+  let css='',offset=0;
+  const rules=[];
+  for(const [name,,text] of table.rules){
+    if(selected.delete(name)){
+      css+=text;
+      offset+=Buffer.byteLength(text);
+    }else if(!content.includes(name))rules.push([name,offset,text]);
+  }
+  if(selected.size)return;
+  return JSON.stringify({css,rules,numbers:true});
 }

@@ -1,7 +1,7 @@
 // Run only when the dependency set, SFC, or utility candidates change.
 import {respond} from './worker-output.mjs';
 import {createInterface} from "node:readline";
-import {existsSync,mkdirSync,writeFileSync} from 'node:fs';
+import {existsSync,mkdirSync,writeFileSync,readFileSync} from 'node:fs';
 import * as modules from 'node:module';
 const {createRequire}=modules;
 import {resolve} from 'node:path';
@@ -73,13 +73,30 @@ async function utilitySheet(css,content,prepare){
   return prepare?JSON.stringify({css:output,rules:[]}):output;
 }
 
-let processor, current;
+let processor, current, stock;
+async function defaults(){
+  if(stock===undefined){
+    stock=null;
+    try{
+      const table=JSON.parse(readFileSync(new URL('../node_modules/.cache/livepage/tailwind.json',import.meta.url)));
+      stock=(await import('./style-index.mjs')).stockStyles(project,table)??null;
+    }catch{} // Optional install data. Always allow the project's compiler.
+  }
+  return stock;
+}
 async function style({css, content, isolated, prepare}) {
   if(/@import\s+["']tailwindcss(?:["']|\/)/.test(css))return utilitySheet(css,content,prepare);
   if (!processor || isolated) {
+    const config = ['js','cjs','ts','mjs'].map(ext => resolve('tailwind.config.' + ext)).find(existsSync);
+    if(isolated&&prepare&&!config&&css.trim()==='@tailwind utilities;'){
+      const select=await defaults();
+      if(select)try{
+        const result=select(content);
+        if(result)return result;
+      }catch{} // Missing compiler inputs or unfamiliar package layout.
+    }
     const tailwind = project('tailwindcss');
     const postcss = createRequire(project.resolve('tailwindcss'))('postcss');
-    const config = ['js','cjs','ts','mjs'].map(ext => resolve('tailwind.config.' + ext)).find(existsSync);
     const options = config ? project('tailwindcss/loadConfig')(config) : {};
     // Tailwind 3 keeps old classes for the same config. Include the actual
     // content in the config hash when the helper serves different drafts.
@@ -126,6 +143,9 @@ async function sheet({sheet,path,source}){
   if(sheet==='less')return (await project('less').render(source,{javascriptEnabled:false})).css;
   const config=['mjs','cjs','js'].map(ext=>resolve('postcss.config.'+ext)).find(existsSync);
   if(!config)throw Error('Unsupported PostCSS configuration');
+  if(source.trim()==='@tailwind utilities;'&&config.endsWith('.mjs')&&await defaults()&&
+    (await import('./style-index.mjs')).stockProcessor(readFileSync(config,'utf8')))return source;
+  stock=null;
   const {pathToFileURL}=await import('node:url');
   const opts=(await import(pathToFileURL(config))).default;
   if(!Array.isArray(opts?.plugins))throw Error('Expected a PostCSS processor array');
@@ -183,7 +203,10 @@ if(process.argv[2]==='--runtimes'){
     react:{react:['*'],'react-dom':['*'],'react-dom/client':['*'],'react/jsx-runtime':['*']},
     vue:{vue:['*']}
   };
-  const {readFileSync}=await import('node:fs');
+  if(existsSync(resolve('node_modules/tailwindcss/package.json'))){
+    const {stockTable}=await import('./style-index.mjs');
+    writeFileSync(resolve(dest,'tailwind.json'),JSON.stringify(await stockTable(project)));
+  }
   const {createHash}=await import('node:crypto');
   const {runInNewContext}=await import('node:vm');
   const digest=data=>createHash('sha256').update(data).digest('hex');

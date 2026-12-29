@@ -1049,28 +1049,32 @@ impl Project {
             && !self.graph.draft.is_open()
             && let Some(page) = frame.site.as_deref()
             && !self.transforms.scripts
-            && let Some(next) = pending.patch(
+        {
+            // Load Vite alongside the embedded SFC compiler. Local edits
+            // can overlap the imports without evaluating the build config.
+            let warm = self.graph.draft.revision == 1
+                && !self.cached_vite
+                && self.dev.is_some()
+                && crate::limits::small_page(page);
+            let sfc = warm && self.graph.draft.local_names().any(|p| p.ends_with(".vue"));
+            let parallel = sfc && crate::vue::available();
+            if parallel {
+                self.tools.preload(json!({"preload": true, "sfc": true}));
+            }
+            if let Some(next) = pending.patch(
                 &self.tools,
                 page,
                 &self.graph.draft,
                 &self.graph.rules,
                 self.inputs.get("package.json").map(|s| s.as_str()),
-            )
-        {
-            let frame = self.site(Backend::Prepared(Arc::new(next)))?;
-            // A first completed component edit often precedes a production
-            // export. Only local editors warm the compiler. A viewer, pool
-            // workspace or open draft must not allocate a Node process.
-            if frame.revision == 1
-                && !self.cached_vite
-                && self.dev.is_some()
-                && frame.site.as_deref().is_some_and(crate::limits::small_page)
-            {
-                let sfc = self.graph.draft.local_names().any(|p| p.ends_with(".vue"));
-                self.tools.preload(json!({"preload": true, "sfc": sfc}));
+            ) {
+                let frame = self.site(Backend::Prepared(Arc::new(next)))?;
+                if warm && !parallel {
+                    self.tools.preload(json!({"preload": true, "sfc": sfc}));
+                }
+                self.pending = Some(pending);
+                return Ok(frame);
             }
-            self.pending = Some(pending);
-            return Ok(frame);
         }
         if let Some(layers) = self
             .layers
