@@ -217,7 +217,7 @@ pub fn aliases(files: &Site) -> (std::collections::BTreeMap<String, String>, boo
 pub struct Transforms {
     pub project: bool,
     pub scripts: bool,
-    pub marked_text: bool,
+    pub prepared_react: bool,
     pub postcss: bool,
 }
 

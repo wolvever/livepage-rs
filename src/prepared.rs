@@ -10,6 +10,7 @@ use anyhow::{Result, ensure};
 use std::path::Path;
 
 const LIMIT: u64 = 64 << 20;
+const SITE: &[u8] = b"LPS1";
 
 pub(crate) fn key(root: &Path, entry: &str, files: &Site) -> Option<blake3::Hash> {
     let vite = fs::read(root.join("node_modules/vite/package.json")).ok()?;
@@ -53,7 +54,17 @@ pub(crate) fn key_with_vite(
 }
 
 pub(crate) fn write(dir: &Path, name: &str, id: blake3::Hash, files: &Site) -> Result<()> {
-    let bytes = serde_json::to_vec(&files)?;
+    // Length-prefixed strings avoid scanning and escaping every JS chunk.
+    // Reserve enough space for two lengths per file without growing a second
+    // bundle-sized allocation. The digest and size limit also cover the tag.
+    let size = files.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>();
+    ensure!(
+        u64::try_from(size)? <= LIMIT,
+        "prepared site exceeds 64 MiB"
+    );
+    let mut bytes = Vec::with_capacity(size + 16 * files.len() + 16);
+    bytes.extend_from_slice(SITE);
+    let bytes = postcard::to_extend(files, bytes)?;
     ensure!(
         u64::try_from(bytes.len())? <= LIMIT,
         "prepared site exceeds 64 MiB"
@@ -141,14 +152,17 @@ pub fn production(
     };
     let mut hash = blake3::Hasher::new();
     hash.update(b"production:./");
-    // A mounted pack can have no local checkout or reference file. Include
-    // the immutable object identity as well as the local dependency key.
-    if let Some(digest) = project.cache_digest {
-        hash.update(&digest);
-    } else if !fs::is_file(dir.join(format!(".{id}.ref"))) {
+    // An explicit pack and its unchanged checkout share a release. A mounted
+    // pack needs no local reference. The checkout key binds every source,
+    // config, lockfile, dependency root and build setting to that reference.
+    let Some(digest) = project.cache_digest.or_else(|| {
+        fs::cache_bytes(&dir.join(format!(".{id}.ref")), 32)?
+            .try_into()
+            .ok()
+    }) else {
         return build(checkout);
-    }
-    hash.update(id.as_bytes());
+    };
+    hash.update(&digest).update(id.as_bytes());
     let id = hash.finalize();
     if let Some(site) = read_bytes(&dir, "vite-release", id) {
         return Ok(site);
@@ -170,6 +184,11 @@ pub(crate) fn read_bytes(dir: &Path, name: &str, id: blake3::Hash) -> Option<Sit
     if header[..32] != *id.as_bytes() || header[32..] != *blake3::hash(bytes).as_bytes() {
         return None;
     }
+    if let Some(body) = bytes.strip_prefix(SITE) {
+        let (site, tail) = postcard::take_from_bytes(body).ok()?;
+        return tail.is_empty().then_some(site);
+    }
+    // Older releases and platform caches used a JSON map.
     serde_json::from_slice(bytes).ok()
 }
 

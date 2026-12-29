@@ -1,4 +1,4 @@
-# Livepage CLI
+# LivePage CLI
 
 Run `livepage` or `livepage dev` in a trusted project. Open the printed URL and edit files directly. The [migration guide](migration.md) covers removed commands.
 

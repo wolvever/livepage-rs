@@ -17,7 +17,15 @@ use std::{
     time::Duration,
 };
 
-pub const ROOT: &str = env!("CARGO_MANIFEST_DIR");
+// A sandbox image can install the tools beside the executable. Cargo builds
+// still use the checkout. Never resolve the tools from the app being edited.
+pub static ROOT: std::sync::LazyLock<std::path::PathBuf> = std::sync::LazyLock::new(|| {
+    std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(Path::to_owned))
+        .filter(|dir| dir.join("scripts/site.mjs").is_file())
+        .unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into())
+});
 
 struct Job {
     input: Value,
@@ -259,7 +267,7 @@ fn batch(
     let mut child = match command
         .env("RAYON_NUM_THREADS", &workers)
         .env("GOMAXPROCS", &workers)
-        .arg(Path::new(ROOT).join("scripts").join(script))
+        .arg(ROOT.join("scripts").join(script))
         .arg("--worker")
         .env_remove("LIVEPAGE_TOKEN")
         .env_remove("LIVEPAGE_URL")

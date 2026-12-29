@@ -246,7 +246,7 @@ fn build(mut args: Vec<String>, url: Option<&str>, machine: Format) -> Result<bo
         );
         return output::build(&path, platform::build(&path, &target, &output)?, machine);
     }
-    let options = json!({"baseUrl":base,"vite":vite,"web":web});
+    let options = json!({"baseUrl":base,"vite":vite || cache.is_some(),"web":web});
     let session = if entry.is_some() || cache.is_some() {
         None
     } else if let Some(url) = url.filter(|_| args.is_empty()) {
@@ -256,7 +256,7 @@ fn build(mut args: Vec<String>, url: Option<&str>, machine: Format) -> Result<bo
     };
     let (bytes, source) = if let Some(file) = cache {
         // An explicit immutable input must never export a running editor's changes.
-        let mut project = Project::unpack(path.clone(), &file)?;
+        let mut project = Project::unpack_build(path.clone(), &file)?;
         (bundle::archive(&mut project, &options)?, "cache")
     } else if let Some(client) = session {
         (client.bundle(&options)?.into(), "memory")

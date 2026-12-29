@@ -1,14 +1,59 @@
 # LivePage preview performance
 
+## Preview and durable edits in a real sandbox
+
+29 December 2026 · [Sample times in CSV](bench/sandbox.csv) · [Run a warm pool](docs/vite-workspaces.md#choose-the-working-set)
+
+**The warm sandbox met the 100 ms target. A fresh viewer missed it.** Creating a writable workspace and checking the preloaded page took 14.6 ms p95. The first edit changed React logic and added an import. Confirming both the browser result and the saved revision took 50.6 ms p95 for direct writes and 52.7 ms for HTTP edits. An independent browser still had to load and execute the application.
+
+The test ran in one new Miaoda development sandbox with four vCPUs, 8 GiB, local block storage, Node 24.22.3 and Chromium 156. The original screenshot's pod and app were unavailable. We used Field Notes, a real React 18.3.1 app with Vite 8.3.8, Tailwind 3.4.19, SVG imports and the Miaoda tagger. The original used Vite 8.4.6. The private app and service code are excluded from this repository.
+
+| Operation | Samples per path | vite-sandbox p95, ms | LivePage p95, ms |
+| --- | ---: | ---: | ---: |
+| New process to server ready | 3 / 20 | 1,353–1,732 range | 49.1 |
+| New process to visible app in running Chrome | 3 / 20 | 4,212–5,374 range | 290.8 |
+| Same URL from a blank tab, server running | 20 | 621.0 | 185.8 |
+| New writable workspace to visible app in independent Chrome | 20 | — | 262.9 |
+| New writable workspace to first check in prewarmed Chrome | 20 | — | 14.6 |
+| Repeat sandbox DOM check | 20 | — | 6.4 |
+| File write to visible label | 20 | 150.8 | 30.6 |
+| Change component logic using current search state | 20 | 117.7 | 33.9 |
+| Change the argument of an imported helper | 20 | 128.2 | 30.7 |
+| Remove the import and restore local logic | 20 | 116.2 | 29.3 |
+| Reintroduce the import | 20 | 122.9 | 29.9 |
+| All five file edit groups to visible content | 100 | 131.8 | 30.6 |
+
+**How to interpret startup.** Both services used installed dependencies and an already running, separate Chromium for the viewer comparison. The baseline used the sandbox image's vite-sandbox server with its normal proxy and Vite configuration in development mode. Project sync was disabled. LivePage used a prepared cache, a fresh journal per start and `LIVEPAGE_BROWSER_WARM=0` for this viewer test. Server ready means a successful HTML HEAD for vite-sandbox or a private connection record for LivePage. The visible test includes workspace creation. It checks exact text, visibility and positive layout width via CDP, immediately and then each animation frame. It does not time display scanout or a public network round trip. Both services finished the 100 edits without a viewer reload. Times use nearest-rank p95. The three-start runs report ranges.
+
+**Where the time goes.** `livepage cache app --vite --refresh` took 4.66 s once and produced a 6.76 MB file. Splitting a 16.6 MB preview across four bounded decode jobs reduced median process readiness from 53.1 to 32.1 ms across two 20-start runs. A browser trace still showed more than 20 requests for modules, including React DOM and math rendering. A warm navigation spent about 82 ms in the inner document before DOMContentLoaded. Mounting the UI and the next visibility check took additional time. Preloading another 12 JS dependencies in the viewer changed warm navigation from 185.8 to 184.6 ms p95 but increased process-to-visible p95 from 290.8 to 323.0 ms. We dropped that change.
+
+**Durability.** The same driver wrote and synced the TSX file on both services. The LivePage runs then checked `savedRevision` after each visible change. The journal used SQLite WAL with FULL sync. The HTTP run used `PATCH /v2/source`. The inspector run submitted complete changes through the editor and used the service's own sandbox browser. The initial edit imported an existing, previously unused sibling TypeScript file without an extension. The function read the live search state and called the imported helper. The next 100 changes used the last workspace. Each change had a unique expected label, with 65 ms between changes.
+
+| Path | First edit, 20 workspaces | Next 100 edits | All 120 edits |
+| --- | ---: | ---: | ---: |
+| Direct file, browser and revision confirmed, p95 ms | 50.6 | 32.8 | 43.3 |
+| HTTP edit, browser and revision confirmed, p95 ms | 52.7 | 34.4 | 48.1 |
+| Editor with sandbox Chrome and revision confirmed, p95 ms | 53.8 | 37.6 | 48.1 |
+
+A pool can lend one mounted page to an unnamed workspace, including one requesting files. We allowed 650 ms between closing that workspace and requesting the next one. This measures sequential arrivals after warmup. Starting the service and its own Chrome together took 757–824 ms in three runs. Simultaneous arrivals, arbitrary project transforms and slow durable volumes can exceed the target. Unrecognized module changes still use the project's Vite server.
+
+**Production ZIP.** A pinned build validates the full cache digest and reads the source and environment without decompressing the preview. The first export still ran Vite and took 4.00 s. Three stock Vite directory builds took 3.06–3.31 s with different asset settings. Repeated pinned ZIP exports to the same destination went from 103.8 to 72.5 ms p95. Writing a new destination went from 101.3 to 78.3 ms p95. Each comparison used 20 fresh CLI processes per case. The pinned, explicit Vite and automatic LivePage exports had identical SHA-256 hashes. These results apply to unchanged releases. They do not measure production builds after a source change.
+
+**Recovery and export after a real edit.** After LivePage reported saved revision 1, the test sent SIGKILL to the server, restarted it on the same journal and reopened the same workspace ID. It verified the exact TSX bytes, revision and visible result. Building the recovered revision and downloading the first 15,474,404-byte production ZIP took 3.91 s. The ZIP contained the changed marker. Twenty further build requests and full loopback downloads matched its hash and took 59.3 ms p95.
+
+The CSV records cumulative milliseconds from the start of each operation. The previous-cache and zip-previous rows use the older cache layout. The extra-preload rows cover the discarded preloading experiment. `write_ack_ms` covers file sync or the HTTP response. `revision_confirmed_ms` includes checking the browser and reading the saved revision. A blank field means the operation did not measure that event. The five edit groups compare identical source changes. The separate first-edit test covers new LivePage workspaces only.
+
+## Earlier local checks on the external T7
+
 29 December 2026 · Apple M1, 16 GiB, external T7, Chrome 159.0.8154.113. The native compatibility check uses 18 fixtures. The Vite workflow uses two fixtures. The broader comparison uses 100 generated apps. Earlier results cover seven Miaoda projects and [30 pinned public projects](bench/projects.json).
 
-## Miaoda cached text edits under disk load
+### Cached label changes under disk load
 
 29 December 2026 · React 18.3.1 · Vite 8.3.8 · Node 24.22.2 · Chrome 159 · external T7
 
 This is a local reproduction using Field Notes. The original pod and its Vite 8.4.6 app were unavailable. The reported ranges imply a 1.33–1.94× improvement in warm startup to visible text and a 5.75–14.07× improvement in browser navigation alone. Later edits took 1.97–3.11× as long as the reported Vite sandbox baseline. These are bounds from independent ranges. They cannot identify how much of the request time was spent inside Vite.
 
-Compared with `398da62`, the new server accepts the same 6.76 MB Vite cache. The configuration includes React, SVG imports and the Miaoda tagger. Previously the first API edit started a development server and replaced the iframe. Asking for files started Vite before the workspace opened. The updated server kept the compiled page for all 24 text changes. It checked the original JSX context and compiled binding. It still defers unknown transforms and changes outside this text rule to Vite.
+Compared with `398da62`, the new server accepts the same 6.76 MB Vite cache. The configuration includes React, SVG imports and the Miaoda tagger. Previously the first API edit started a development server and replaced the iframe. Asking for files started Vite before the workspace opened. The updated server kept the compiled page for all 24 text changes. It checked the original JSX context and compiled binding. That revision still deferred changes outside this text rule to Vite. The sandbox results above include the later component and import changes.
 
 | Time in ms, median (min–max) | Previous LivePage | Updated LivePage |
 | --- | ---: | ---: |

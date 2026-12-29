@@ -112,7 +112,7 @@ pub fn check(root: &Path, overlay: Option<&Project>, query: &Value) -> Result<Va
     } else {
         let dir = overlay.map(|p| snapshot(p, query)).transpose()?;
         let cwd = dir.as_ref().map_or(root, |d| d.path());
-        let adapter = ADAPTER.get_or_init(|| Tools::worker(Path::new(ROOT), "check.mjs"));
+        let adapter = ADAPTER.get_or_init(|| Tools::worker(&ROOT, "check.mjs"));
         serde_json::from_str(
             &adapter.run(json!({"query":query,"project":root,"cwd":cwd,"configs":configs}))?,
         )?

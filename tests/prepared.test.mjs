@@ -328,7 +328,7 @@ test('a static React child update executes in a prepared Vite chunk without Node
   await frame.getByText('New heading',{exact:true}).waitFor({timeout:6000});
 });
 
-test('a cached React pool keeps tagged text edits and file workspaces on the prepared page',async t=>{
+test('a cached React pool keeps labels, logic and imports on the prepared page',async t=>{
   const {app}=await fixture(t);
   const {rpc,request}=await import('./http.mjs');
   const modules=join(app,'node_modules');
@@ -353,9 +353,11 @@ test('a cached React pool keeps tagged text edits and file workspaces on the pre
       resolve:{alias:{'@':path.resolve(import.meta.dirname,'./src')}},optimizeDeps:{include:['react']}})`;
   await writeFile(join(app,'vite.config.mjs'),config);
   await writeFile(join(app,'index.html'),'<div id="root"></div><script type="module" src="/src/main.tsx"></script>');
-  const name='src/main.tsx';
-  const code=text=>"import React from 'react';import {createRoot} from 'react-dom/client';globalThis.__lpWarm=()=>new Promise(()=>{});createRoot(document.getElementById('root')).render(<div><input/><h2>"+text+"</h2></div>)";
+  await writeFile(join(app,'src/main.tsx'),"import React from 'react';import {createRoot} from 'react-dom/client';import App from './App';globalThis.__lpWarm=()=>new Promise(()=>{});createRoot(document.getElementById('root')).render(<App/>)");
+  const name='src/App.tsx';
+  const code=text=>"export default function App(){return <div><input/><h2>"+text+"</h2></div>}";
   await writeFile(join(app,name),code('Before'));
+  await writeFile(join(app,'src/existing.ts'),'export function plus(n:number){return n+1}');
   const pack=run(['cache',app,'--vite']).path;
   const child=spawn(bin,['serve',app,'--pool','--cache',pack],{
     env:{...env,PATH:'',LIVEPAGE_STORE:join(app,'.livepage-store')},stdio:['ignore','pipe','inherit']});
@@ -394,8 +396,27 @@ test('a cached React pool keeps tagged text edits and file workspaces on the pre
     const reopened=await rpc(pool,'workspaces',{id:w.id});
     await page.goto(reopened.url);
     await frame.getByText(last,{exact:true}).waitFor({timeout:4000});
-    // With Node absent an expression must fail, never render as literal text.
-    const bad=await rpc(reopened,'editor/draft',{base,changes:{[name]:code('{1+2}')}});
+    const change=async (changes,text)=>{
+      const state=await rpc(reopened,'editor/draft',{base,changes});
+      assert.equal(state.savedRevision,++base,state.error);
+      await frame.getByText(text,{exact:true}).waitFor({timeout:4000});
+    };
+    const body=code('Total {cost}').replace('return','const cost=4*2;return');
+    await change({[name]:body},'Total 8');
+    await change({[name]:"import {plus} from './existing';"+body.replace('4*2','plus(8)')},'Total 9');
+    const importer="import {tax} from './math';"+body.replace('4*2','tax(4)');
+    await change({[name]:importer,'src/math.ts':'export const tax=(n:number)=>n*3'},'Total 12');
+    await change({'src/math.ts':'export const tax=(n:number)=>n*4'},'Total 16');
+    // A redo reuses the same module version. Undo must invalidate it.
+    for(const [revision,text] of [[3,last],[7,'Total 16'],[3,last]]){
+      const restored=await rpc(reopened,'DELETE editor/draft',{base,revision});
+      assert.equal(restored.savedRevision,++base,restored.error);
+      await frame.getByText(text,{exact:true}).waitFor({timeout:4000});
+    }
+    await page.reload();
+    await frame.getByText(last,{exact:true}).waitFor({timeout:4000});
+    // No prepared binding for this new import. Vite is unavailable.
+    const bad=await rpc(reopened,'editor/draft',{base,changes:{[name]:importer}});
     assert.ok(bad.error);
     assert.equal(bad.savedRevision,base);
     assert.ok((await request(pool,'DELETE workspaces/'+w.id)).ok);

@@ -4,7 +4,7 @@ See [the latest web benchmark](web-preview.md#measured-costs) for the new idle p
 
 ## Startup
 
-Run one Livepage service per sandbox. Install dependencies and build the cache once when building the image. Keep the project and `.livepage/cache` directory together.
+Run one LivePage service per sandbox. Install dependencies and build the cache once when building the image. Keep the project and `.livepage/cache` directory together.
 
 ```sh
 livepage cache "$APP" --entry src/main.tsx --json
@@ -19,19 +19,19 @@ Create [workspaces](api.md) after the service returns its private connection det
 - Read `inspectorReady` from `POST /v2/preview` with `{}` or `livepage preview --json`. It identifies the one workspace with a loaded, available inspector. A check sent earlier waits for startup. No need to poll the other 999 workspaces. The flag can disappear while the inspector is busy. It differs from a user tab's `ready` receipt.
 - Use `livepage preview h1 --sandbox` for a DOM read. Follow with `livepage preview h1 --screenshot heading.png` for a visual check. The service queries live DOM each time. It sends changed modules and styles from the previous in-memory frame. It does not reload an unchanged page or cache the DOM answer.
 - Nearby checks in the same workspace can see changing text, timers, cookies and storage. A switch to another workspace or a change that requires a reload creates a new context. Use `--viewer ID` for [a specific user's tab](browser.md). The sandbox never captures that tab's screen.
-- After a sandbox action, LivePage holds the active context for up to 30 idle seconds. For read-only checks the timeout is 3.5 seconds in warm mode and 1.5 seconds in on-demand mode. An unused initial page expires after 15 seconds. The browser process stays available. Reopening a page still costs time. Set `LIVEPAGE_BROWSER_WARM=0` before service launch to skip prewarming and stop the browser after a burst.
+- After a sandbox action, LivePage holds the active context for up to 30 idle seconds. For read-only checks the timeout is 3.5 seconds in warm mode and 1.5 seconds in on-demand mode. An unused initial page stays mounted until workspace closure or memory pressure. Warm mode retains the browser process while memory permits. Reopening a page still costs time. Set `LIVEPAGE_BROWSER_WARM=0` before service launch to skip prewarming and stop the browser after a burst.
 
 The native inspector requires Unix and a supported Chrome installation. macOS prefers Google Chrome. Linux first looks for Chromium Headless Shell in the Playwright browser cache, including `PLAYWRIGHT_BROWSERS_PATH`, then checks `/usr/bin/google-chrome` and `/usr/bin/chromium`. Set `LIVEPAGE_BROWSER=chrome` or `LIVEPAGE_BROWSER=shell` to select one. The tested macOS shell did not deliver frames reliably. Use full Chrome there for PNGs.
 
 ## Where the work goes
 
-The [Bun transpiler cache](https://bun.com/docs/runtime/environment-variables#runtime-transpiler-caching) reuses transformed files across starts. [esbuild rebuilds](https://esbuild.github.io/api/#rebuild) reuse state in a long-running process. Livepage uses both approaches. It reads compiled modules, CSS and npm code from the cache at startup and shares them across workspaces. The Rust binary includes the built-in tool inputs and computes their fingerprint once per process. Project inputs still need validation. Rebuild the binary when changing the built-in tools. Use `livepage cache "$APP" --refresh` when untracked config inputs change.
+The [Bun transpiler cache](https://bun.com/docs/runtime/environment-variables#runtime-transpiler-caching) reuses transformed files across starts. [esbuild rebuilds](https://esbuild.github.io/api/#rebuild) reuse state in a long-running process. LivePage uses both approaches. It reads compiled modules, CSS and npm code from the cache at startup and shares them across workspaces. The Rust binary includes the built-in tool inputs and computes their fingerprint once per process. Project inputs still need validation. Rebuild the binary when changing the built-in tools. Use `livepage cache "$APP" --refresh` when untracked config inputs change.
 
 The component inspection path requires no Node process after preparation, including PNG capture. The first npm and Tailwind builds, unsupported CSS changes, selected lint tools and Vite builds can still run project tools. The benchmark driver runs separately.
 
 ## Limits
 
-[Rolldown distinguishes its worker pools](https://rolldown.rs/guide/troubleshooting). Livepage limits blocking jobs and browser work separately. Set the following before launch.
+[Rolldown distinguishes its worker pools](https://rolldown.rs/guide/troubleshooting). LivePage limits blocking jobs and browser work separately. Set the following before launch.
 
 | Resource | Behavior |
 | --- | --- |
@@ -74,7 +74,7 @@ The 10 consecutive edits per start changed a literal in `src/pages/HomePage.tsx`
 
 ### Memory and previous release
 
-The following values are **median / p95**. Memory is the sum of macOS physical footprints for Livepage and its complete browser tree, including the launcher. The external driver is excluded. Active samples were taken just after the first read, or during a held read on the previous release. Idle samples were taken after the renderer had time to close. These samples can miss peaks.
+The following values are **median / p95**. Memory is the sum of macOS physical footprints for LivePage and its complete browser tree, including the launcher. The external driver is excluded. Active samples were taken just after the first read, or during a held read on the previous release. Idle samples were taken after the renderer had time to close. These samples can miss peaks.
 
 | Service and browser | Active MiB | Idle MiB | First read ms | Repeat ms |
 | --- | ---: | ---: | ---: | ---: |

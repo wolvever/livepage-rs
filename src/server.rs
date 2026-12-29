@@ -308,6 +308,7 @@ impl App {
             host: self.host.clone(),
             id: self.viewer.clone(),
             template: self.template.is_some(),
+            closed: self.closed.subscribe(),
             frame: self.latest.borrow().clone()?,
         })
     }
@@ -949,9 +950,28 @@ fn entry_preload(site: &crate::project::Site) -> Option<String> {
     {
         return None;
     }
-    Some(format!(
+    let mut links = format!(
         r#"<link rel="preload" as="script" crossorigin href="/site/{path}" fetchpriority="high">"#
-    ))
+    );
+    // Start the critical Vite styles with the entry. Keep lazy route CSS
+    // and links with media or integrity conditions in the application.
+    for tail in html
+        .split(r#"<link rel="stylesheet" crossorigin href="/site/"#)
+        .skip(1)
+        .take(3)
+    {
+        if let Some((css, _)) = tail.split_once(r#"">"#)
+            && css.starts_with("assets/")
+            && css.ends_with(".css")
+            && livepage_rs::valid_path(css)
+            && site.contains_key(css)
+        {
+            links.push_str(&format!(
+                r#"<link rel="preload" as="style" crossorigin href="/site/{css}">"#
+            ));
+        }
+    }
+    Some(links)
 }
 
 // A literal closing tag ends an HTML script even inside a JS string.
@@ -1330,10 +1350,16 @@ async fn create(
     };
     // Materializing source is independent of starting a development server.
     let editing = request.editing.unwrap_or(false);
-    if !editing && request.files.is_none() && request.id.is_none() {
+    if !editing && request.id.is_none() {
         let spare = pool.next.lock().map_err(|_| unavailable)?.take();
         if let Some(next) = spare {
-            return pool.assign(next, permit, Value::Null);
+            // This origin already has a listener. A cancelled checkout or
+            // invalid path must close it without handing its state to a retry.
+            let mut guard = Opening(Some((&next.app, &pool)));
+            let directory = expose(&next.app, request.files).await?;
+            guard.0 = None;
+            drop(guard);
+            return pool.assign(next, permit, directory);
         }
     }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -1394,18 +1420,41 @@ async fn create(
         None,
     )
     .map_err(|_| unavailable)?;
-    let directory = if let Some(paths) = request.files {
-        let handle = Arc::clone(&app);
-        let value = tokio::task::spawn_blocking(move || handle.files(&paths))
-            .await
-            .map_err(|_| unavailable)?
-            .map_err(|_| StatusCode::BAD_REQUEST)?;
-        value["directory"].clone()
-    } else {
-        Value::Null
-    };
+    let directory = expose(&app, request.files).await?;
     pool.serve(app.clone(), listener);
     pool.assign(Reservation { id, secret, app }, permit, directory)
+}
+
+struct Opening<'a>(Option<(&'a App, &'a Pool)>);
+
+impl Drop for Opening<'_> {
+    fn drop(&mut self) {
+        if let Some((app, pool)) = self.0 {
+            app.closed.send_replace(true);
+            // Allow the next origin to warm, without displacing another
+            // workspace's active inspection on a failed file request.
+            if pool
+                .sessions
+                .lock()
+                .is_ok_and(|sessions| sessions.is_empty())
+            {
+                #[cfg(unix)]
+                crate::inspector::rearm();
+            }
+        }
+    }
+}
+
+async fn expose(app: &Shared, files: Option<Vec<String>>) -> Result<Value, StatusCode> {
+    let Some(paths) = files else {
+        return Ok(Value::Null);
+    };
+    let handle = Arc::clone(app);
+    let mut value = tokio::task::spawn_blocking(move || handle.files(&paths))
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    Ok(value["directory"].take())
 }
 
 impl Pool {
@@ -1433,6 +1482,11 @@ impl Pool {
         if sessions.contains_key(&id) {
             app.closed.send_replace(true);
             return Err(StatusCode::CONFLICT);
+        }
+        // Do not wait for the first Vite save to open the shared journal.
+        // Unassigned pools and native read-only workspaces remain lazy.
+        if self.payload.initial.vite {
+            store::warm(&self.db);
         }
         sessions.insert(id, (app, permit));
         Ok(Json(credentials))
@@ -1517,8 +1571,7 @@ async fn remove(
     };
     app.closed.send_replace(true);
     #[cfg(unix)]
-    if crate::inspector::ready(&app.viewer)
-        && pool.sessions.lock().is_ok_and(|s| s.is_empty())
+    if pool.sessions.lock().is_ok_and(|s| s.is_empty())
         && let Err(error) = pool.reserve()
     {
         eprintln!("inspector reservation: {error}");

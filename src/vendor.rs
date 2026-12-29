@@ -29,7 +29,7 @@ fn executable() -> Option<PathBuf> {
     } else {
         "bin/esbuild"
     };
-    let path = Path::new(crate::tools::ROOT)
+    let path = crate::tools::ROOT
         .join("node_modules/@esbuild")
         .join(format!("{os}-{arch}"))
         .join(name);

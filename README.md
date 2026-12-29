@@ -1,18 +1,19 @@
-# livepage-rs
+# LivePage
 
-Edit a React, Vue, DOM or HTML page as a stream of source changes. Completed agent edits save automatically. Incomplete drafts stay in memory. Use the same Rust module graph to preview it, export a saved revision, or run the editor entirely in a browser.
+LivePage previews React, Vue and HTML projects as you edit. It keeps incomplete drafts in memory and saves completed edits. Use the native Rust engine for supported projects or the project's Vite setup for custom transforms.
 
-Use ordinary file writes in a checkout. Agents need three operations.
+Start once with `livepage dev -d`. Edit files with your usual tools. Use `livepage preview` to get the URL and check for errors. Run `livepage build --zip ../site.zip` to export the saved app. Stop the session with `livepage stop`.
 
 | CLI | MCP | HTTP | Result |
 | --- | --- | --- | --- |
+| Edit files directly | `edit` | PATCH `/v2/source` | Replace exact source text. Use `livepage mcp --source` and a source credential for remote edits |
 | `livepage preview [CSS]` | `preview` | POST `/v2/preview` | URL, revision and errors. Add a selector for DOM details or request a screenshot |
 | `livepage lint [FILE]` | `lint` | POST `/v2/lint` | Project diagnostics with rule filters |
 | `livepage build` | `build` | POST `/v2/build` | Local files from the CLI. Pinned review and download links from the API |
 
-Run `livepage dev` to start watching and warming a project. Use `dev -d` for background work and `stop` to release a project. The two integration commands are `serve` and `mcp`. **v2 removes the old commands and control routes.** See the [migration guide](docs/migration.md).
+For a remote workspace, use [MCP or HTTP](docs/api.md). The default MCP tools are `preview`, `lint` and `build`. Enable `read` and `edit` only if the agent needs remote file access.
 
-**Use trusted code only.** This runs the app in its own top-level page. It provides no execution isolation. Use a separate origin and an isolated process or VM for untrusted projects. Dependency resolution and Tailwind configuration run local code. The editor needs dynamic JavaScript evaluation. Browser exports include source files.
+**Use trusted code only.** LivePage runs project code in the preview. It provides no execution isolation. Use a separate origin and an isolated process or VM for untrusted projects. Dependency resolution and Tailwind configuration run local code. The editor needs dynamic JavaScript evaluation. Browser exports include source files.
 
 See the [complete API, CLI and framework reference](docs/reference.md) for supported builds, previews and visual edits. See [large checkouts and FULL sync](docs/scale.md) for build, preview, memory and recovery results.
 
@@ -24,11 +25,13 @@ See [web preview and release checks](docs/web-preview.md) for engine selection, 
 
 Use `livepage preview h1 --sandbox` to inspect the app independently of user tabs. On Unix, `serve` and `dev` start one shared Chrome in parallel with project setup. A template pool runs the first workspace’s app during warmup. Nearby checks reuse the same page in a workspace. Check `inspectorReady` in `preview --json` for readiness. Set `LIVEPAGE_BROWSER_WARM=0` to start Chrome on demand. See [inspection times and pod budgets](docs/sandbox.md).
 
+For an embedded viewer, [preload the page](docs/api.md#preload-an-embedded-preview) when the editor receives the URL. This starts the browser work before the user opens the preview.
+
 Use `livepage preview --connect` to invite a user's Chrome tab. Read `livepage preview --json` for browser details and recent errors. Inspect one tab with `livepage preview h1 --viewer ID`. The user can disconnect at any time. For remote sandboxes, [configure the public preview origin](docs/api.md#across-the-sandbox-boundary). See the [browser measurements](docs/browser.md).
 
 ## Try it
 
-Use stable Rust with edition 2024 support, SQLite development libraries, Node 22.12 or later and npm. Run these commands from the checkout. The native binary locates its JS tools in the checkout where it was built.
+Use stable Rust with edition 2024 support, SQLite development libraries, Node 22.12 or later and npm. Run these commands from the checkout. For a portable installation, place the matching `scripts/` and `node_modules/` next to the binary. A development build can also use its original checkout.
 
 ```sh
 npm ci
@@ -83,6 +86,12 @@ livepage serve ./shop --workspace
 LivePage detects standard Vite apps. Use `--vite` for other Vite setups, or use `--entry src/main.tsx` on both commands for a native entry. The native cache holds transformed modules, dependency output and CSS. HTML projects reuse the source index. A Vite cache also contains the compiled first page and source in one portable `.lp` file. The app needs a matching dependency installation. See [cache placement and remote storage](docs/vite-workspaces.md#create-a-reusable-cache).
 
 Use `--outDir /scratch/shop` to keep the cache outside the project. The printed serve command uses that cache. With `--json`, read `path` and `hit`. Keep caches private because they can contain source code and public build settings.
+
+## Run in a sandbox
+
+Prepare once with `livepage cache ./shop --vite --json`. Use the returned `path` for `livepage serve ./shop --cache FILE.lp --pool` at sandbox startup. Leave it running. An unnamed [workspace](docs/api.md) can claim the first prepared Chrome page even when it requests writable files. Pass `{"files":["src/App.tsx"]}` and edit inside the returned `directory`. Check `savedRevision` before closing. Set `LIVEPAGE_STORE` to fast persistent storage with local filesystem semantics when the project is on a network mount. The journal uses FULL sync.
+
+Use `LIVEPAGE_PROFILE=1` only to diagnose latency. It prints stage timings in milliseconds to stderr. It does not change the CPU limit. LivePage uses available cores and the Linux CPU quota, with a default maximum of eight workers. Set `LIVEPAGE_WORKERS=2` to cap that at two. See [browser and memory limits](docs/sandbox.md) and [measurements](PERF.md).
 
 ## Share a cache across agent workspaces
 

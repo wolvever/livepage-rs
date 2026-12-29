@@ -65,6 +65,7 @@ fn read_sized(
 
 // LP3 stores two independently compressed blocks under the same digest.
 // Local dev only needs the first. A new pool also needs the source graph.
+const INDEXED: &[u8] = b"LP4\0";
 const FORMAT: &[u8] = b"LP3\0";
 type Page = (String, Site);
 type Checkout = (String, Site, Arc<Site>, Vec<String>, objects::Index);
@@ -83,7 +84,7 @@ fn encode_pack(pack: &Pack) -> Result<Vec<u8>> {
             Ok(path)
         })
         .collect::<Result<Vec<_>>>()?;
-    let page = postcard::to_stdvec(&(&pack.context, &pack.page))?;
+    let page = postcard::to_stdvec(&pack.page)?;
     let files = postcard::to_stdvec(&(
         &pack.entry,
         &pack.sources,
@@ -95,12 +96,96 @@ fn encode_pack(pack: &Pack) -> Result<Vec<u8>> {
         u64::try_from(page.len() + files.len())? <= LIMIT,
         "cache exceeds 192 MiB"
     );
-    let mut bytes = FORMAT.to_vec();
-    let page = lz4_flex::compress_prepend_size(&page);
-    bytes.extend_from_slice(&u32::try_from(page.len())?.to_le_bytes());
-    bytes.extend_from_slice(&page);
-    bytes.extend_from_slice(&lz4_flex::compress_prepend_size(&files));
-    Ok(bytes)
+    // Keep source, environment and preview independently readable. Limit
+    // parallelism even when the builder has many more cores than the pod.
+    let size = page.len().div_ceil(4).max(4 << 20);
+    let page = page
+        .chunks(size)
+        .map(lz4_flex::compress_prepend_size)
+        .collect::<Vec<_>>();
+    let files = lz4_flex::compress_prepend_size(&files);
+    Ok(postcard::to_extend(
+        &(&pack.context, page, files),
+        INDEXED.to_vec(),
+    )?)
+}
+
+struct Index<'a> {
+    context: &'a str,
+    page: Vec<&'a [u8]>,
+    files: &'a [u8],
+}
+
+impl<'a> Index<'a> {
+    fn read(data: &'a [u8]) -> Result<Self> {
+        type Parts<'a> = (&'a str, Vec<&'a [u8]>, &'a [u8]);
+        let ((context, page, files), tail): (Parts<'_>, _) = postcard::take_from_bytes(data)?;
+        ensure!(
+            tail.is_empty() && (1..=4).contains(&page.len()),
+            "invalid cache index"
+        );
+        let mut total = 0u64;
+        for part in page.iter().copied().chain([files]) {
+            total += u64::try_from(lz4_flex::block::uncompressed_size(part)?.0)?;
+        }
+        ensure!(total <= LIMIT, "cache exceeds 192 MiB");
+        Ok(Self {
+            context,
+            page,
+            files,
+        })
+    }
+
+    fn page(&self) -> Result<Site> {
+        if self.page.len() == 1 {
+            return decode_block(self.page[0]);
+        }
+        let chunks = self
+            .page
+            .iter()
+            .map(|block| lz4_flex::block::uncompressed_size(block))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut data = vec![0; chunks.iter().map(|(len, _)| len).sum()];
+        let threads = if crate::limits::pressure() {
+            1
+        } else {
+            crate::limits::workers()
+        };
+        // Decode into disjoint slices. One group runs on the caller.
+        std::thread::scope(|scope| -> Result<()> {
+            let mut dest = data.as_mut_slice();
+            let mut jobs = Vec::new();
+            for group in chunks.chunks(chunks.len().div_ceil(threads)) {
+                let (buf, rest) = dest.split_at_mut(group.iter().map(|(len, _)| len).sum());
+                dest = rest;
+                let run = move || -> Result<()> {
+                    let mut buf = buf;
+                    for &(size, input) in group {
+                        let (out, next) = buf.split_at_mut(size);
+                        ensure!(
+                            lz4_flex::decompress_into(input, out)? == size,
+                            "invalid cache size"
+                        );
+                        buf = next;
+                    }
+                    Ok(())
+                };
+                if dest.is_empty() {
+                    run()?;
+                } else {
+                    jobs.push(std::thread::Builder::new().spawn_scoped(scope, run)?);
+                }
+            }
+            for job in jobs {
+                job.join()
+                    .map_err(|_| anyhow::anyhow!("cache decode failed"))??;
+            }
+            Ok(())
+        })?;
+        let (page, tail) = postcard::take_from_bytes(&data)?;
+        ensure!(tail.is_empty(), "trailing cache data");
+        Ok(page)
+    }
 }
 
 fn blocks(bytes: &[u8]) -> Result<(&[u8], &[u8])> {
@@ -127,6 +212,14 @@ fn decode_block<T: serde::de::DeserializeOwned>(block: &[u8]) -> Result<T> {
 }
 
 fn parse(bytes: &[u8]) -> Result<Pack> {
+    if let Some(data) = bytes.strip_prefix(INDEXED) {
+        let index = Index::read(data)?;
+        return assemble(
+            index.context.to_owned(),
+            index.page()?,
+            decode_block(index.files)?,
+        );
+    }
     if let Some(block) = bytes.strip_prefix(b"LP2\0") {
         return decode_block(block);
     }
@@ -134,24 +227,28 @@ fn parse(bytes: &[u8]) -> Result<Pack> {
         return serde_json::from_slice(bytes).context("invalid cache");
     }
     let (page, files) = blocks(bytes)?;
-    let ((context, page), (entry, sources, inputs, paths, objects)): (Page, Checkout) =
-        if page.len().min(files.len()) >= 512 * 1024
-            && crate::limits::workers() > 1
-            && !crate::limits::pressure()
-        {
-            std::thread::scope(|scope| -> Result<_> {
-                let job = std::thread::Builder::new()
-                    .spawn_scoped(scope, || decode_block::<Page>(page))?;
-                let checkout = decode_block(files);
-                Ok((
-                    job.join()
-                        .map_err(|_| anyhow::anyhow!("cache decode failed"))??,
-                    checkout?,
-                ))
-            })?
-        } else {
-            (decode_block(page)?, decode_block(files)?)
-        };
+    let ((context, page), checkout): (Page, Checkout) = if page.len().min(files.len()) >= 512 * 1024
+        && crate::limits::workers() > 1
+        && !crate::limits::pressure()
+    {
+        std::thread::scope(|scope| -> Result<_> {
+            let job =
+                std::thread::Builder::new().spawn_scoped(scope, || decode_block::<Page>(page))?;
+            let checkout = decode_block(files);
+            Ok((
+                job.join()
+                    .map_err(|_| anyhow::anyhow!("cache decode failed"))??,
+                checkout?,
+            ))
+        })?
+    } else {
+        (decode_block(page)?, decode_block(files)?)
+    };
+    assemble(context, page, checkout)
+}
+
+fn assemble(context: String, page: Site, checkout: Checkout) -> Result<Pack> {
+    let (entry, sources, inputs, paths, objects) = checkout;
     let mut assets = Site::new();
     for path in paths {
         let value = inputs.get(&path).context("missing asset input")?;
@@ -426,7 +523,10 @@ impl Project {
         let id = crate::prepared::key_with_vite(root, entry, files, &vite)?;
         let digest = reference(&dir.join(format!(".{id}.ref")))?;
         let data = cached(dir, digest)?;
-        let (key, page): Page = if data.starts_with(FORMAT) {
+        let (key, page): Page = if let Some(header) = data.strip_prefix(INDEXED) {
+            let index = Index::read(header).ok()?;
+            (index.context.to_owned(), index.page().ok()?)
+        } else if data.starts_with(FORMAT) {
             decode_block(blocks(&data).ok()?.0).ok()?
         } else {
             let pack = parse(&data).ok()?;
@@ -514,6 +614,23 @@ impl Project {
         Ok(result)
     }
 
+    pub fn unpack_build(root: PathBuf, path: &str) -> Result<Self> {
+        let (expected, bytes) = load(path)?;
+        let pack = if let Some(header) = bytes.strip_prefix(INDEXED) {
+            let index = Index::read(header)?;
+            assemble(
+                index.context.to_owned(),
+                Site::new(),
+                decode_block(index.files)?,
+            )?
+        } else {
+            parse(&bytes)?
+        };
+        drop(bytes);
+        let vite = vite_manifest(&root)?;
+        Self::checkout_only(root, expected, pack, &vite)
+    }
+
     pub fn unpack(root: PathBuf, path: &str) -> Result<Self> {
         let mut profile = crate::profile::Startup::start();
         let (expected, bytes) = load(path)?;
@@ -527,7 +644,18 @@ impl Project {
         Ok(project)
     }
 
-    fn decode(root: PathBuf, expected: [u8; 32], pack: Pack, vite: &[u8]) -> Result<Self> {
+    fn decode(root: PathBuf, expected: [u8; 32], mut pack: Pack, vite: &[u8]) -> Result<Self> {
+        let page = std::mem::take(&mut pack.page);
+        ensure!(
+            page.contains_key("index.html") && page.keys().all(|k| livepage_rs::valid_path(k)),
+            "invalid cache path"
+        );
+        let mut project = Self::checkout_only(root, expected, pack, vite)?;
+        project.site(Backend::Prepared(Arc::new(page)))?;
+        Ok(project)
+    }
+
+    fn checkout_only(root: PathBuf, expected: [u8; 32], pack: Pack, vite: &[u8]) -> Result<Self> {
         ensure!(
             pack.context == context_with_vite(vite)?,
             "cache environment or Vite version changed"
@@ -535,8 +663,6 @@ impl Project {
         ensure!(
             valid_name(&pack.entry)
                 && pack.sources.contains_key(&pack.entry)
-                && pack.page.contains_key("index.html")
-                && pack.page.keys().all(|k| livepage_rs::valid_path(k))
                 && pack
                     .inputs
                     .keys()
@@ -565,7 +691,6 @@ impl Project {
         let mut project = Self::from_parts(root, graph, pack.inputs, pack.assets);
         project.objects = Arc::new(objects::Objects::new(pack.objects)?);
         project.cache_digest = Some(expected);
-        project.site(Backend::Prepared(Arc::new(pack.page)))?;
         Ok(project)
     }
 }
@@ -599,7 +724,14 @@ mod tests {
         let legacy = br#"{"context":"env","entry":"app.ts","sources":{"app.ts":"const x = 42"},"inputs":{},"assets":{},"page":{"index.html":"Hello"}}"#;
         let old = parse(legacy)?;
         let encoded = encode_pack(&old)?;
-        assert!(encoded.starts_with(FORMAT));
+        assert!(encoded.starts_with(INDEXED));
+        let mut lp3 = FORMAT.to_vec();
+        let page =
+            lz4_flex::compress_prepend_size(&postcard::to_stdvec(&(&old.context, &old.page))?);
+        lp3.extend_from_slice(&u32::try_from(page.len())?.to_le_bytes());
+        lp3.extend_from_slice(&page);
+        lp3.extend_from_slice(Index::read(&encoded[4..])?.files);
+        assert_eq!(parse(&lp3)?.page, old.page);
         let mut previous = b"LP2\0".to_vec();
         previous.extend(lz4_flex::compress_prepend_size(&postcard::to_stdvec(&old)?));
         assert_eq!(parse(&previous)?.sources, old.sources);
@@ -625,6 +757,16 @@ mod tests {
         ));
         assert!(parse(b"LP2\0\xff\xff\xff\xff").is_err());
         assert!(parse(&encoded[..encoded.len() - 1]).is_err());
+        aliases
+            .page
+            .insert("a.js".into(), Arc::new("abc".repeat(3 << 20)));
+        let large = encode_pack(&aliases)?;
+        let index = Index::read(&large[4..])?;
+        assert_eq!(index.page.len(), 3);
+        assert_eq!(index.page()?, aliases.page);
+        let too_big =
+            postcard::to_stdvec(&("x", vec![u32::MAX.to_le_bytes().to_vec()], index.files))?;
+        assert!(Index::read(&too_big).is_err());
         Ok(())
     }
 }

@@ -18,6 +18,7 @@ pub type Database = Arc<Journal>;
 pub struct Journal {
     path: PathBuf,
     pool: bool,
+    warming: std::sync::atomic::AtomicBool,
     connection: once_cell::sync::OnceCell<Mutex<Connection>>,
     // Drop the directory lease after SQLite closes, including when a background
     // warmup still owns the journal after the HTTP session has shut down.
@@ -172,10 +173,14 @@ fn connect(
 // Overlap schema setup with the first load. A racing write joins the same
 // OnceCell and must still complete its FULL commit before returning.
 pub fn warm(db: &Database) {
-    if db.connection.get().is_none() {
+    use std::sync::atomic::Ordering;
+    // One shared connection can have thousands of concurrent readers. Never
+    // queue a separate blocking task per reader during a slow first sync.
+    if db.connection.get().is_none() && !db.warming.swap(true, Ordering::Relaxed) {
         let journal = Arc::clone(db);
         tokio::task::spawn_blocking(move || {
             if let Err(error) = lock(&journal) {
+                journal.warming.store(false, Ordering::Relaxed);
                 eprintln!("journal warmup: {error}");
             }
         });

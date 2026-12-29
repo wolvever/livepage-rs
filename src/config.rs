@@ -80,7 +80,7 @@ fn method<'a>(expr: &'a Expr, receiver: &str, name: &str) -> Option<Vec<&'a Expr
 #[derive(Clone, Copy, PartialEq)]
 enum Purpose {
     Compile,
-    MarkedText,
+    PreparedReact,
 }
 
 #[derive(PartialEq)]
@@ -123,9 +123,9 @@ fn imports<'a>(
         let binding = match (decl.src.value.as_str()?, imported) {
             ("@vitejs/plugin-react", "default") => Binding::Framework,
             ("@vitejs/plugin-vue", "default") if purpose == Purpose::Compile => Binding::Framework,
-            ("vite-plugin-svgr", "default") if purpose == Purpose::MarkedText => Binding::Svg,
+            ("vite-plugin-svgr", "default") if purpose == Purpose::PreparedReact => Binding::Svg,
             ("miaoda-sc-plugin", "makeTagger" | "miaodaDevPlugin")
-                if purpose == Purpose::MarkedText =>
+                if purpose == Purpose::PreparedReact =>
             {
                 Binding::Tagger
             }
@@ -143,9 +143,9 @@ fn imports<'a>(
     Some(())
 }
 
-// A JSX label can reuse its binding through the default SVG loader and
-// Miaoda web integrations. Never use this to compile a module or change a graph.
-fn text_adapter(call: &CallExpr, names: &BTreeMap<&str, Binding>) -> Option<()> {
+// These integrations leave React component source alone. Keep their asset
+// resolution in Vite and reuse only bindings from an existing preview.
+fn react_adapter(call: &CallExpr, names: &BTreeMap<&str, Binding>) -> Option<()> {
     let Callee::Expr(f) = &call.callee else {
         return None;
     };
@@ -197,7 +197,7 @@ fn alias_target<'a>(
                 (Binding::FileUrlToPath, [value]) => *value,
                 (Binding::Resolve, [root, file])
                     if ident(root) == Some("__dirname")
-                        || purpose == Purpose::MarkedText
+                        || purpose == Purpose::PreparedReact
                             && matches!(root, Expr::Member(m)
                         if matches!(&*m.obj, Expr::MetaProp(p) if p.kind == MetaPropKind::ImportMeta)
                         && matches!(&m.prop, MemberProp::Ident(i) if i.sym == "dirname")) =>
@@ -345,8 +345,8 @@ impl Rules {
         Self::parse_config(text, Purpose::Compile)
     }
 
-    pub fn supports_marked_text(text: &str) -> bool {
-        Self::parse_config(text, Purpose::MarkedText).is_some()
+    pub fn supports_prepared_react(text: &str) -> bool {
+        Self::parse_config(text, Purpose::PreparedReact).is_some()
     }
 
     fn parse_config(text: &str, purpose: Purpose) -> Option<Self> {
@@ -393,7 +393,7 @@ impl Rules {
         for (k, v) in config {
             match k {
                 "cacheDir" if string(v).is_some() => {}
-                "optimizeDeps" if purpose == Purpose::MarkedText => {
+                "optimizeDeps" if purpose == Purpose::PreparedReact => {
                     let opts = object(v)?;
                     let Expr::Array(list) = *opts.get("include")? else {
                         return None;
@@ -455,8 +455,8 @@ impl Rules {
                                 if c.args.is_empty()
                                     && matches!(&c.callee,Callee::Expr(f) if names.get(ident(f)?) == Some(&Binding::Framework)) =>
                                 {}
-                            Expr::Call(c) if purpose == Purpose::MarkedText => {
-                                text_adapter(c, &names)?
+                            Expr::Call(c) if purpose == Purpose::PreparedReact => {
+                                react_adapter(c, &names)?
                             }
                             Expr::Object(o) if purpose == Purpose::Compile => plan.hook(o)?,
                             _ => return None,
@@ -532,13 +532,13 @@ mod tests {
     }
 
     #[test]
-    fn text_integrations_never_enable_compilation_or_arbitrary_hooks() {
+    fn preview_integrations_never_enable_native_compilation_or_arbitrary_hooks() {
         let config = r#"import react from '@vitejs/plugin-react';
         import {makeTagger as mark} from 'miaoda-sc-plugin';
         import svg from 'vite-plugin-svgr';
         export default {plugins:[mark(),react(),svg({svgrOptions:{icon:true}})]}"#;
-        assert!(Rules::supports_marked_text(config));
-        assert!(Rules::supports_marked_text(
+        assert!(Rules::supports_prepared_react(config));
+        assert!(Rules::supports_prepared_react(
             &config.replace("makeTagger", "miaodaDevPlugin")
         ));
         assert!(Rules::parse(config).is_none());
@@ -551,7 +551,7 @@ mod tests {
             config.replace("mark()", "{name:'replace',transform(code){return code}}"),
             config.replace("mark()", "...plugins"),
         ] {
-            assert!(!Rules::supports_marked_text(&other), "{other}");
+            assert!(!Rules::supports_prepared_react(&other), "{other}");
         }
     }
 
