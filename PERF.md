@@ -1,10 +1,201 @@
 # LivePage preview performance
 
-29 December 2026 · Apple M1, 16 GiB, external T7, Chrome 159.0.8154.113. The comparison uses 100 generated apps. Earlier results cover seven Miaoda projects and [30 pinned public projects](bench/projects.json).
+29 December 2026 · Apple M1, 16 GiB, external T7, Chrome 159.0.8154.113. The native compatibility check uses 18 fixtures. The Vite workflow uses two fixtures. The broader comparison uses 100 generated apps. Earlier results cover seven Miaoda projects and [30 pinned public projects](bench/projects.json).
 
 ## 100 React and Vue applications
 
-29 December 2026 · Apple M1, 16 GiB, external T7, macOS 26.5.1, Node 24.22.2, Chrome 159.0.8154.113, Vite 8.4.0, React 18.3.1 and Vue 3.5.48. See the [source ZIP and prompt](dataset/README.md), [results for each application](bench/compat/results.csv) and [test instructions](bench/compat/README.md).
+29 December 2026 · [Per-app CSV](bench/compat/results.csv) · [Sources and prompts](dataset/README.md) · [How to repeat](bench/compat/README.md)
+
+**All 300 workflows passed on the first attempt.** Each engine previewed, edited and built all 50 React and 50 Vue apps. All explicit Rust entries stayed on Rust. All optimized Vite entries stayed on the prepared page through the edit. The same release binary ran throughout the comparison. We verified its checksum before and after.
+
+**Both LivePage paths met the 100 ms p95 target for cached startup and durable edits in this run.** Rust reached a usable page in 77.9 ms p95 and saved and displayed the edit in 79.5 ms. Optimized Vite took 91.2 and 53.7 ms. Cold startup exceeded 100 ms p95 on all three paths. The [high-contention run](#earlier-run-on-a-busy-disk) also missed both cached targets.
+
+Each app starts cold, stops and restarts in the same checkout. A new Chrome context checks the loaded heading, app revision and enabled control, then exercises the Node service. Times are **median / p95 in milliseconds** across apps, one observation per app and engine, with nearest-rank p95. The startup clock includes the new server process. Chrome is already running. The results exclude installation and do not measure a fresh Chrome launch.
+
+| Engine | Cold page | Cached URL | URL to usable page | Cached page | Visible edit | FULL receipt | Saved and visible | Build to disk |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| LivePage Rust | 102.6 / 271.8 | 19.1 / 27.5 | 40.0 / 52.0 | 60.2 / 77.9 | 39.8 / 57.6 | 36.4 / 75.7 | 39.8 / 79.5 | 9.6 / 18.0 |
+| LivePage optimized Vite | 511.1 / 1208.7 | 20.3 / 29.5 | 46.4 / 62.1 | 67.3 / 91.2 | 37.6 / 53.7 | 32.0 / 47.1 | 37.8 / 53.7 | 200.9 / 390.8 |
+| Stock Vite | 429.1 / 1198.9 | 181.8 / 273.4 | 188.6 / 280.4 | 329.9 / 512.9 | 58.5 / 140.8 | — | — | 195.0 / 397.5 |
+
+The URL phase is part of cached page time. Edit time starts before a direct component edit. The two LivePage checks run in parallel. The slower of a usable edited page and a matching durable revision sets the end time. Stock Vite provides no save receipt. Its unmodified dev server and build CLI use the same Vite version as the optimized path. Cold optimized Vite includes preparation at 445.8 / 1110.6 ms. Rust emits a static client with its own module runtime. Vite produces the project's production output. A separate Chrome page runs each edited build.
+
+| Engine | CPU ms | Peak Chrome MiB | Peak LivePage MiB | Peak total MiB including Chrome |
+|---|---:|---:|---:|---:|
+| LivePage Rust | 702.9 / 820.3 | 154.4 / 161.4 | 7.5 / 9.1 | 337.6 / 415.3 |
+| LivePage optimized Vite | 992.1 / 1263.1 | 159.1 / 163.0 | 89.3 / 103.4 | 415.6 / 492.4 |
+| Stock Vite | 1382.0 / 1813.4 | 160.9 / 172.4 | — | 464.1 / 549.8 |
+
+The sampler tracks the controller, app backend, server, worker processes and Chrome during cached launch, use, edit, export and verification. It samples physical memory about every 25 ms. The individual peaks can occur at different times. Short peaks can be missed. Cache preparation and the [separate load process](bench/compat/load.py) are excluded. The helper wrote and synced a private 64 KiB file every 50 ms and used the rest of each interval for CPU work. It completed 8,561 syncs in 478 seconds and used 365 CPU seconds. Other builds shared T7 early in the run. See the [measurement details](#measurement-boundaries) for the common procedure. We used Chrome for all five rounds. The separate Electron run belongs to the previous report.
+
+### Where the 100 ms target was missed
+
+| Apps below 100 ms | Cached page | Saved and visible | Both | Build |
+|---|---:|---:|---:|---:|
+| LivePage Rust | 97 | 98 | 95 | 98 |
+| LivePage optimized Vite | 98 | 99 | 97 | 0 |
+
+92 apps met both deadlines on both paths. On Rust, cached page time exceeded 100 ms on Icon inventory (109 ms), Prize pool (132 ms) and Image presets (455 ms). Durable edits exceeded it on Line efficiency (181 ms) and Error stream (978 ms). On optimized Vite, the slow starts were Shift register (287 ms) and Solar stations (133 ms). The Report library edit took 109 ms.
+
+Against the [previous comparison](#previous-100-app-comparison), Rust cached startup p95 fell from 83.9 to 77.9 ms, but its durable edit rose from 42.3 to 79.5 ms. Optimized Vite startup rose from 75.8 to 91.2 ms and durable edit from 49.7 to 53.7 ms. CPU p95 rose from 781 to 820 ms for Rust, 1,058 to 1,263 ms for optimized Vite and 1,588 to 1,813 ms for stock Vite. Total memory p95 fell 3.4 and 2.6 MiB for the two LivePage paths. Their Chrome peaks rose 2.8 and 1.7 MiB. Disk contention and CPU load varied. These are observed changes across runs.
+
+Rust had the fastest export. Optimized Vite and stock Vite had similar first production builds. For a repeated build with few changes, the larger gain comes from reusing the worker and transferring only changed files. See the [incremental build comparison](#editing-and-packaging-with-the-vite-engine).
+
+### Startup and edit findings
+
+* A shared framework install used to start the dependency bundler on a React project without a lockfile. Repeated launches with the same mounted dependencies now check the installed framework manifests and reuse LivePage's prepared runtime. Three warm traces of this small fixture gave 37.95, 38.10 and 70.96 ms for the workspace render stage before the change, and 1.20, 0.71 and 1.45 ms afterward. This stage excludes process launch, discovery, file watching, session registration and Chrome. Independent installs still use their own dependencies.
+* Native pages can deliver the vendor code in the first HTML response within the 256 KiB graph and vendor budget. The browser removes the script node after execution. Larger scripts and code with HTML script delimiters or a currentScript dependency keep a separate URL. The Chrome regression test checks the rendered heading and counts vendor requests.
+* Rust recognizes a standard Vue MTS entry and static glob extension sets. A prepared Vite page can accept a new local React child with resolvable exports, shared imports and existing styles. Other changes can still need Vite dev. The tests cover missing exports and switching components after a logic edit.
+* An intermediate run of rounds 1–3 overlapped builds and disk stalls. Both LivePage paths passed 60/60. Stock Vite timed out on the Rent ledger edit. Rust and optimized Vite cached startup p95 were 190.4 and 154.8 ms. Their durable edit p95 was 371.1 and 561.9 ms. The load helper managed 9,886 syncs in 951 seconds. This run used the earlier external vendor path. Its samples are separate from the full comparison. We cannot attribute all differences between runs to the code changes.
+
+### Direct Chrome startup profile
+
+The [foreground driver](bench/compat/foreground.mjs) warmed each checkout once, then launched a fresh Rust server and used a direct DevTools pipe to check the same heading, version and enabled control in a new tab. Both passes used the final binary and a running Chrome process. All [200 traces](bench/compat/native-stages.csv) include the native graph. The profile omits the synthetic load generator, edits, builds and resource sampler. The busy pass overlapped other builds on T7. The quiet pass followed the full benchmark when the other builds had finished.
+
+| Stage, median / p95 ms | Busy | Quiet |
+|---|---:|---:|
+| Process to URL | 19.44 / 91.65 | 10.99 / 13.03 |
+| Discovery | 1.20 / 3.67 | 0.79 / 1.15 |
+| Workspace and rendering | 5.19 / 36.77 | 2.49 / 3.54 |
+| Journal within workspace | 3.19 / 28.07 | 1.65 / 2.39 |
+| Native dependencies within rendering | 0.27 / 0.81 | 0.22 / 0.37 |
+| App and watcher | 2.71 / 39.20 | 1.34 / 2.23 |
+| URL to usable page | 52.56 / 89.13 | 34.20 / 49.45 |
+| Process to usable page | 76.30 / 165.59 | 46.22 / 63.06 |
+
+69/100 starts came in under 100 ms in the busy pass and 100/100 in the quiet pass. Native dependencies took under 1 ms at p95 in both. The journal and file watcher had much longer delays on a busy drive. Chrome and the backend read still took 34.20 ms at the median on the quiet drive. Timings overlap and percentiles do not add. Neither run measures a new Chrome process.
+
+### Earlier run on a busy disk
+
+The [earlier per-app measurements](bench/compat/results-contended.csv) retain the other 297 workflows and use three replacement observations. The [original attempts and retries](bench/compat/rechecks.csv) show two optimized Vite edits that exceeded the five-second wait, Report library and Course signup. Both passed a rerun. Data dictionary previewed, edited and built on the first attempt but switched from Rust to Vite, then did so again on retry. Its sole Vite resolver setting was `tsconfigPaths: true`. The native parser now accepts a single fully resolved local mapping configuration. The focused rerun stayed on Rust and took 84.6 ms to open, 45.9 ms to save and display the edit and 15.8 ms to build.
+
+The first full pass ran alongside other builds. Its load helper completed 18,037 syncs in 1,534.5 seconds with 443.4 CPU seconds. The first three retries ran with 807 syncs over 95.7 seconds. The fixed mapping check ran with 245 syncs over 16.9 seconds.
+
+| Engine, p95 after rechecks | Cached page ms | Saved and visible ms | Build ms | CPU ms | Chrome MiB | Total MiB |
+|---|---:|---:|---:|---:|---:|---:|
+| LivePage Rust | 269.1 | 230.6 | 230.8 | 1,013.4 | 154.6 | 368.8 |
+| LivePage optimized Vite | 202.4 | 891.0 | 5,993.1 | 1,567.8 | 158.3 | 452.1 |
+| Stock Vite | 1,205.2 | — | 5,050.8 | 2,129.7 | 168.9 | 511.6 |
+
+Two isolated entry tests exceeded their initial ten-second timeout under concurrent disk activity. All seven passed on rerun. The large vendor test also timed out once. Both vendor delivery tests passed on the next run.
+
+### Downloading the edited build
+
+[Driver](bench/native-zip.mjs) · [Samples](bench/native-zip.csv). Run `node bench/native-zip.mjs` against a release binary with `unzip` available. The baseline is the preceding local build with the initial Rust compatibility work. Each version served one React app, one 2 MiB public asset and 20 completed edits. The driver requested four deployable ZIPs at `/app/` per revision. It consumed the HTTP body, checked repeated bytes, extracted the media and checked the changed JS and base path. The table excludes edit time and the initial session export.
+
+| ZIP response ms, median / p95 | First after edit | Second | Third and fourth |
+|---|---:|---:|---:|
+| Before | 6.38 / 8.88 | 5.98 / 18.85 | 5.88 / 12.00 |
+| After | 3.28 / 5.14 | 3.21 / 5.37 | 2.12 / 3.80 |
+
+Initial exports took 87.0 and 222.5 ms, respectively. Those are single observations. File and CPU contention varied during both sessions. The release now shares public paths and hashes across edits, and repeated requests can reuse ZIP bytes. The process shares a 4 MiB retention budget across all workspaces, revisions and archive types. Concurrent misses for the same output serialize. Large archives still require transient memory. Static client ZIPs keep `index.html` at the root with hashed assets. LivePage writes files or sends an archive. Uploads are outside this measurement.
+
+### Loading a remote workspace
+
+[Driver](bench/remote.mjs) · [Samples](bench/remote.csv). A 71,713-byte prepared React workspace came from a file on T7 or a private local MinIO server over loopback. Each source had three cold imports and ten pinned opens. The driver removed the provider from the child process search path after import. It checked the heading in Chrome and the app text inside the ZIP. Each visible page starts a new service with `serve --cache`. The separate `build --cache --zip` command can reuse the production files on disk. It does not borrow the running preview.
+
+| Source | Cold imports ms | Local hit ms | Visible page ms | First build and ZIP ms | Repeat ZIP ms |
+|---|---|---:|---:|---:|---:|
+| File | 368, 183, 87 | 7.0 / 9.5 | 61.7 / 109.9 | 1,901 | 5.8 / 7.2 |
+| MinIO | 771, 2,290, 791 | 11.3 / 30.0 | 117.8 / 301.8 | 2,132 | 11.5 / 14.2 |
+
+Warm columns show median / p95. With ten opens or nine repeat builds the p95 is the maximum. Both warm paths run locally. Their timing difference cannot be attributed to network latency. A separate cold test launched four CLI processes for one MinIO digest. One filled the cache and three reused it. All four completed in 683.4 ms. The object and local bucket were removed. The loader stages the file privately and promotes verified bytes by rename when possible.
+
+Live BOS authentication failed before upload. There is no live BOS timing. Tests with a substitute client cover the BOS command path and integrity checks. No AWS cloud benchmark ran. The file row uses local disk. It does not measure NFS.
+
+To repeat, run `livepage cache DIR --vite --json` on a project with the same installed Vite and framework dependencies as this checkout. Publish its one immutable cache file. Set `BENCH_URI` to the absolute path or object URI, `LIVEPAGE_CACHE_DIGEST` to the emitted digest and `BENCH_HEADING` to a visible heading also present in the production JS. Run `node bench/remote.mjs` from the repo root. The driver only reads the source and uses a private temporary cache. For MinIO, configure the AWS CLI endpoint for that server. The source checkout and cloud account settings stay outside the report.
+
+## Native Rust and Vite compatibility
+
+29 December 2026 · [Chrome driver](bench/rust-parity.mjs) · [Results by case](bench/rust-parity.csv) · [Supported syntax](docs/web-preview.md#react-and-vue-compatibility)
+
+We selected nine known gaps and tested each in React TSX and a Vue single-file component. These 18 fixtures measure specific features. The 100-app comparison measures a different workload.
+
+| Case in each framework | Previous LivePage behavior | What Chrome checks |
+|---|---|---|
+| Environment | Missing built-in values | Development and production flags, mode, base path and a public variable |
+| Resolution | Switched to Vite | JS before TS, TS and MTS substitutions and a directory with index.json |
+| Aliases | Started Vite dev | Local imports via fileURLToPath and path.resolve |
+| Cascade | Wrong color | Three stylesheets in source order that differs from alphabetical and reverse order |
+| CSS modules | Switched to Vite | Computed color under @media, @supports, :global() and :is() |
+| Relative CSS image | Image failed to load | A decoded SVG relative to a nested stylesheet |
+| Recursive glob | Switched to Vite | An exclusion and named exports after editing a matched TypeScript file |
+| Raw glob | Switched to Vite and missed the live edit | Markdown changes in the open tab and exported page |
+| Inline SVG | Switched to Vite | A data URL that decodes to the expected width |
+
+The previous local release binary predates these Rust changes and includes the Vite workflow changes below. It passed the full sequence in 10/18 cases using Vite. It handed 12/18 cases to Vite in total. Six stayed on Rust and displayed incorrect results. The CSV records this compatibility baseline as run 0. Its timings are omitted because failed checks waited for a timeout and compilation ran concurrently.
+
+In the initial feature comparison, Rust and stock Vite both passed **54/54** preview, edit and production checks across three runs. Every Rust preview reported `rust` before and after the edit. All 18 Rust cases also passed a separate check with an empty `PATH` for the LivePage processes. The driver and independent server for the built files still used Node.
+
+Times show **median / p95 in milliseconds**. Each engine has 27 observations per framework, 54 combined. P95 uses nearest rank.
+
+| Framework | Engine | Start to visible | Write to visible | Export to disk |
+|---|---|---:|---:|---:|
+| Both | LivePage Rust | 93.0 / 178.7 | 23.1 / 35.7 | 7.0 / 9.1 |
+| Both | Stock Vite | 191.3 / 287.4 | 135.1 / 228.3 | 40.2 / 62.6 |
+| React | LivePage Rust | 87.3 / 178.7 | 22.8 / 37.4 | 7.1 / 9.6 |
+| React | Stock Vite | 220.0 / 343.1 | 166.5 / 230.8 | 38.8 / 76.7 |
+| Vue | LivePage Rust | 94.8 / 133.2 | 25.6 / 32.6 | 6.9 / 7.6 |
+| Vue | Stock Vite | 126.8 / 230.2 | 108.0 / 120.5 | 40.2 / 44.4 |
+
+Rust reached a visible page in under 100 ms in 44/54 runs. All 54 edits and 53/54 exports took under 100 ms. The slowest Rust startup was 344.3 ms. The two slowest Rust starts were the first fixture for each framework in run 2. These data do not separate framework initialization from filesystem or scheduling delays.
+
+Run `node bench/rust-parity.mjs` from the repo root after `npm ci` and `cargo build --release --locked`. Set `ENGINES=rust,vite` to reverse the order. The driver writes one JSON record per case and engine, and exits with an error on a mismatch, a browser exception, an unsaved LivePage revision or a switch from Rust to Vite.
+
+The three runs used Vite first, Rust first, then Vite first. Each case had a fresh directory, linked dependencies, a new browser context and an existing Chrome process. Startup includes starting the server and waiting for visible content with the expected text, styles or decoded image. Edit starts at the direct file write and ends at the visible change. Each glob test changes a matched file. Other cases change component logic. The driver confirms the saved revision separately, after the visible edit. Build ends when the output directory is ready. The driver then serves that directory independently and checks the updated page.
+
+These are workflow timings. Stock Vite 8.4.0 uses `createServer` and `build` in an existing Node 24 process. React 18 uses Vite's TSX transform. Vue 3 uses `@vitejs/plugin-vue`. LivePage starts with `livepage dev -d` and runs `livepage build --outDir dist` against the active session. It reuses the native graph. The outputs differ in bundling and optimization. The checks compare observable behavior. The measurements exclude dependency installation, Chrome launch and server shutdown.
+
+## Editing and packaging with the Vite engine
+
+29 December 2026 · [Run the benchmark](bench/vite-workflow.mjs) with `node bench/vite-workflow.mjs 20` on macOS after `npm ci` and `cargo build --release --locked`. [Raw samples](bench/vite-workflow.jsonl) cover two generated fixtures, React TSX and Vue SFC. The baseline is LivePage at `baa7d80`. Both versions use the same installed Vite 8.4.0. The 100-app comparison below uses different workloads.
+
+Each checkout has 500 additional unimported TypeScript files of about 4 KiB each, the repo lockfile and a 3 MiB public file. The harness prepares a cache, validates 20 hits, then opens one local `dev --vite` session and two pages in Chrome. Each of 20 edits changes a calculation through `PATCH /v2/source`. The harness checks the saved revision and the computed heading on an animation frame. It also checks the production page, the unchanged build receipt, two HTTP ZIP responses and two CLI exports on every revision, including the initial revision. It compares ZIP bytes and extracts the public file for verification.
+
+The table uses the final comparison, runs 1–3 in the raw file. We alternated the baseline and final binaries in the order AB, BA, AB, using each revision’s worker scripts. Other applications shared the T7 drive. Background load varied. Times are **median / p95 in ms** across three runs per framework. There are 60 edits and rebuilds, 60 cache hits and 63 pairs of exports per column. P95 uses nearest rank. Single numbers are medians of three sessions. The CPU and memory sampler follows the harness, CLI, daemon, Node workers and Chrome. The daemon contributes its CPU since launch. Sampling starts after the first preview and ends after the last export. Peak physical memory is sampled every 25 ms. Separate peaks need not occur together.
+
+| Operation | React before | React after | Vue before | Vue after |
+|---|---:|---:|---:|---:|
+| Prepare cache | 1,272.8 | 1,726.2 | 847.4 | 670.5 |
+| Validate cache hit | 20.79 / 38.30 | 22.47 / 32.71 | 20.66 / 25.44 | 20.84 / 28.86 |
+| Save receipt | 75.34 / 155.29 | 53.49 / 540.36 | 60.76 / 123.38 | 52.09 / 318.16 |
+| Visible edit | 84.16 / 168.52 | 65.49 / 542.80 | 73.62 / 138.14 | 62.63 / 332.26 |
+| Saved and visible | 84.55 / 168.92 | 65.76 / 544.80 | 73.91 / 138.43 | 63.08 / 333.99 |
+| First production build | 762.0 | 885.7 | 814.0 | 747.1 |
+| Rebuild after edit | 68.25 / 210.18 | 41.54 / 105.73 | 59.97 / 151.80 | 41.27 / 90.25 |
+| Repeat build receipt | 0.61 / 1.46 | 0.57 / 1.54 | 0.55 / 0.74 | 0.56 / 1.39 |
+| First ZIP response | 5.12 / 8.49 | 4.11 / 8.00 | 3.75 / 6.03 | 4.22 / 5.88 |
+| Second ZIP response | 5.14 / 12.66 | 4.89 / 11.34 | 4.64 / 8.14 | 5.01 / 12.12 |
+| CLI write ZIP | 35.31 / 104.36 | 24.60 / 147.33 | 25.84 / 89.16 | 22.30 / 80.82 |
+| CLI repeat ZIP | 87.56 / 155.23 | 58.63 / 121.03 | 87.91 / 125.80 | 53.84 / 97.75 |
+| CPU ms | 4,886.7 | 4,523.0 | 4,933.4 | 4,515.9 |
+| Peak total MiB | 758.5 | 599.0 | 789.1 | 629.4 |
+| Peak server MiB | 353.5 | 189.1 | 370.5 | 203.1 |
+| Peak Chrome MiB | 253.3 | 255.0 | 248.3 | 252.2 |
+
+**Results.** Median rebuild time fell by 39% for React and 31% for Vue. Median peak memory fell by about 160 MiB on both. The server accounted for the reduction. Chrome used 1.7–3.9 MiB more. CPU fell by 7–8%. Median cache validation stayed near 21–22 ms. The first React cache preparation and production build took longer.
+
+**The slowest edits regressed.** Median time to save and display the edit improved, but p95 rose from 169 to 545 ms on React and from 138 to 334 ms on Vue. The save receipt alone reached 540 and 318 ms at p95. The runs do not isolate the effect of concurrent disk activity. Vue met the 100 ms rebuild target in this comparison. Neither app met it for durable edits.
+
+**Where the work went**
+
+* On a separate `LIVEPAGE_PROFILE=1` run, the first production transfer was 506 files and 6,356,239 bytes for React and 507 files and 6,356,245 bytes for Vue. A matching component edit sent one file, 238 bytes for React and 221 bytes for Vue. The worker still ran Vite’s production build. Repeated preview edits reused the original module’s imports and marker.
+* The build reuses public asset hashes and decoded lengths. SQLite checks for a large asset before copying its contents into a statement. The default relative export survives alternate base URLs. A second ZIP request can retain the archive for subsequent requests, including the CLI calls here. The process has a shared 4 MiB limit. The CLI skipped all 126 unchanged ZIP writes after comparing existing bytes. A same-length damaged file still needs a rewrite.
+* On a local build that pins a release, SQLite now checkpoints after 1,000 pages instead of 256. With 4 KiB pages the threshold grows from 1 MiB to about 3.9 MiB of log data. A large transaction can exceed that threshold. The change keeps FULL sync on every commit. The pool interval stays at 8,192 pages.
+
+### Other runs and limits
+
+Runs 4–6 include the earlier baseline, the intermediate build (`beforeCheckpoint`) and the final build (`optimized`). Before the checkpoint change, the rebuilds at every sixth React edit and every tenth Vue edit took over 90 ms. Rebuild p95 was 147.2 ms for React and 115.4 ms for Vue. After the change it was 90.4 and 71.1 ms. These sessions ran at different times. React CPU rose from 4.03 to 5.20 seconds during other compile jobs. This variation prompted the alternating comparison above.
+
+Run 7 used `node bench/vite-workflow.mjs 50` with the final binary. React and Vue rebuild medians were 49.1 and 52.5 ms, but p95 reached 1,356.6 and 277.9 ms. Saved and visible edit p95 reached 1,016.5 and 323.9 ms. The longest React CLI ZIP export took 4.3 seconds. The worker can avoid repeated input transfer. It still needs the compiler, local storage and durable commits. These runs do not demonstrate a 100 ms bound under load.
+
+The last baseline pair had to restart. Chrome displayed the Vue app before the server published the CLI session file. The harness now waits for that file before timing the first build. The table excludes the incomplete pair. The raw file keeps the completed React result as run 8.
+
+One integration test split staggered helper writes into two revisions during the parallel suite. Both the 18 ms and 85 ms cases passed on three isolated reruns. The watcher groups new helpers for up to 200 ms after each distinct helper. Send one `POST /v2/editor/draft` with a `changes` map when files must share a revision.
+
+## Previous 100-app comparison
+
+29 December 2026 · Apple M1, 16 GiB, external T7, macOS 26.5.1, Node 24.22.2, Chrome 159.0.8154.113, Vite 8.4.0, React 18.3.1 and Vue 3.5.48. See the [source ZIP and prompt](dataset/README.md), [earlier app results](https://github.com/wolvever/livepage-rs/blob/baa7d807c63856d1a02669c33d4de8bb721d70f4/bench/compat/results.csv) and [test instructions](bench/compat/README.md).
 
 **Stock Vite** runs the installed Vite package directly. The [server](bench/compat/stock.mjs) calls `createServer` in the app directory. The build invokes the Vite CLI. LivePage optimized Vite uses the same unmodified package to prepare a page and build production files. It can update eligible components without starting a development server. LivePage Rust uses the native graph and static exporter.
 
