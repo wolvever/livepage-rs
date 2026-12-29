@@ -174,6 +174,8 @@ For local Vite files, use `livepage dev DIR --cache FILE`. Supply one mounted fi
 
 To export an exact Vite revision from the same disk, NFS or object address, use `livepage build DIR --cache FILE --zip site.zip`. The directory needs matching dependencies. See [preview and export](vite-workspaces.md#preview-and-export-the-same-revision). Omit `--cache` to build your current edits.
 
+Use `livepage cache DIR --build` to include the default Vite production output. Run this once where the dependencies are installed. It can reuse a matching preview and adds time and space for the production build. The CLI prints an export command. With `--json`, check for `"build":true` and use the returned `path`. An imported file retains its production output. Use `--from` separately, without `--build`. After a dependency replacement, run `livepage cache DIR --build --refresh`.
+
 For private edits against the default cache, run `livepage cache DIR` once and open a workspace.
 
 ```sh

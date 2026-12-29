@@ -1,5 +1,61 @@
 # LivePage preview performance
 
+## Reopening a preview and exporting a production ZIP
+
+We repeated the Field Notes test in a dedicated Miaoda development sandbox with four vCPUs, 8 GiB of memory, Node 24.22.3 and Chromium 156. The React 18.3.1 app uses Vite 8.3.8, Tailwind 3.4.19, SVG imports and the Miaoda tagger. This is the same app as in the previous test below. The baseline used a private copy of the sandbox image’s vite-sandbox server with its normal development proxy and configuration. The earlier LivePage commit was `4d22921`. All services used installed dependencies and the same application source. The private app and server are excluded. See the [driver and fixture contract](bench/sandbox/README.md) and [individual samples](bench/sandbox/results.csv).
+
+| Operation | Service | n | Median ms | p95 ms | CPU ms p95 | Peak anon MiB | Peak total MiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Open existing URL | vite-sandbox | 120 | 538.7 | 623.3 | 1,418.8 | 1,764 | 5,886 |
+| Open existing URL | LivePage before | 120 | 140.4 | 167.1 | 407.9 | 565 | 4,504 |
+| Open existing URL | LivePage now | 120 | 86.3 | 105.1 | 231.6 | 556 | 4,563 |
+| Prepare editor frame | LivePage now | 20 | 80.8 | 124.7 | 223.1 | 555 | 4,494 |
+| Reveal prepared frame | LivePage now | 20 | 14.2 | 21.8 | 34.3 | 554 | 4,493 |
+| Save and verify edit | vite-sandbox | 100 | 103.4 | 131.5 | 186.3 | 1,927 | 5,713 |
+| Save and verify edit | LivePage before | 100 | 26.3 | 33.0 | 49.5 | 555 | 4,230 |
+| Save and verify edit | LivePage now | 100 | 26.3 | 32.4 | 54.8 | 555 | 4,501 |
+| Compile and write ZIP | Vite CLI + ZIP | 20 | 3,224.0 | 3,723.9 | 7,834.8 | 2,760 | 6,593 |
+| Compile and write ZIP | LivePage before | 20 | 3,292.9 | 3,679.5 | 8,164.9 | 1,414 | 5,153 |
+| Compile and write ZIP | LivePage now | 20 | 3,221.2 | 3,707.3 | 7,775.8 | 1,351 | 5,380 |
+| First ZIP with production cache | LivePage now | 20 | 59.5 | 69.8 | 86.2 | 507 | 4,477 |
+| Repeat ZIP | LivePage before | 20 | 56.1 | 74.0 | 78.9 | 844 | 4,655 |
+| Repeat ZIP | LivePage now | 20 | 55.8 | 57.6 | 59.2 | 1,188 | 5,263 |
+
+**The 100 ms target.** Opening an existing URL fell 37% against the previous commit, with 43% less CPU at p95. It missed the target by 5.1 ms. Of 120 opens, 107 finished in under 100 ms. Cached ZIP export and edits met it. A first production compilation still takes seconds. Compared with the previous commit, the full compile and ZIP p95 rose 0.8% and its CPU time fell 4.8%. Edit CPU rose from 49.5 to 54.8 ms. The total memory peak during compilation rose by 228 MiB while anonymous memory fell by 63 MiB.
+
+**Why 186 ms for a running preview?** The earlier test opened the URL in a blank tab. Chrome still had to check assets, start a new document and run the application. In this sandbox, the earlier version revalidated 41 scripts and styles. We now give the verified initial assets private, versioned URLs. The entry, preloads and module imports agree on their versions. Edited pages use normal revalidation. For large React component collections on Vite 8.3 and 8.4 with no custom entry or output, the prepared preview groups the static entry graph and keeps dynamic imports separate. Production builds retain the project's settings.
+
+In separate Chrome traces, the first page used three script and style resources, down from 41. Repeat opens fetched no script or stylesheet bytes from the server. Median inner DOMContentLoaded fell from 81.2 to 33.7 ms (20 and 35 traces). The median time from that event to our visibility check was still 44.0 ms. These timings overlap other browser work. React execution, style calculation, layout and the next animation frame still cost time.
+
+In a separate test with 100 opens per case, removing the viewer’s entry and CSS preloads produced 102.2 ms p95 versus 101.3 ms with preloads. We kept the preloads. These diagnostic runs are separate from the service comparison.
+
+**Opening from an editor.** Use [previewSlot](docs/api.md#preload-an-embedded-preview) on pointer entry or focus if the app may start before the click. In 20 trials the slot took 124.7 ms p95 to prepare, including a 405 ms first load. Once ready, revealing it and checking the same live node after one animation frame took 21.8 ms p95. We checked the hit target through both frames and verified that a subsequent edit reached the displayed app. The warmup runs application code and consumes resources. The reveal time excludes that work.
+
+**Why four seconds for the first ZIP?** The old cache held an editable preview. A deployment needs different URLs and excludes the preview runtime. A fresh export ran the project's Vite production compiler, sent the output to Rust and wrote the ZIP. The new worker streams large outputs using UTF-8 byte lengths. This avoids turning every output file into an escaped JSON string. It leaves Vite's transform and bundling work intact.
+
+**Move compilation to the builder** when the original revision will be downloaded repeatedly.
+
+```sh
+livepage cache ./app --build --json
+# Use the returned path for FILE.lp on a host with matching dependencies.
+livepage build ./app --cache FILE.lp --zip ../site.zip
+```
+
+One preview preparation took 5.11 s and produced a 6.76 MB file. Adding the production output to that cache took 3.00 s and increased it to 12.76 MB. Looking up the same prepared cache took 18.7 ms. Preparing both outputs in an empty directory took 8.13 s and produced the same digest. These one-off setup timings exclude Chrome. A normal preview cache still skips the extra production build. The prepared export only applies to the unchanged default-base build. Omit `--cache` to build the current checkout, or use the workspace build API after edits.
+
+**How we measured.** Each path used 20 blank-tab navigations followed by a separate 100-open run. We kept both sets. One additional vite-sandbox process timed out during the initial Chrome check before recording a sample. We restarted it and completed the 100 opens. The visible-page times below include a new process, a writable project or workspace and a navigation in already running Chrome. They are ranges across three launches per service. For the independent viewer comparison we turned off LivePage's extra inspection browser with `LIVEPAGE_BROWSER_WARM=0`. Chrome checked exact rendered text, visibility and layout width on localhost. The measurement ends before display scanout.
+
+| New process to | vite-sandbox | LivePage before | LivePage now |
+| --- | ---: | ---: | ---: |
+| Server ready, ms | 1,366–1,680 | 32–54 | 44–70 |
+| Visible page, ms | 4,329–6,417 | 223–624 | 267–624 |
+
+Each service received 100 file edits with fsync, 20 each for text, component logic, calling an imported helper, removing it and reintroducing it. The visibility check precedes the LivePage saved-revision check. SQLite WAL used FULL sync. There were no reloads during these edits.
+
+The browser and preview service stayed running for builds. Each first ZIP used a fresh CLI process, empty release directory and new destination. Repeats used another process with the last directory and destination. The comparison service has no equivalent release ZIP operation. We ran the app's Vite CLI and timed it through directory output (3,629.6 ms p95), then included a separate Python ZIP_STORED step for the ZIP comparison. Vite and LivePage have different asset settings. All ZIPs passed CRC and index checks. The retained LivePage ZIPs from the earlier revision, fresh production compile and prepared export matched byte for byte (406 files, 15,474,333 bytes).
+
+CPU is the p95 change in Linux cgroup CPU time across cores, in milliseconds. Memory is the maximum sampled cgroup usage in MiB, including Chromium, the driver, service and child processes. Total includes filesystem cache that can persist between tests. Anonymous memory helps separate that effect. We sampled before and after each operation and every 25 ms in between. Short peaks may be missed. Percentiles use nearest rank.
+
 ## Preview and durable edits in a real sandbox
 
 29 December 2026 · [Sample times in CSV](bench/sandbox.csv) · [Run a warm pool](docs/vite-workspaces.md#choose-the-working-set)

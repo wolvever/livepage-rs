@@ -45,6 +45,93 @@ pub(super) async fn asset(app: &App, name: &str) -> Response {
     StatusCode::NOT_FOUND.into_response()
 }
 
+// The compiled HTML preloads the same modules that the entry imports.
+// Version both references together so the browser instantiates each module
+// once. Only an unchanged file in this verified template may be immutable.
+pub(super) fn version_modules(
+    site: &crate::project::Site,
+    digest: &[u8; 32],
+) -> Option<Arc<String>> {
+    const MODULE: &str = r#"<script type="module" crossorigin src="/site/"#;
+    const PRELOAD: &str = r#"<link rel="modulepreload" crossorigin href="/site/"#;
+    const STYLE: &str = r#"<link rel="stylesheet" crossorigin href="/site/"#;
+    let html = site.get("index.html")?;
+    if html.len() > 64 * 1024 || !html.contains(MODULE) {
+        return None;
+    }
+    let lower = html.to_ascii_lowercase();
+    if [
+        "integrity=",
+        "content-security-policy",
+        "importmap",
+        "<base",
+        "<!--",
+    ]
+    .iter()
+    .any(|tag| lower.contains(tag))
+        || lower.matches("<script").count() != 1
+    {
+        return None;
+    }
+    let mut imports = BTreeMap::new();
+    let mut result = String::with_capacity(html.len());
+    let mut first = None;
+    for part in html.split_inclusive('>') {
+        let Some((before, _)) = part.rsplit_once('<') else {
+            result.push_str(part);
+            continue;
+        };
+        let tag = &part[before.len()..];
+        let (prefix, suffix) = if tag.starts_with(MODULE) {
+            first.get_or_insert(result.len() + before.len());
+            (MODULE, ".js")
+        } else if tag.starts_with(PRELOAD) {
+            first.get_or_insert(result.len() + before.len());
+            (PRELOAD, ".js")
+        } else if tag.starts_with(STYLE) {
+            (STYLE, ".css")
+        } else {
+            result.push_str(part);
+            continue;
+        };
+        let name = tag.strip_prefix(prefix)?.strip_suffix(r#"">"#)?;
+        if !name.starts_with("assets/")
+            || !name.ends_with(suffix)
+            || !livepage_rs::valid_path(name)
+            || !site.contains_key(name)
+            || imports.len() >= 128
+        {
+            return None;
+        }
+        let query = version(digest, name);
+        if prefix == PRELOAD {
+            let url = format!("/site/{name}");
+            imports.insert(url.clone(), format!("{url}{query}"));
+        }
+        result.push_str(before);
+        result.push_str(prefix);
+        result.push_str(name);
+        result.push_str(&query);
+        result.push_str(r#"">"#);
+    }
+    let first = first?;
+    if !imports.is_empty() {
+        let map = json!({"imports":imports});
+        result.insert_str(
+            first,
+            &format!(r#"<script type="importmap">{map}</script>"#),
+        );
+    }
+    Some(Arc::new(result))
+}
+
+pub(super) fn version(digest: &[u8; 32], name: &str) -> String {
+    format!(
+        "?lp={}",
+        blake3::keyed_hash(digest, name.as_bytes()).to_hex()
+    )
+}
+
 pub(super) async fn site_index(app: Extension<Shared>, uri: Uri, headers: HeaderMap) -> Response {
     site_file(app, Path("index.html".into()), uri, headers).await
 }
@@ -96,20 +183,41 @@ pub(super) async fn site_file(
         // The verified cache digest already covers every byte of every file.
         // Avoid hashing large bundles on the HTTP thread for each new origin.
         // A replaced asset must get a new validator even on the same port.
-        let hash = if data.len() >= 64 * 1024
-            && let Some(template) = &app.template
-            && let Some(digest) = template.digest
-            && let Some(initial) = &template.initial.site
-            && pages::lookup(initial, &name).is_some_and(|original| Arc::ptr_eq(original, data))
+        let original = app.template.as_ref().filter(|template| {
+            template
+                .initial
+                .site
+                .as_ref()
+                .and_then(|site| pages::lookup(site, &name))
+                .is_some_and(|initial| Arc::ptr_eq(initial, data))
+        });
+        let data = original
+            .filter(|t| {
+                name == "index.html" && frame.as_ref().is_some_and(|f| Arc::ptr_eq(f, &t.initial))
+            })
+            .and_then(|t| t.index.as_ref())
+            .unwrap_or(data);
+        let version = uri.query().and_then(|q| q.strip_prefix("lp=")).filter(|_| {
+            name.starts_with("assets/") && (name.ends_with(".js") || name.ends_with(".css"))
+        });
+        let digest = original.and_then(|template| template.digest);
+        let hash = if (data.len() >= 64 * 1024 && name != "index.html" || version.is_some())
+            && let Some(digest) = digest
         {
             blake3::keyed_hash(&digest, name.as_bytes())
         } else {
             blake3::hash(data.as_bytes())
         };
-        let tag = format!("\"{}\"", hash.to_hex());
+        let hex = hash.to_hex();
+        let policy = if digest.is_some() && version == Some(hex.as_str()) {
+            "private, max-age=31536000, immutable"
+        } else {
+            "private, no-cache"
+        };
+        let tag = format!("\"{hex}\"");
         let cache = [
             (header::ETAG, tag.as_str()),
-            (header::CACHE_CONTROL, "private, no-cache"),
+            (header::CACHE_CONTROL, policy),
         ];
         if headers
             .get(header::IF_NONE_MATCH)
@@ -220,4 +328,36 @@ pub(super) async fn download(
         Ok(Err(err)) => (StatusCode::CONFLICT, err.to_string()).into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
+}
+
+#[test]
+fn version_links_only_in_unambiguous_vite_html() -> Result<()> {
+    const MODULE: &str =
+        r#"<script type="module" crossorigin src="/site/assets/index.js"></script>"#;
+    const PRELOAD: &str = r#"<link rel="modulepreload" crossorigin href="/site/assets/lib.js">"#;
+    let mut site = crate::project::Site::new();
+    for name in ["assets/index.js", "assets/lib.js"] {
+        site.insert(name.into(), Arc::default());
+    }
+    let mut render = |html: String| {
+        site.insert("index.html".into(), Arc::new(html));
+        version_modules(&site, &[1; 32])
+    };
+    let html =
+        render(format!("{MODULE}{PRELOAD}")).ok_or_else(|| anyhow!("missing versioned module"))?;
+    assert!(html.starts_with(r#"<script type="importmap">"#));
+    let key = version(&[1; 32], "assets/lib.js");
+    assert_eq!(html.matches(&key).count(), 2);
+    assert!(!html.contains(&version(&[2; 32], "assets/lib.js")));
+    for extra in [
+        r#"<meta http-equiv="Content-Security-Policy">"#,
+        r#"<link integrity="sha256-a">"#,
+        r#"<script type="importmap">{}</script>"#,
+        r#"<base href="/">"#,
+        r#"<link rel="modulepreload" crossorigin href="/site/assets/missing.js">"#,
+        r#"<link rel="stylesheet" crossorigin href="/site/assets/main.css" media="print">"#,
+    ] {
+        assert!(render(format!("{extra}{MODULE}{PRELOAD}")).is_none());
+    }
+    Ok(())
 }

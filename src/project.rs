@@ -69,6 +69,28 @@ enum Backend {
     Vite,
 }
 
+fn validate_output(site: &Site) -> Result<()> {
+    ensure!(
+        site.contains_key("index.html"),
+        "Vite emitted no index.html"
+    );
+    for name in site.keys() {
+        ensure!(
+            livepage_rs::valid_path(name)
+                && (crate::assets::text_mime(name).is_some()
+                    || crate::assets::mime(name).is_some()),
+            "unsupported Vite output {name}"
+        );
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CacheContents {
+    Preview,
+    WithBuild,
+}
+
 pub enum Output {
     Static,
     Browser,
@@ -80,6 +102,7 @@ pub struct Project {
     initial_disk: bool,
     cached_vite: bool,
     pub(crate) cache_digest: Option<[u8; 32]>,
+    production: Option<Arc<pack::Production>>,
     pub(crate) host: Option<String>,
     layers: Option<Arc<crate::vite_pool::Layers>>,
     spare: Arc<Mutex<Option<Arc<crate::tools::DevServer>>>>,
@@ -602,6 +625,7 @@ impl Project {
         graph.configure(aliases, assets.keys().cloned());
         Self {
             cache_digest: None,
+            production: None,
             objects: Arc::default(),
             waiting: false,
             initial_disk: true,
@@ -637,12 +661,11 @@ impl Project {
     }
 
     pub fn vite_from_cache(mut self, dir: &Path) -> Result<Self> {
-        let (digest, site) =
-            Self::cached_page(&self.root, dir, &self.graph.entry, &self.checkout()).ok_or_else(
-                || anyhow::anyhow!("missing or stale page, run livepage cache --vite"),
-            )?;
-        self.cache_digest = Some(digest);
-        self.site(Backend::Prepared(Arc::new(site)))?;
+        let page = Self::cached_page(&self.root, dir, &self.graph.entry, &self.checkout())
+            .ok_or_else(|| anyhow::anyhow!("missing or stale page, run livepage cache --vite"))?;
+        self.cache_digest = Some(page.digest);
+        self.production = page.production;
+        self.site(Backend::Prepared(Arc::new(page.site)))?;
         self.freeze_vite()
     }
 
@@ -905,12 +928,14 @@ impl Project {
     pub(crate) fn vite(&self, base: &str, preset: ViteConfig) -> Result<Site> {
         // Automatic builds render first, explicit Vite builds enter here directly.
         // Both must consult the same production cache before starting a worker.
-        let files = self.checkout();
         let generate = |files| self.vite_with_files(base, preset, files);
         if self.graph.draft.revision == 0 && base == "./" && preset == ViteConfig::Project {
-            crate::prepared::production(self, files, generate)
+            if let Some(build) = &self.production {
+                return build.site();
+            }
+            crate::prepared::production(self, self.checkout(), generate)
         } else {
-            generate(files)
+            generate(self.checkout())
         }
     }
 
@@ -920,18 +945,7 @@ impl Project {
             json!({"base":base,"preset":preset==ViteConfig::Web,"preview":preset==ViteConfig::Prepared,"owner":self.host}),
             files,
         )?;
-        ensure!(
-            site.contains_key("index.html"),
-            "Vite emitted no index.html"
-        );
-        for name in site.keys() {
-            ensure!(
-                livepage_rs::valid_path(name)
-                    && (crate::assets::text_mime(name).is_some()
-                        || crate::assets::mime(name).is_some()),
-                "unsupported Vite output {name}"
-            );
-        }
+        validate_output(&site)?;
         Ok(site)
     }
 

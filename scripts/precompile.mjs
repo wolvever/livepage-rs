@@ -43,6 +43,7 @@ export function catalog(root,files){
       packages.delete(id);
   }
   return {
+    get large(){return modules.size>=16},
     get active(){return Boolean(added||used&&modules.size)},
     cleanup(){if(added)unlinkSync(added)},
     configure(config){

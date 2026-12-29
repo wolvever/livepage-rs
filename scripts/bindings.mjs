@@ -29,15 +29,6 @@ const runtime={
     // and non-sandbox previews always load on demand.
     globalThis.__lpWarm=()=>Promise.allSettled(['lucide-react','streamdown','date-fns']
       .filter(id=>Object.hasOwn(optional,id)).map(id=>optional[id]()));
-    globalThis.__lpStyle=(path,version)=>new Promise((resolve,reject)=>{
-      const old=[...document.querySelectorAll('link[rel=stylesheet]')].find(el=>new URL(el.href).pathname.endsWith('/'+path));
-      if(!old)return reject(Error('No stylesheet for '+path));
-      const link=old.cloneNode();
-      link.onload=()=>{old.remove();resolve()};
-      link.onerror=()=>{link.remove();reject(Error('Failed to update '+path))};
-      link.href=old.href.split('?')[0]+'?lp='+version;
-      old.after(link);
-    });
     const load=async change=>{
       const loaded=globalThis.__lpVersion===change.version?[]:await Promise.all(Object.keys(change.imports).map(async id=>{
         const mod=await optional[id]();
@@ -276,18 +267,41 @@ export function bindings(root,files,project,automatic=true){
     for(const {start,end,code} of changes.sort((a,b)=>b.start-a.start))src=src.slice(0,start)+code+src.slice(end);
     return {code:src,map:null};
   }
+  // The optional catalogue can split the initial page into many common
+  // chunks. Group the static entry graph only. Never follow dynamic imports.
+  let initial;
   return {
     name:'livepage-bindings',enforce:'pre',api:imports,
     // Only prepared previews run in the modern viewer. Preserve explicit
     // project settings and leave deployment builds alone.
-    config({build={}}){
+    config({build={},environments}){
+      if(react&&imports?.large&&!environments&&!build.lib&&!build.ssr&&
+         [build.rollupOptions,build.rolldownOptions].every(o=>!o?.input&&!o?.output)&&
+         supported('vite',8)&&/^8\.[34]\./.test(project('vite/package.json').version)&&
+         files['index.html']&&Object.keys(files).filter(p=>p.endsWith('.html')).length===1)
+        initial=new Set();
       return {build:{
+        ...(initial?{rolldownOptions:{output:{codeSplitting:{
+          groups:[{name:'lp-start',test:id=>initial.has(id)}]
+        }}}}:{}),
         ...(globalStyles&&build.cssMinify==null?{cssMinify:false}:{}),
         ...(build.target==null?{target:'es2022'}:{}),
         ...(build.modulePreload==null?{modulePreload:{polyfill:false}}:{})
       }};
     },
     configResolved(config){if(react)imports?.configure(config)},
+    buildEnd(error){
+      if(error||!initial||!this.meta.rolldownVersion)return;
+      const pending=[...this.getModuleIds()].filter(id=>id.endsWith('/index.html'));
+      if(pending.length!==1)return;
+      for(const id of pending){
+        if(initial.has(id))continue;
+        const info=this.getModuleInfo(id);
+        if(!info||info.isExternal)continue;
+        initial.add(id);
+        for(const child of info.importedIds)pending.push(child);
+      }
+    },
     generateBundle(){imports?.emit(this)},
     transform(code,id){
       if(!globalStyles||!id.endsWith('.css')||id.endsWith('.module.css'))return;

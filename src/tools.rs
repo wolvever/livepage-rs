@@ -9,7 +9,7 @@ use serde_json::Value;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     path::Path,
     process::{Command, Stdio},
     sync::mpsc::{self, SyncSender},
@@ -49,7 +49,9 @@ struct Worker {
 
 #[derive(Default, Deserialize)]
 struct Reply {
-    site: Option<crate::project::Site>,
+    site: Option<Site>,
+    #[serde(default, rename = "siteBytes")]
+    site_bytes: Vec<(String, usize)>,
     output: Option<String>,
     error: Option<String>,
     #[serde(default)]
@@ -58,6 +60,28 @@ struct Reply {
     retained: bool,
     #[serde(default)]
     graph: bool,
+}
+
+impl Reply {
+    fn read(reader: &mut impl BufRead) -> Result<Self> {
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+        let mut reply: Self = serde_json::from_str(&line)?;
+        if !reply.site_bytes.is_empty() {
+            let mut site = Site::new();
+            for (path, size) in std::mem::take(&mut reply.site_bytes) {
+                // Keep the same buffered reader for the header, files and next reply.
+                let mut text = String::with_capacity(size.min(1024 * 1024));
+                let read = (&mut *reader).take(size as u64).read_to_string(&mut text)?;
+                if read != size {
+                    bail!("truncated Vite output for {path}");
+                }
+                site.insert(path, Arc::new(text));
+            }
+            reply.site = Some(site);
+        }
+        Ok(reply)
+    }
 }
 
 impl Tools {
@@ -269,6 +293,7 @@ fn batch(
         .env("GOMAXPROCS", &workers)
         .arg(ROOT.join("scripts").join(script))
         .arg("--worker")
+        .args((script == "tools.mjs").then_some("--site-bytes"))
         .env_remove("LIVEPAGE_TOKEN")
         .env_remove("LIVEPAGE_URL")
         .current_dir(root)
@@ -290,15 +315,13 @@ fn batch(
     let mut first = true;
     let pending = loop {
         let mut request = || -> Result<Reply> {
-            let mut response = String::new();
             let mut line = match &job.files {
                 Some(files) => build.encode(&job.input, files)?,
                 None => serde_json::to_vec(&job.input)?,
             };
             line.push(b'\n');
             input.write_all(&line)?;
-            reader.read_line(&mut response)?;
-            Ok(serde_json::from_str(&response)?)
+            Reply::read(&mut reader)
         };
         let reply = request();
         // The worker can decline a new build before loading its config. Send
@@ -340,6 +363,8 @@ fn batch(
         job = next;
     };
     drop(input);
+    // A rejected frame can leave the writer blocked on a full pipe.
+    drop(reader);
     if child.wait()?.success()
         && let Some(slot) = slot
     {
@@ -479,6 +504,37 @@ impl DevServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vite_output_uses_utf8_byte_lengths_and_preserves_following_replies() -> Result<()> {
+        let input = concat!(
+            r#"{"siteBytes":[["empty",0],["🎨.js",6],["img.png",4]],"retained":true,"graph":true}"#,
+            "\n界\n\"\0AAEC",
+            "{\"site\":{\"small\":\"OK\"}}\n"
+        );
+        let mut reader = BufReader::with_capacity(2, input.as_bytes());
+        let reply = Reply::read(&mut reader)?;
+        assert!(reply.retained && reply.graph);
+        let files = reply.site.context("missing files")?;
+        assert_eq!(*files["empty"], "");
+        assert_eq!(*files["🎨.js"], "界\n\"\0");
+        assert_eq!(*files["img.png"], "AAEC");
+        let next = Reply::read(&mut reader)?
+            .site
+            .context("missing next site")?;
+        assert_eq!(*next["small"], "OK");
+        Ok(())
+    }
+
+    #[test]
+    fn vite_output_rejects_truncation_and_invalid_utf8() {
+        for mut bytes in [
+            &b"{\"siteBytes\":[[\"a\",2]]}\nx"[..],
+            &b"{\"siteBytes\":[[\"a\",1]]}\n\xff"[..],
+        ] {
+            assert!(Reply::read(&mut bytes).is_err());
+        }
+    }
 
     #[test]
     fn vue_edits_leave_the_vite_worker_free() -> Result<()> {

@@ -16,6 +16,8 @@ struct Pack {
     page: Site,
     #[serde(default)]
     objects: objects::Index,
+    #[serde(skip)]
+    production: Option<Arc<Production>>,
 }
 
 fn vite_manifest(root: &Path) -> Result<Vec<u8>> {
@@ -65,6 +67,9 @@ fn read_sized(
 
 // LP3 stores two independently compressed blocks under the same digest.
 // Local dev only needs the first. A new pool also needs the source graph.
+// LP5 adds an optional production build to LP4. The preview and production
+// output share a digest and checkout, never the same executable bytes.
+const BUILT: &[u8] = b"LP5\0";
 const INDEXED: &[u8] = b"LP4\0";
 const FORMAT: &[u8] = b"LP3\0";
 type Page = (String, Site);
@@ -98,11 +103,7 @@ fn encode_pack(pack: &Pack) -> Result<Vec<u8>> {
     );
     // Keep source, environment and preview independently readable. Limit
     // parallelism even when the builder has many more cores than the pod.
-    let size = page.len().div_ceil(4).max(4 << 20);
-    let page = page
-        .chunks(size)
-        .map(lz4_flex::compress_prepend_size)
-        .collect::<Vec<_>>();
+    let page = compressed(&page);
     let files = lz4_flex::compress_prepend_size(&files);
     Ok(postcard::to_extend(
         &(&pack.context, page, files),
@@ -110,22 +111,63 @@ fn encode_pack(pack: &Pack) -> Result<Vec<u8>> {
     )?)
 }
 
+fn compressed(page: &[u8]) -> Vec<Vec<u8>> {
+    let size = page.len().div_ceil(4).max(4 << 20);
+    page.chunks(size)
+        .map(lz4_flex::compress_prepend_size)
+        .collect()
+}
+
+// Store compressed chunks once per pool. A preview never expands the release.
+pub(super) struct Production(Vec<Vec<u8>>);
+
+impl Production {
+    pub(super) fn site(&self) -> Result<Site> {
+        let chunks = self.0.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        production_site(&chunks)
+    }
+}
+
+fn production_site(chunks: &[&[u8]]) -> Result<Site> {
+    let site = decode_site(chunks)?;
+    super::validate_output(&site)?;
+    Ok(site)
+}
+
+pub(crate) struct CachedPage {
+    pub(super) digest: [u8; 32],
+    pub(crate) site: Site,
+    pub(super) production: Option<Arc<Production>>,
+}
+
 struct Index<'a> {
     context: &'a str,
     page: Vec<&'a [u8]>,
     files: &'a [u8],
+    production: Vec<&'a [u8]>,
 }
 
 impl<'a> Index<'a> {
     fn read(data: &'a [u8]) -> Result<Self> {
+        let built = data.starts_with(BUILT);
+        let data = data
+            .strip_prefix(if built { BUILT } else { INDEXED })
+            .context("invalid cache index")?;
         type Parts<'a> = (&'a str, Vec<&'a [u8]>, &'a [u8]);
         let ((context, page, files), tail): (Parts<'_>, _) = postcard::take_from_bytes(data)?;
+        let (production, tail): (Vec<&[u8]>, _) = if built {
+            postcard::take_from_bytes(tail)?
+        } else {
+            (Vec::new(), tail)
+        };
         ensure!(
-            tail.is_empty() && (1..=4).contains(&page.len()),
+            tail.is_empty()
+                && (1..=4).contains(&page.len())
+                && (!built || (1..=4).contains(&production.len())),
             "invalid cache index"
         );
         let mut total = 0u64;
-        for part in page.iter().copied().chain([files]) {
+        for part in page.iter().chain(&production).copied().chain([files]) {
             total += u64::try_from(lz4_flex::block::uncompressed_size(part)?.0)?;
         }
         ensure!(total <= LIMIT, "cache exceeds 192 MiB");
@@ -133,59 +175,87 @@ impl<'a> Index<'a> {
             context,
             page,
             files,
+            production,
         })
     }
 
-    fn page(&self) -> Result<Site> {
-        if self.page.len() == 1 {
-            return decode_block(self.page[0]);
+    // A .ref can point to a valid pack for a different checkout. Verify its
+    // inputs before using an embedded build or appending one to an old page.
+    fn verify(&self, entry: &str, files: &Site, vite: &[u8]) -> Result<()> {
+        ensure!(self.context == context_with_vite(vite)?, "stale Vite cache");
+        let (stored, sources, inputs, _, objects): Checkout = decode_block(self.files)?;
+        let mut checkout = Arc::unwrap_or_clone(inputs);
+        checkout.extend(sources);
+        if !objects.is_empty() {
+            objects::Objects::new(objects)?.include(&mut checkout, "public/")?;
         }
-        let chunks = self
-            .page
-            .iter()
-            .map(|block| lz4_flex::block::uncompressed_size(block))
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut data = vec![0; chunks.iter().map(|(len, _)| len).sum()];
-        let threads = if crate::limits::pressure() {
-            1
-        } else {
-            crate::limits::workers()
-        };
-        // Decode into disjoint slices. One group runs on the caller.
-        std::thread::scope(|scope| -> Result<()> {
-            let mut dest = data.as_mut_slice();
-            let mut jobs = Vec::new();
-            for group in chunks.chunks(chunks.len().div_ceil(threads)) {
-                let (buf, rest) = dest.split_at_mut(group.iter().map(|(len, _)| len).sum());
-                dest = rest;
-                let run = move || -> Result<()> {
-                    let mut buf = buf;
-                    for &(size, input) in group {
-                        let (out, next) = buf.split_at_mut(size);
-                        ensure!(
-                            lz4_flex::decompress_into(input, out)? == size,
-                            "invalid cache size"
-                        );
-                        buf = next;
-                    }
-                    Ok(())
-                };
-                if dest.is_empty() {
-                    run()?;
-                } else {
-                    jobs.push(std::thread::Builder::new().spawn_scoped(scope, run)?);
-                }
-            }
-            for job in jobs {
-                job.join()
-                    .map_err(|_| anyhow::anyhow!("cache decode failed"))??;
-            }
-            Ok(())
-        })?;
-        let (page, tail) = postcard::take_from_bytes(&data)?;
-        ensure!(tail.is_empty(), "trailing cache data");
-        Ok(page)
+        ensure!(entry == stored && files == &checkout, "stale checkout");
+        Ok(())
     }
+
+    fn production(&self) -> Option<Arc<Production>> {
+        (!self.production.is_empty()).then(|| {
+            Arc::new(Production(
+                self.production.iter().map(|b| b.to_vec()).collect(),
+            ))
+        })
+    }
+
+    fn into_pack(self, page: Site) -> Result<Pack> {
+        let mut pack = assemble(self.context.to_owned(), page, decode_block(self.files)?)?;
+        pack.production = self.production();
+        Ok(pack)
+    }
+}
+
+fn decode_site(blocks: &[&[u8]]) -> Result<Site> {
+    if blocks.len() == 1 {
+        return decode_block(blocks[0]);
+    }
+    let chunks = blocks
+        .iter()
+        .map(|block| lz4_flex::block::uncompressed_size(block))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut data = vec![0; chunks.iter().map(|(len, _)| len).sum()];
+    let threads = if crate::limits::pressure() {
+        1
+    } else {
+        crate::limits::workers()
+    };
+    // Decode into disjoint slices. One group runs on the caller.
+    std::thread::scope(|scope| -> Result<()> {
+        let mut dest = data.as_mut_slice();
+        let mut jobs = Vec::new();
+        for group in chunks.chunks(chunks.len().div_ceil(threads)) {
+            let (buf, rest) = dest.split_at_mut(group.iter().map(|(len, _)| len).sum());
+            dest = rest;
+            let run = move || -> Result<()> {
+                let mut buf = buf;
+                for &(size, input) in group {
+                    let (out, next) = buf.split_at_mut(size);
+                    ensure!(
+                        lz4_flex::decompress_into(input, out)? == size,
+                        "invalid cache size"
+                    );
+                    buf = next;
+                }
+                Ok(())
+            };
+            if dest.is_empty() {
+                run()?;
+            } else {
+                jobs.push(std::thread::Builder::new().spawn_scoped(scope, run)?);
+            }
+        }
+        for job in jobs {
+            job.join()
+                .map_err(|_| anyhow::anyhow!("cache decode failed"))??;
+        }
+        Ok(())
+    })?;
+    let (page, tail) = postcard::take_from_bytes(&data)?;
+    ensure!(tail.is_empty(), "trailing cache data");
+    Ok(page)
 }
 
 fn blocks(bytes: &[u8]) -> Result<(&[u8], &[u8])> {
@@ -212,13 +282,10 @@ fn decode_block<T: serde::de::DeserializeOwned>(block: &[u8]) -> Result<T> {
 }
 
 fn parse(bytes: &[u8]) -> Result<Pack> {
-    if let Some(data) = bytes.strip_prefix(INDEXED) {
-        let index = Index::read(data)?;
-        return assemble(
-            index.context.to_owned(),
-            index.page()?,
-            decode_block(index.files)?,
-        );
+    if bytes.starts_with(INDEXED) || bytes.starts_with(BUILT) {
+        let index = Index::read(bytes)?;
+        let page = decode_site(&index.page)?;
+        return index.into_pack(page);
     }
     if let Some(block) = bytes.strip_prefix(b"LP2\0") {
         return decode_block(block);
@@ -266,6 +333,7 @@ fn assemble(context: String, page: Site, checkout: Checkout) -> Result<Pack> {
         assets: Arc::new(assets),
         page,
         objects,
+        production: None,
     })
 }
 
@@ -513,26 +581,51 @@ fn reference(index: &Path) -> Option<blake3::Hash> {
 
 impl Project {
     // Both the editable checkout and the pinned runtime consume the same file.
-    pub fn cached_page(
+    pub(crate) fn cached_page(
         root: &Path,
         dir: &Path,
         entry: &str,
         files: &Site,
-    ) -> Option<([u8; 32], Site)> {
+    ) -> Option<CachedPage> {
         let vite = fs::read(root.join("node_modules/vite/package.json")).ok()?;
         let id = crate::prepared::key_with_vite(root, entry, files, &vite)?;
         let digest = reference(&dir.join(format!(".{id}.ref")))?;
         let data = cached(dir, digest)?;
-        let (key, page): Page = if let Some(header) = data.strip_prefix(INDEXED) {
-            let index = Index::read(header).ok()?;
-            (index.context.to_owned(), index.page().ok()?)
+        let mut production = None;
+        let (key, page): Page = if data.starts_with(INDEXED) || data.starts_with(BUILT) {
+            let index = Index::read(&data).ok()?;
+            if !index.production.is_empty() {
+                index.verify(entry, files, &vite).ok()?;
+                production = index.production();
+            }
+            (index.context.to_owned(), decode_site(&index.page).ok()?)
         } else if data.starts_with(FORMAT) {
             decode_block(blocks(&data).ok()?.0).ok()?
         } else {
             let pack = parse(&data).ok()?;
             (pack.context, pack.page)
         };
-        (key == context_with_vite(&vite).ok()?).then_some((*digest.as_bytes(), page))
+        (key == context_with_vite(&vite).ok()?).then_some(CachedPage {
+            digest: *digest.as_bytes(),
+            site: page,
+            production,
+        })
+    }
+
+    pub(crate) fn cached_production(
+        &self,
+        dir: &Path,
+        digest: [u8; 32],
+        files: &Site,
+        vite: &[u8],
+    ) -> Option<Site> {
+        let data = cached(dir, blake3::Hash::from_bytes(digest))?;
+        let index = Index::read(&data).ok()?;
+        if index.production.is_empty() {
+            return None;
+        }
+        index.verify(&self.graph.entry, files, vite).ok()?;
+        production_site(&index.production).ok()
     }
 
     pub fn cache_checkout(
@@ -540,6 +633,7 @@ impl Project {
         dir: &Path,
         usage: Usage,
         layer: Option<&Path>,
+        contents: CacheContents,
     ) -> Result<serde_json::Value> {
         let files = self.checkout();
         let requires = "cache requires installed dependencies and an app lockfile";
@@ -554,10 +648,22 @@ impl Project {
             && env::var_os("LIVEPAGE_OBJECTS").is_none()
             && let Some(digest) = reference(&index)
             && let Some(bytes) = cached(dir, digest)
+            && (contents == CacheContents::Preview && !bytes.starts_with(BUILT)
+                || Index::read(&bytes)
+                    .and_then(|header| header.verify(&self.graph.entry, &files, &vite))
+                    .is_ok())
         {
-            let mut result = CacheResult::Reused.report(dir, digest, bytes.len());
-            result["vendor"] = json!("vite");
-            return Ok(result);
+            if contents == CacheContents::WithBuild && bytes.starts_with(INDEXED) {
+                return self.publish_cache(dir, &index, bytes, contents, 0);
+            }
+            if contents == CacheContents::Preview || bytes.starts_with(BUILT) {
+                let mut result = CacheResult::Reused.report(dir, digest, bytes.len());
+                result["vendor"] = json!("vite");
+                if bytes.starts_with(BUILT) {
+                    result["build"] = json!(true);
+                }
+                return Ok(result);
+            }
         }
         if usage == Usage::Refresh && fs::try_exists(&dir.join("vite-release"))? {
             fs::remove_file(dir.join("vite-release"))?;
@@ -576,7 +682,29 @@ impl Project {
             assets,
             objects,
             page,
+            production: None,
         })?;
+        self.publish_cache(dir, &index, bytes, contents, object_count)
+    }
+
+    fn publish_cache(
+        &self,
+        dir: &Path,
+        index: &Path,
+        mut bytes: Vec<u8>,
+        contents: CacheContents,
+        object_count: usize,
+    ) -> Result<serde_json::Value> {
+        if contents == CacheContents::WithBuild {
+            // A separate project build has no preview bindings or /site/ URLs.
+            let site = self.vite_with_files("./", ViteConfig::Project, self.checkout())?;
+            let raw = postcard::to_stdvec(&site)?;
+            ensure!(u64::try_from(raw.len())? <= LIMIT, "cache exceeds 192 MiB");
+            bytes[..4].copy_from_slice(BUILT);
+            bytes = postcard::to_extend(&compressed(&raw), bytes)?;
+            // Validate the combined expansion budget before publishing.
+            Index::read(&bytes)?;
+        }
         ensure!(
             u64::try_from(bytes.len())? <= LIMIT,
             "cache exceeds 192 MiB"
@@ -587,7 +715,10 @@ impl Project {
         if object_count > 0 {
             result["objects"] = json!(object_count);
         }
-        fs::publish(&index, &[digest.as_bytes()], fs::Publish::Cache)?;
+        if contents == CacheContents::WithBuild {
+            result["build"] = json!(true);
+        }
+        fs::publish(index, &[digest.as_bytes()], fs::Publish::Cache)?;
         Ok(result)
     }
 
@@ -596,7 +727,10 @@ impl Project {
         let digest = fetch.digest;
         let vite = vite_manifest(&root)?;
         let project = Self::decode(root, *digest.as_bytes(), parse(&fetch.bytes)?, &vite)?;
-        let result = fetch.publish(dir)?.report(dir, digest, fetch.bytes.len());
+        let mut result = fetch.publish(dir)?.report(dir, digest, fetch.bytes.len());
+        if project.production.is_some() {
+            result["build"] = json!(true);
+        }
         drop(fetch);
         // Key the reference by the downloaded sources. The dev server keys
         // its lookup by the actual checkout, so local edits always win.
@@ -616,13 +750,8 @@ impl Project {
 
     pub fn unpack_build(root: PathBuf, path: &str) -> Result<Self> {
         let (expected, bytes) = load(path)?;
-        let pack = if let Some(header) = bytes.strip_prefix(INDEXED) {
-            let index = Index::read(header)?;
-            assemble(
-                index.context.to_owned(),
-                Site::new(),
-                decode_block(index.files)?,
-            )?
+        let pack = if bytes.starts_with(INDEXED) || bytes.starts_with(BUILT) {
+            Index::read(&bytes)?.into_pack(Site::new())?
         } else {
             parse(&bytes)?
         };
@@ -691,6 +820,7 @@ impl Project {
         let mut project = Self::from_parts(root, graph, pack.inputs, pack.assets);
         project.objects = Arc::new(objects::Objects::new(pack.objects)?);
         project.cache_digest = Some(expected);
+        project.production = pack.production;
         Ok(project)
     }
 }
@@ -730,7 +860,7 @@ mod tests {
             lz4_flex::compress_prepend_size(&postcard::to_stdvec(&(&old.context, &old.page))?);
         lp3.extend_from_slice(&u32::try_from(page.len())?.to_le_bytes());
         lp3.extend_from_slice(&page);
-        lp3.extend_from_slice(Index::read(&encoded[4..])?.files);
+        lp3.extend_from_slice(Index::read(&encoded)?.files);
         assert_eq!(parse(&lp3)?.page, old.page);
         let mut previous = b"LP2\0".to_vec();
         previous.extend(lz4_flex::compress_prepend_size(&postcard::to_stdvec(&old)?));
@@ -761,12 +891,12 @@ mod tests {
             .page
             .insert("a.js".into(), Arc::new("abc".repeat(3 << 20)));
         let large = encode_pack(&aliases)?;
-        let index = Index::read(&large[4..])?;
+        let index = Index::read(&large)?;
         assert_eq!(index.page.len(), 3);
-        assert_eq!(index.page()?, aliases.page);
+        assert_eq!(decode_site(&index.page)?, aliases.page);
         let too_big =
             postcard::to_stdvec(&("x", vec![u32::MAX.to_le_bytes().to_vec()], index.files))?;
-        assert!(Index::read(&too_big).is_err());
+        assert!(Index::read(&[INDEXED, &too_big].concat()).is_err());
         Ok(())
     }
 }

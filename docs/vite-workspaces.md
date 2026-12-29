@@ -94,7 +94,15 @@ livepage build /app --cache "$CACHE" --outDir dist
 livepage build /app --cache "$CACHE" --zip site.zip
 ```
 
-Keep the cache and temporary files on fast local storage. Use a durable path for the journal. The first command that needs the object verifies it and stores a local copy. A valid pinned copy skips the remote read. The first production build uses the installed project compiler. A matching default-base export can then reuse the release files. Keep a separate cache directory per project to avoid eviction. Detached public assets still need their object directory.
+Keep the cache and temporary files on fast local storage. Use a durable path for the journal. The first command that needs the object verifies it and stores a local copy. A valid pinned copy skips the remote read. A preview-only cache runs the project compiler on first export. Subsequent exports with the default base can reuse those release files. Keep a separate cache directory per project to avoid eviction. Detached public assets still need their object directory.
+
+To pay the production build cost on the builder, use the following command before publishing the cache.
+
+```sh
+livepage cache ./shop --build --outDir ./published --json
+```
+
+Use the new `path` and digest. The extra build uses the project's production configuration and the default base `./`. It contains no viewer code. An unchanged workspace or a fresh CLI process can export these files without starting Vite. A different base, a different build mode or an edited workspace requires a separate build. Use `--refresh --build` after replacing dependencies or changing external build inputs. Keep a preview-only cache when you rarely export the original project.
 
 An explicit `build --cache` always exports the immutable revision. To export edits, call `POST /v2/build` on that workspace. For a local `dev` session, run `livepage build DIR` without a cache argument to use the active page.
 
@@ -163,9 +171,9 @@ LIVEPAGE_CACHE_DIR=/scratch/livepage LIVEPAGE_CACHE_DIGEST="$DIGEST" \
 
 On a hit the reader verifies the local checksum and pinned digest before opening the pool. A miss or damaged entry triggers a fresh read from the configured source. A successful read replaces the cache file atomically. Each digest uses one `<digest>.lp` file. A remote fill can also leave a small `.<digest>.lock` file. Leave it in place while readers are active. The host can delete old revisions to bound disk use. Use a separate directory for the remote source and the local cache. A cache write failure leaves the verified in-memory page usable. A stream on stdin always consumes the supplied object. For a pinned local hit, LivePage skips the storage client and mount entirely.
 
-The cache file has two compressed parts under one digest. A matching local checkout can read the prepared page without decoding the source graph. A pool needs both parts. Large pools can decode them in parallel when workers and memory permit. Public assets share the input buffers. Run `livepage cache` again when you upgrade the preview runtime. Its version is part of the cache identity.
+The preview, source graph and optional production output are compressed separately under one digest. A pool loads the page and sources. It shares the compressed production output until export. A pinned export skips preview decoding. Large pools can decode them in parallel when workers and memory permit. Public assets share the input buffers. Run `livepage cache` again when you upgrade the preview runtime. Its version is part of the cache identity.
 
-The reader makes one sequential pass over the object. It checks the format, checksum, Vite package metadata, environment and available local lockfiles, then constructs the source graph in memory. It does not traverse the builder checkout. The 192 MiB encoded size limit applies before parsing. Allow extra space during decoding. The image owner must ensure the installed packages match the lockfile. A cache file omits dependencies and workspace history. The host still needs Node for Vite editing and builds.
+The reader makes one sequential pass over the object. It checks the format, checksum, Vite package metadata, environment and available local lockfiles, then constructs the source graph in memory. It does not traverse the builder checkout. The 192 MiB encoded size limit applies before parsing. Allow extra space during decoding. The image owner must ensure the installed packages match the lockfile. A cache file omits dependencies and workspace history. The host still needs Node for Vite editing and new builds.
 
 * Put the dependency image on a read-only layer. Use node-local disk for `TMPDIR`. Each worker can clone the private lower tree once on filesystems that support reflinks. Other filesystems copy the tree once per worker. Reused graphs write changed files only.
 * Put `LIVEPAGE_STORE` on a durable volume with local filesystem semantics and one writer host. Preserve the entire directory across restarts. A local preview can leave a [write-ahead log](https://www.sqlite.org/wal.html) beside the database after shutdown. Keep the `-wal` file with its database. Local previews [skip the checkpoint on close](https://www.sqlite.org/c3ref/c_dbconfig_defensive.html#sqlitedbconfignockptonclose) and check for a checkpoint at 256 pages during writes, or 1,000 pages when pinning a build. Pools keep their existing 8192-page threshold. Completed edits keep FULL synchronization. A pod-local temporary directory loses data on pod removal.
