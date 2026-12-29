@@ -727,6 +727,11 @@ impl Workspace {
         self.disk_pending = false;
         self.saved = revision;
         self.prior.clear();
+        if !self.pool
+            && let Some(owner) = &self.project.host
+        {
+            self.project.tools.advance(owner, changes);
+        }
         Ok(())
     }
 

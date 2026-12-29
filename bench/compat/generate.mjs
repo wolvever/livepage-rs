@@ -60,3 +60,10 @@ export function generate(spec,api){
       ...(css?{'src/theme.css':css}:{}),...files
     }};
 }
+
+export function secondEdit(app){
+  const save=`save(Number(await calculate(${app.framework==='React'?'rows':'rows.value'}))+`;
+  const next=app.next.replace('data-version="1"','data-version="2"').replace(save+'1)',save+'2)');
+  if(!next.includes(save+'2)')||!next.includes('data-version="2"'))throw Error('Missing second edit target');
+  return next;
+}

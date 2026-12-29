@@ -30,7 +30,7 @@ Stock Vite means the unmodified project Vite server and build CLI, with no LiveP
 
 ## Repeat the comparison
 
-Use Node 24, Rust, Chrome and a Unix checkout. For the macOS timing run, export `PERF=1` before the loop. Python 3 with libproc is required for process sampling. Timed runs use one worker, rotate engine order, and stop and restart the server before editing. Each engine uses the same [Chrome options](../../scripts/chrome.args) as the managed inspector for compositing, raster threads and memory. The options apply to benchmark Chrome only. Connecting a user's existing browser leaves its settings intact.
+Use Node 24, Rust, Chrome and a Unix checkout. For the macOS timing run, export `PERF=1 REBUILD=1` before the loop. Python 3 with libproc is required for process sampling. Timed runs use one worker, rotate engine order, and stop and restart the server before editing. Each engine uses the same [Chrome options](../../scripts/chrome.args) as the managed inspector for compositing, raster threads and memory. The options apply to benchmark Chrome only. Connecting a user's existing browser leaves its settings intact.
 
 | CSV field | What it measures |
 |---|---|
@@ -38,8 +38,13 @@ Use Node 24, Rust, Chrome and a Unix checkout. For the macOS timing run, export 
 | `editMs` | Time from the start of the direct file write to the visible new version with an enabled control. |
 | `receiptMs` | From the same start to a successful LivePage CLI check of the source hash and saved revision. The timer includes CLI startup and FULL commit. |
 | `durableMs` | The later of `receiptMs` and `editMs`. Both checks run in parallel. Stock Vite has no equivalent save receipt. |
-| `buildMs`, `cpuMs` | Time to export the edited app and process CPU time for the measured workload, in ms. |
+| `buildMs`, `cpuMs` | Time to export the first edited app and process CPU time from cached launch through Chrome verification of the first export, in ms. |
+| `reedit`, `rebuild`, `rebuildMs` | With `REBUILD=1`, the second component edit, production check and second export duration. Each app must show revision 2 and write the new calculated value to the backend. |
+| `reeditToExportMs` | Second direct write through the second build command returning with files on disk. Includes live checks, backend interaction, the LivePage receipt or stock server shutdown, and export. Excludes production verification. |
+| `rebuildCpuMs`, `rebuildPeakMiB`, `rebuildChromeMiB`, `rebuildServerMiB` | Second window CPU time and peak physical memory for the workload, Chrome and the LivePage daemon with their children. Stock Vite has no daemon column. |
 | `chromeMiB`, `serverMiB`, `peakMiB` | Sampled peak physical memory for Chrome, the LivePage process after PID discovery, and the whole workload. Each includes child processes. The peaks can occur at different times. |
+
+With `PERF=1 REBUILD=1`, the second resource window starts before stock Vite restarts or LivePage reopens the live page. It ends after Chrome verifies the second production export and its backend write. The first window stays unchanged. LivePage keeps the same session. The sampler subtracts the running daemon’s prior CPU time. Stock Vite starts a new dev server to verify the second edit and stops it before the build CLI runs. The harness removes the first output directory before timing the second export. A new Chrome context checks each production result. The export timers include writing the files and exclude browser verification.
 
 Without `PERF=1` the suite runs only compatibility checks with up to two workers. From the repository root, install the pinned app dependencies separately from LivePage. Set `TMPDIR` to a writable local directory. Set `ELECTRON_BIN` to the absolute path of an Electron executable for the extra desktop checks in round five. If it is unset, those columns stay empty.
 
@@ -54,11 +59,15 @@ done
 node bench/compat/report.mjs "$out"/*.jsonl > "$out/results.csv"
 ```
 
+### Check production bytes independently
+
+Run `LIVEPAGE_PROFILE=1 node bench/compat/equivalence.mjs 1` and repeat with rounds 2 through 5. This separate check exports both edits in the same worker, then builds each revision with a clean Vite graph and the same base and asset options. It compares the full set of returned filenames and every byte. Each row shows `graph` for a retained incremental graph or `builder` for the regular builder. The check sends the saved delta before it asks for the second export. A delayed filesystem event can change this count.
+
 ### Repeat with CPU and disk load
 
 In a separate terminal on the same disk, set `TMPDIR` to the benchmark scratch directory and run `python3 -B bench/compat/load.py`. Wait for `ready`. This helper overwrites and syncs one private 64 KiB file, then uses one CPU for the rest of each 50 ms period. Disk stalls can reduce both rates. Its CPU and memory stay outside the measured process tree. Stop it with Ctrl+C after the five rounds to see actual counts.
 
-Run the loop above with `PERF=1 LIVEPAGE_BROWSER_WARM=0 LIVEPAGE_WORKERS=2 RAYON_NUM_THREADS=2 GOMAXPROCS=2` exported, a local `LIVEPAGE_STORE` under `TMPDIR`. Leave `ELECTRON_BIN` unset for the Chrome-only run. Keep one timed worker. Record failures before retrying individual cases.
+Run the loop above with `PERF=1 REBUILD=1 LIVEPAGE_BROWSER_WARM=0 LIVEPAGE_WORKERS=2 RAYON_NUM_THREADS=2 GOMAXPROCS=2` exported, a local `LIVEPAGE_STORE` under `TMPDIR`. Leave `ELECTRON_BIN` unset for the Chrome-only run. Keep one timed worker. Record failures before retrying individual cases.
 
 Use `node bench/compat/run.mjs 3 1 2` for just the two Express cases. Set `ENGINES=rust,optimized` to run only LivePage. The report expects all five complete rounds and all three engines. The runner returns a nonzero status on failed checks. Keep the JSON lines for diagnostics.
 

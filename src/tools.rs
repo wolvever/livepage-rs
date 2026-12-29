@@ -7,6 +7,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 use serde_json::Value;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     io::{BufRead, BufReader, Write},
     path::Path,
@@ -34,6 +35,7 @@ struct Worker {
     script: &'static str,
     layers: Option<Arc<Layers>>,
     sender: std::sync::OnceLock<SyncSender<Job>>,
+    graph: AtomicBool,
 }
 
 #[derive(Default, Deserialize)]
@@ -45,6 +47,8 @@ struct Reply {
     restart: bool,
     #[serde(default)]
     retained: bool,
+    #[serde(default)]
+    graph: bool,
 }
 
 impl Tools {
@@ -62,6 +66,7 @@ impl Tools {
             script,
             layers,
             sender: Default::default(),
+            graph: AtomicBool::new(false),
         }))
     }
 
@@ -99,14 +104,59 @@ impl Tools {
         tx
     }
 
+    pub fn preload(&self, input: Value) {
+        if std::env::var_os("LIVEPAGE_VITE_WARM").is_some()
+            || std::env::var("LIVEPAGE_BUILD_REUSE").is_ok_and(|v| v == "0")
+            || crate::limits::pressure()
+        {
+            return;
+        }
+        let tools = self.clone();
+        thread::spawn(move || {
+            if let Err(error) = tools.run(input)
+                && std::env::var("LIVEPAGE_PROFILE").is_ok_and(|v| v == "1")
+            {
+                eprintln!("livepage compiler preload: {error}");
+            }
+        });
+    }
+
     pub fn run(&self, input: Value) -> Result<String> {
         self.request(input, None)?.output.context("missing output")
     }
 
     pub fn site(&self, input: Value, files: Site) -> Result<Site> {
-        self.request(input, Some(files))?
-            .site
-            .context("missing site")
+        let reply = self.request(input, Some(files))?;
+        self.0.graph.store(reply.graph, Ordering::Release);
+        reply.site.context("missing site")
+    }
+
+    // At most one speculative delta per explicit export. The rendezvous
+    // channel never waits for a busy worker or queues edits behind a build.
+    pub fn advance(&self, owner: &str, changes: &crate::store::Files) {
+        if !self.0.graph.swap(false, Ordering::AcqRel)
+            || crate::limits::pressure()
+            || changes.is_empty()
+            || changes.values().flatten().map(|s| s.len()).sum::<usize>() > 256 * 1024
+        {
+            return;
+        }
+        let Some(sender) = self.0.sender.get() else {
+            return;
+        };
+        let (reply, _result) = mpsc::sync_channel(1);
+        let input = serde_json::json!({"owner":owner,"preview":false,"advance":changes});
+        if sender
+            .try_send(Job {
+                input,
+                files: None,
+                reply,
+            })
+            .is_err()
+            && std::env::var("LIVEPAGE_PROFILE").is_ok_and(|v| v == "1")
+        {
+            eprintln!("livepage production worker busy");
+        }
     }
 
     fn request(&self, input: Value, files: Option<Site>) -> Result<Reply> {
@@ -131,6 +181,11 @@ fn batch(
     rx: &mpsc::Receiver<Job>,
     layers: Option<&Layers>,
 ) -> Result<Option<Job>> {
+    // An idle eviction invalidates the graph. Never spawn a new process
+    // to handle a speculative edit or load a new project configuration.
+    if job.input.get("advance").is_some() {
+        return Ok(None);
+    }
     let workers = crate::limits::workers().to_string();
     // After an idle eviction, ask DevServer to resend the full snapshot.
     if script == "vite-dev.mjs" && job.input.get("changes").is_some() {
@@ -141,8 +196,13 @@ fn batch(
             .map_err(|_| anyhow!("caller left"))?;
         return Ok(None);
     }
-    let _budget = if script == "vite-dev.mjs" {
-        match crate::limits::Framework::acquire() {
+    let _budget = if script == "vite-dev.mjs" || job.input["preload"] == true {
+        let slot = if script == "vite-dev.mjs" {
+            crate::limits::Framework::acquire()
+        } else {
+            crate::limits::Framework::preload()
+        };
+        match slot {
             Ok(lease) => Some(lease),
             Err(error) => {
                 job.reply
@@ -231,13 +291,14 @@ fn batch(
             }
             _ => Some(1500),
         };
+        let advance = job.input.get("advance").is_some();
         if job.files.is_some() {
             let retained = result.as_ref().is_ok_and(|r| r.retained);
             build.remember(job.input, job.files.filter(|_| retained));
         } else {
             drop(job.input);
         }
-        if job.reply.send(result).is_err() || stopped {
+        if (!advance && job.reply.send(result).is_err()) || stopped {
             break None;
         }
         let Some(next) = next_job(rx, idle_ms) else {

@@ -1,6 +1,8 @@
+import {productionGraph} from './incremental.mjs';
 import {snapshot} from './snapshot.mjs';
 import * as modules from 'node:module';
 import {resolve} from 'node:path';
+import {isDeepStrictEqual} from 'node:util';
 import {projectVite} from './vite-api.mjs';
 
 // Resolve framework integrations from the installed project. The web preset
@@ -32,9 +34,32 @@ function webPreset(project,files){
 // most one production context. No development hooks are added to releases.
 let active,started=false;
 export const hasBuilder=()=>!!active;
-export function closeBuilder(){
+export const canAdvance=()=>!!active?.graph&&!active.staged;
+
+// After an explicit export, the next durable save may reach an idle graph
+// before the next build request. Keep the Rust transfer baseline unchanged
+// until an explicit export confirms exactly the same delta and options.
+export async function advanceSite(owner,edits){
+  if(!canAdvance()||active.owner!==owner||
+    !Object.entries(edits).every(([path,value])=>typeof value==='string'&&
+      active.graph.contains(resolve(active.root,path))&&
+      /^src\/.*\.(?:[mc]?[jt]sx?|vue)$/.test(path)&&!active.configFiles.has(resolve(active.root,path))))return;
+  const cwd=process.cwd();
+  try{
+    active.sync(edits,[]);
+    process.chdir(active.root);
+    const output=await active.compile(()=>{},edits);
+    active.staged={edits,output};
+  }catch(error){
+    process.chdir(cwd);
+    await closeBuilder();
+    throw error;
+  }finally{process.chdir(cwd)}
+}
+export async function closeBuilder(){
   const prior=active;
   active=undefined;
+  await prior?.graph?.close();
   prior?.close();
 }
 
@@ -58,13 +83,21 @@ export async function buildSite(files,base='./',preset=false,binary=[],preview=f
     start=now;
   }
   const project=modules.createRequire(resolve('package.json'));
-  const {build,createBuilder}=await projectVite(project);
+  const vite=await projectVite(project);
+  const {build,createBuilder}=vite;
   mark('import');
   const reuse=owner&&!preview&&!preset&&createBuilder&&process.env.LIVEPAGE_BUILD_REUSE!=='0';
   // The worker sends a delta only for the exact retained checkout. Direct
   // callers supply the full tree. Config imports require a fresh builder.
   const edits=reuse&&active?.owner===owner&&active.base===base&&
     (incremental?files:active.files&&changes(active.files,files));
+  if(active?.staged){
+    if(!incremental||!isDeepStrictEqual(edits,active.staged.edits))return restart;
+    const {output}=active.staged;
+    active.staged=undefined;
+    mark('advanced');
+    return output;
+  }
   if(edits&&Object.keys(edits).every(name=>
     /^src\/.*\.(?:[mc]?[jt]sx?|vue|css)$/.test(name)&&!active.configFiles.has(resolve(active.root,name)))){
     const cwd=process.cwd();
@@ -72,12 +105,12 @@ export async function buildSite(files,base='./',preset=false,binary=[],preview=f
       active.sync(edits,binary);
       process.chdir(active.root);
       mark('sync');
-      const output=await active.compile(mark);
+      const output=await active.compile(mark,edits);
       if(active.files)active.files=files;
       return output;
     }catch(error){
       process.chdir(cwd);
-      closeBuilder();
+      await closeBuilder();
       throw error;
     }finally{process.chdir(cwd)}
   }
@@ -85,12 +118,13 @@ export async function buildSite(files,base='./',preset=false,binary=[],preview=f
   // has used a checkout, a different root requires a fresh module cache.
   if(incremental||started&&restart)return restart;
   started=true;
-  closeBuilder();
+  await closeBuilder();
   const context=reuse?{owner,base,files:incremental===undefined?files:undefined}:undefined;
   const output=await snapshot(files,binary,async root=>{
     mark('snapshot');
     const input=Object.keys(files).filter(name=>!name.includes('/')&&name.endsWith('.html'));
     const previewTools=preview&&!preset?await import('./bindings.mjs'):null;
+    const graph=context&&restart?productionGraph(vite,root,files):undefined;
     const config={
       root,base,logLevel:'silent',
       ...(preset?{configFile:false,resolve:{alias:{'@':resolve('src')}}}:{}),
@@ -98,9 +132,9 @@ export async function buildSite(files,base='./',preset=false,binary=[],preview=f
         ...(preset?{target:'es2022',...(input.length>1?{rollupOptions:{input}}:{})}:{}),
         // Let the project and Vite decide which preview assets to inline.
         // A large optional image should not delay parsing the entry script.
-        write:false,copyPublicDir:false,reportCompressedSize:false,...(preview?{}:{assetsInlineLimit:()=>true})
+        watch:false,write:false,copyPublicDir:false,reportCompressedSize:false,...(preview?{}:{assetsInlineLimit:()=>true})
       },
-      plugins:preset?webPreset(project,files):previewTools?[previewTools.bindings(root,files,project),previewTools.vueComponents(root,files)]:[],
+      plugins:preset?webPreset(project,files):previewTools?[previewTools.bindings(root,files,project),previewTools.vueComponents(root,files)]:graph?.hooks??[],
     };
     if(!context){
       try{return collect(await build(config),mark)}
@@ -119,7 +153,24 @@ export async function buildSite(files,base='./',preset=false,binary=[],preview=f
     const deps=builder.config?.configFileDependencies??environment.config.configFileDependencies??[];
     context.configFiles=new Set(deps.map(path=>resolve(root,path)));
     mark('config');
-    context.compile=async profile=>collect(await builder.build(environment),profile);
+    context.graph=graph;
+    context.compile=async (profile,edits)=>{
+      if(context.graph){
+        try{
+          const output=await graph.build(builder,environment,edits,result=>collect(result,profile));
+          if(output){
+            profile(edits?'incremental':'graph');
+            return output;
+          }
+        }catch(error){
+          if(process.env.LIVEPAGE_PROFILE==='1')console.error('livepage graph:',error);
+        }
+        await graph.close();
+        context.graph=undefined;
+        profile('fallback');
+      }
+      return collect(await builder.build(environment),profile);
+    };
     return context.compile(mark);
   },undefined,undefined,context);
   active=context;

@@ -18,7 +18,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             fs::read(manifest).unwrap_or_default(),
         )?;
     }
-    for name in ["react.js", "vue.js"] {
+    for name in ["react.js", "vue.js", "react.js.json", "vue.js.json"] {
         let file = PathBuf::from("node_modules/.cache/livepage").join(name);
         println!("cargo:rerun-if-changed={}", file.display());
         if file.is_file() && env::var("CARGO_CFG_TARGET_ARCH")? != "wasm32" {

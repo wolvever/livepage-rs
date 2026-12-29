@@ -2,9 +2,14 @@
 // consume the unmodified app. Keep the binding inside the framework tree.
 import {catalog} from './precompile.mjs';
 import {createHash} from 'node:crypto';
+import {createRequire} from 'node:module';
 import {relative} from 'node:path';
-import {parse as jsx} from '@babel/parser';
-import {parse as sfc,compileScript} from '@vue/compiler-sfc';
+
+// These synchronous hooks use LivePage's parsers only for eligible modules.
+const require=createRequire(import.meta.url);
+let babel,compiler;
+const jsx=(src,options)=>(babel??=require('@babel/parser')).parse(src,options);
+const vueCompiler=()=>compiler??=require('@vue/compiler-sfc');
 
 const tags=/^(?:a|b|button|div|em|h[1-6]|label|li|p|small|span|strong|td|th)$/;
 const runtime={
@@ -216,17 +221,19 @@ function boundary(body,src,name,changes,used){
 }
 
 export function bindings(root,files,project,automatic=true){
-  const supported=new Set();
   const imports=automatic?catalog(root,files):null;
-  for(const [name,min] of [['vue',3],['react',18]]){
-    try{if(parseInt(project(name+'/package.json').version)>=min)supported.add(name)}catch{}
+  function supported(name,min){
+    try{return parseInt(project(name+'/package.json').version)>=min}catch{return false}
   }
+  const react=supported('react',18);
+  let vueEnabled;
   // Keep the source markers only for React previews with global styles.
-  const globalStyles=imports&&supported.has('react')&&Object.keys(files).some(
+  const globalStyles=imports&&react&&Object.keys(files).some(
     path=>path.startsWith('src/')&&path.endsWith('.css')&&!path.endsWith('.module.css'));
   function transform(src,id){
     const vue=id.endsWith('.vue');
-    if(!(vue||/\.[jt]sx$/.test(id))||!supported.has(vue?'vue':'react')||src.length>131072
+    const enabled=vue?(vueEnabled??=supported('vue',3)):react&&/\.[jt]sx$/.test(id);
+    if(!enabled||src.length>131072
       ||src.includes('__LpText')||src.includes('@jsxImportSource')||src.includes('v-pre'))return;
     const name=relative(root,id).replaceAll('\\','/');
     if(files[name]!==src)return;
@@ -241,7 +248,7 @@ export function bindings(root,files,project,automatic=true){
     };
     try{
       if(vue){
-        const {descriptor,errors}=sfc(src,{filename:name});
+        const {descriptor,errors}=vueCompiler().parse(src,{filename:name});
         if(errors.length||descriptor.template?.lang||descriptor.scriptSetup?.src||descriptor.script?.src)return;
         if(!descriptor.scriptSetup&&(!descriptor.script||descriptor.script.lang))return;
         vueLeaves(descriptor.template?.ast,add);
@@ -271,7 +278,7 @@ export function bindings(root,files,project,automatic=true){
         ...(build.modulePreload==null?{modulePreload:{polyfill:false}}:{})
       }};
     },
-    configResolved(config){if(supported.has('react'))imports?.configure(config)},
+    configResolved(config){if(react)imports?.configure(config)},
     generateBundle(){imports?.emit(this)},
     transform(code,id){
       if(!globalStyles||!id.endsWith('.css')||id.endsWith('.module.css'))return;
@@ -310,7 +317,8 @@ export function vueComponents(root,files){
     // Read the source bindings, then let Vite resolve those exact imports.
     let imports,bound;
     try{
-      const {descriptor}=sfc(src,{filename:name});
+      const {parse,compileScript}=vueCompiler();
+      const {descriptor}=parse(src,{filename:name});
       if(!descriptor.scriptSetup||descriptor.scriptSetup.src||descriptor.template?.lang)return;
       imports=compileScript(descriptor,{id:'livepage'}).imports;
       const body=descriptor.scriptSetup.content;

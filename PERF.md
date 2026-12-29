@@ -6,6 +6,80 @@
 
 29 December 2026 · [Per-app CSV](bench/compat/results.csv) · [Sources and prompts](dataset/README.md) · [How to repeat](bench/compat/README.md)
 
+### Incremental production exports
+
+29 December 2026 · Apple M1, 16 GiB, T7 · Node 24.22.2 · Vite 8.4.0 · Rolldown 1.3.4 · Chrome 159.0.8154.113
+
+**All 300 workflows passed on the first attempt.** Each engine ran 50 React and 50 Vue apps. Chrome checked two edits and both production exports against a live Node service. Every Rust entry stayed on Rust. Every optimized Vite entry stayed on its prepared preview. The release binary checksum matched before and after all five rounds.
+
+**The 100 ms p95 target held for cached startup, durable first edits and repeat exports on both LivePage paths.** Only Rust met it for the first export. Neither path met it for a cold page. Optimized Vite first export dropped from 390.8 to 234.8 ms p95, a 40% decrease. The second export took 37.4 ms p95. Starting at the second edit and including the live browser checks gave 230.8 ms p95.
+
+**Why the previous build took 391 ms.** The [old CSV](https://github.com/wolvever/livepage-rs/blob/b4f6022a44aafb3b142a9a190ee42c7c70958c49/bench/compat/results.csv) puts Meal planner at rank 95. Its Vue component uses SCSS. The first export after the edit took 390.8 ms in LivePage and 380.1 ms in stock Vite. The prepared preview uses editing bindings and `/site/` URLs. Deployment needs a separate production compile. The previous worker retained the checkout and Vite configuration between exports, but Vite closed the bundle after each build. The first request also paid for Node, Vite imports, config evaluation and CSS processing. That CSV did not time those stages individually. In the new run Meal planner took 242.4 ms for the first export and 10.9 ms for the second. The second edit through completed files took 187.7 ms.
+
+In a separate replay of this app with the previous worker, five fresh Node processes spent a median 29.2 ms importing Vite, 1.5 ms creating the private checkout, 44.8 ms resolving the configuration and 129.0 ms compiling. That profile uses the same source with a local Node service, cached Node bytecode and no background load. It excludes process startup, CLI transport and disk export. These times explain the main costs, and cannot reconstruct the exact historical sample.
+
+**What changed.** On a small local prepared page, LivePage can start loading the compiler after the first completed component edit. It leaves the project config and build hooks for an explicit export. The first eligible Vite build keeps one Rolldown production graph in a private directory. After that export an idle graph may process one local save of up to 256 KiB. This overlaps the compile with the browser checks. The worker verifies the changed source bytes in the transform step before accepting the next complete output. If the input check fails or a filesystem event is late, it uses the regular builder. Filesystem delays and final linking still affect latency. [Limits and controls](docs/vite-workspaces.md) describe eligible projects and worker lifetime.
+
+The Rust path can skip dependency bundling for a shared install when the embedded runtime covers the requested framework exports. LivePage checks the input files and package manifests against their build-time digests. A mismatch, nested dependency, alias configuration or additional library keeps the project bundler in use. Prepared React previews also skip loading the Vue compiler.
+
+**One measurement per app and engine.** Values are median / p95 in milliseconds unless a column gives memory units. P95 is the 95th sorted value across apps. The cold clock includes a new checkout's first server launch and, for optimized Vite, `livepage cache --vite`. The cached clock starts a new server in that checkout. Both end at a visible heading, correct version and enabled control with data from the Node service. Each navigation uses a fresh context in running Chrome. Dependency installation and Chrome launch are outside these timers.
+
+| Engine | Cold page | Cached page | Visible edit | Saved and visible | First export | Second export | Second edit to files |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| LivePage Rust | 82.5 / 234.5 | 57.7 / 76.4 | 39.8 / 42.4 | 39.8 / 42.4 | 8.9 / 12.1 | 8.8 / 12.4 | 99.8 / 159.4 |
+| LivePage optimized Vite | 455.4 / 697.1 | 63.5 / 83.1 | 36.6 / 54.3 | 36.6 / 54.3 | 121.2 / 234.8 | 10.1 / 37.4 | 146.7 / 230.8 |
+| Stock Vite | 404.5 / 539.3 | 317.1 / 444.5 | 90.3 / 142.0 | — | 186.6 / 291.0 | 185.8 / 252.3 | 375.6 / 487.8 |
+
+Optimized Vite spent 401.4 / 613.0 ms preparing the preview cache on a cold checkout.
+
+Resource use from cached launch through the first production check
+
+| Engine | CPU ms | Peak Chrome MiB | Peak LivePage MiB | Peak total MiB with Chrome |
+|---|---:|---:|---:|---:|
+| LivePage Rust | 684.9 / 789.8 | 153.4 / 158.6 | 7.8 / 9.0 | 394.0 / 425.8 |
+| LivePage optimized Vite | 982.2 / 1190.5 | 158.6 / 162.3 | 91.7 / 116.1 | 473.0 / 511.2 |
+| Stock Vite | 1337.2 / 1709.8 | 159.4 / 173.0 | — | 476.9 / 561.7 |
+
+Resource use from reopening the preview through the second production check
+
+| Engine | CPU ms | Peak Chrome MiB | Peak LivePage MiB | Peak total MiB with Chrome |
+|---|---:|---:|---:|---:|
+| LivePage Rust | 901.3 / 1024.1 | 154.3 / 158.4 | 8.2 / 9.5 | 395.6 / 427.8 |
+| LivePage optimized Vite | 1059.2 / 1284.3 | 158.0 / 162.1 | 120.3 / 147.8 | 496.6 / 549.2 |
+| Stock Vite | 1565.8 / 1933.1 | 159.7 / 171.8 | — | 478.1 / 568.9 |
+
+Both measured windows combined. For each app, sum CPU time and take the larger peak in each memory column before computing percentiles.
+
+| Engine | CPU ms | Peak Chrome MiB | Peak total MiB with Chrome |
+|---|---:|---:|---:|
+| LivePage Rust | 1588.0 / 1808.8 | 154.9 / 159.3 | 397.6 / 430.2 |
+| LivePage optimized Vite | 2033.7 / 2445.3 | 158.7 / 162.8 | 496.6 / 549.2 |
+| Stock Vite | 2902.3 / 3530.5 | 159.9 / 173.0 | 480.2 / 571.0 |
+
+Number of apps below 100 ms out of 100 per engine
+
+| Engine | Cold page | Cached page | Durable edit | First export | Second export | Second edit to files |
+|---|---:|---:|---:|---:|---:|---:|
+| LivePage Rust | 68 | 98 | 100 | 100 | 100 | 50 |
+| LivePage optimized Vite | 0 | 98 | 100 | 30 | 99 | 12 |
+| Stock Vite | 0 | 0 | — | 0 | 0 | 0 |
+
+The two edits change the component version and the value sent to the backend. The first edit clock includes a direct disk write. The durable time ends when both Chrome and the matching FULL save receipt confirm the revision. Stock Vite has no equivalent receipt. Each export clock starts before the CLI call and ends when it writes the deployable files. The second export uses a new edit and an empty output directory. **Second edit to files** starts before the direct write. It includes waiting for the new view, clicking the control, confirming the backend write, checking the receipt or stopping stock Vite, and writing the export. The second export column measures only the CLI call. Chrome then runs the exported code and checks its backend write. LivePage uses the same session. Stock Vite starts a new build CLI on each export.
+
+**Resource scope.** To preserve the previous measurement, process CPU and physical memory cover cached launch through verification of the first export. They include Chrome, the controller, the Node service, the server and its children. A second window covers reopening the preview through the second production check, including background work. The sampler subtracts the running daemon’s earlier CPU time. Cold preparation and the [load generator](bench/compat/load.py) are outside both windows. Short spikes between 25 ms samples can be missed. Peak columns can occur at different times. The load process wrote and synced a private 64 KiB file every 50 ms and used the rest of each interval for CPU work. It finished 11,843 syncs in 595.3 seconds and used 533.7 CPU seconds.
+
+**Output checks.** A [separate comparison](bench/compat/equivalence.mjs) checked both exported revisions of all 100 apps against clean Vite production builds with the same base URL and asset settings. All 200 matched in filenames and content. In that check 96 second exports used the incremental graph. Badge printer and Panel designer used the regular builder for PostCSS configuration. Pricing console and CAD estimates used it for custom hooks. Watcher delays can also trigger a regular build, so this count applies only to the separate comparison.
+
+**Costs and limits**
+
+* In the comparable first window, Rust CPU p95 fell from 820.3 to 789.8 ms and optimized Vite from 1263.1 to 1190.5 ms. Peak total memory p95 rose from 415.3 to 425.8 MiB for Rust and from 492.4 to 511.2 MiB for optimized Vite. Chrome alone used slightly less at p95. The optimized Vite process tree grew from 103.4 to 116.1 MiB p95. Keeping the production worker and graph available costs memory.
+* The old report only measured first exports. An intermediate run that kept the graph but waited until the second build command to update it reached 97.0 ms p95 for repeat exports. In five paired worker-only trials on Meal planner, the prior warm builder took 33.3 ms median and the incremental watcher took 49.2 ms. Icon catalogue took 80.9 and 117.1 ms. The new command benefits from work that starts at save time. An immediate export can still wait for the compiler. A separate stress test with 1,000 added Vue components took 463 ms median over three incremental updates. A file notification timeout now stops when compilation starts, preventing duplicate builds on long compiles.
+* Room booking was the only optimized repeat export over 100 ms at 126.1 ms. The largest first export was Stylesheet inspector at 539.5 ms. Preparing the Vite cache still dominates its cold launch. Rust had 32 cold misses. Dispatch queue took 1311.5 ms. The benchmark keeps these observations. It uses the same apps and load settings as the previous report. Host contention varies between runs, so the changes do not isolate the effect of each optimization.
+
+### Before production graph reuse
+
+29 December 2026 · [Earlier per-app CSV](https://github.com/wolvever/livepage-rs/blob/b4f6022a44aafb3b142a9a190ee42c7c70958c49/bench/compat/results.csv)
+
 **All 300 workflows passed on the first attempt.** Each engine previewed, edited and built all 50 React and 50 Vue apps. All explicit Rust entries stayed on Rust. All optimized Vite entries stayed on the prepared page through the edit. The same release binary ran throughout the comparison. We verified its checksum before and after.
 
 **Both LivePage paths met the 100 ms p95 target for cached startup and durable edits in this run.** Rust reached a usable page in 77.9 ms p95 and saved and displayed the edit in 79.5 ms. Optimized Vite took 91.2 and 53.7 ms. Cold startup exceeded 100 ms p95 on all three paths. The [high-contention run](#earlier-run-on-a-busy-disk) also missed both cached targets.
