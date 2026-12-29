@@ -226,11 +226,22 @@ fn batch(
     let mut command = Command::new("node");
     // A retained development graph can outlive many browser origins.
     // Favor smaller V8 heaps for the standard sandbox reservation.
-    if layers.is_some() && crate::limits::Framework::budget_mib() <= 512 {
+    let small_heap = crate::limits::Framework::budget_mib() <= 512;
+    let custom_heap = std::env::var("NODE_OPTIONS")
+        .is_ok_and(|s| s.contains("--max-semi-space-size") || s.contains("--max_semi_space_size"));
+    if layers.is_some() && small_heap {
         command.arg("--optimize-for-size");
-        if !std::env::var("NODE_OPTIONS").is_ok_and(|s| s.contains("--max-semi-space-size")) {
+        if !custom_heap {
             command.arg("--max-semi-space-size=4");
         }
+    } else if small_heap
+        && !custom_heap
+        && script == "tools.mjs"
+        && (job.input["preload"] == true || job.files.is_some())
+    {
+        // Limit the young generation for Vite. Do not cap the old heap
+        // needed to finish larger builds.
+        command.arg("--max-semi-space-size=2");
     }
     let mut child = match command
         .env("RAYON_NUM_THREADS", &workers)
@@ -287,7 +298,7 @@ fn batch(
             "vite-dev.mjs" => Some(15000),
             "check.mjs" => Some(60000),
             "tools.mjs" if job.input["owner"].is_string() && job.input["preview"] == false => {
-                Some(20000)
+                Some(5000)
             }
             _ => Some(1500),
         };

@@ -386,8 +386,27 @@ test('optional precompilation keeps named imports tree-shakable',async t=>{
   for(const name of ['lucide-react','date-fns'])await mkdir(join(dir,'node_modules',name),{recursive:true});
   const manifest=JSON.stringify({dependencies:{'lucide-react':'*','date-fns':'*'}});
   const code=src=>catalog(dir,{'package.json':manifest,'src/App.tsx':src}).code();
-  assert.match(code('export default ()=>null'),/import\("lucide-react"\)/);
-  const initial=code("import {Pencil as Edit} from 'lucide-react';export default ()=> <Edit/>");
+  assert.match(await code('export default ()=>null'),/import\("lucide-react"\)/);
+  const initial=await code("import {Pencil as Edit} from 'lucide-react';export default ()=> <Edit/>");
   assert.doesNotMatch(initial,/import\("lucide-react"\)/);
   assert.match(initial,/import\("date-fns"\)/);
+});
+
+test('automatic Lucide imports use its single-file distribution only when unused',async t=>{
+  const {catalog}=await import('../scripts/precompile.mjs');
+  const dir=await mkdtemp(join(tmpdir(),'lp-icons-'));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const dist=join(dir,'node_modules/lucide-react/dist');
+  await mkdir(join(dist,'cjs'),{recursive:true});
+  const entry=join(dist,'esm/lucide-react.mjs');
+  const code=(src='',id=entry,livepage)=>catalog(dir,{
+    'package.json':JSON.stringify({dependencies:{'lucide-react':'*'},livepage}),
+    'src/App.tsx':src
+  }).code({resolve:async()=>({id})});
+  assert.match(await code(),/import\("lucide-react"\)/);
+  await writeFile(join(dist,'cjs/lucide-react.js'),'exports.Pencil=1');
+  assert.match(await code(),/dist\/cjs\/lucide-react\.js/);
+  assert.match(await code('',join(dir,'alias.mjs')),/import\("lucide-react"\)/);
+  assert.match(await code("import * as icons from 'lucide-react'"),/import\("lucide-react"\)/);
+  assert.doesNotMatch(await code('',entry,{imports:{'lucide-react':['Pencil']}}),/lucide-react/);
 });

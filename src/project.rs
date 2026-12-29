@@ -252,17 +252,9 @@ fn runtime(root: &Path, view: &Snapshot) -> Option<Arc<String>> {
             "react" | "react-dom" | "react-dom/client" | "react/jsx-runtime"
         )
     }) {
-        (
-            &REACT,
-            "react.js",
-            include_str!(concat!(env!("OUT_DIR"), "/react.js")),
-        )
+        (&REACT, "react.js", &crate::vendor::REACT)
     } else if view.packages.len() == 1 && view.packages.contains_key("vue") {
-        (
-            &VUE,
-            "vue.js",
-            include_str!(concat!(env!("OUT_DIR"), "/vue.js")),
-        )
+        (&VUE, "vue.js", &crate::vendor::VUE)
     } else {
         return None;
     };
@@ -278,7 +270,7 @@ fn runtime(root: &Path, view: &Snapshot) -> Option<Arc<String>> {
     }
     slot.get_or_init(|| {
         if !bundled.is_empty() {
-            return Some(Arc::new(bundled.to_owned()));
+            return Some(Arc::clone(bundled));
         }
         fs::read_to_string(
             Path::new(ROOT)
@@ -1233,7 +1225,7 @@ impl Project {
         } else if let Some(runtime) = runtime(&self.root, &view) {
             runtime
         } else if let Some(js) = crate::vendor::bundle(&self.root, &view.packages)? {
-            Arc::new(js)
+            js
         } else {
             Arc::new(tools.run(json!({"packages":view.packages}))?)
         };

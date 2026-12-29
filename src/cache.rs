@@ -52,7 +52,36 @@ struct Image {
 #[derive(Serialize, Deserialize)]
 struct Asset {
     key: String,
-    output: Option<Arc<String>>,
+    output: Option<Content>,
+}
+
+// Record a reference only after the selected bundle matches byte for byte.
+// The cache stamp binds these references to this binary's runtime contents.
+#[derive(Serialize, Deserialize)]
+enum Content {
+    React,
+    Vue,
+    Text(Arc<String>),
+}
+
+impl Content {
+    fn vendor(code: Arc<String>) -> Self {
+        if !code.is_empty() && code.as_str() == crate::vendor::REACT_JS {
+            Self::React
+        } else if !code.is_empty() && code.as_str() == crate::vendor::VUE_JS {
+            Self::Vue
+        } else {
+            Self::Text(code)
+        }
+    }
+
+    fn text(&self) -> &Arc<String> {
+        match self {
+            Self::React => &crate::vendor::REACT,
+            Self::Vue => &crate::vendor::VUE,
+            Self::Text(text) => text,
+        }
+    }
 }
 
 #[derive(Default, Serialize)]
@@ -90,7 +119,9 @@ fn stamp() -> blake3::Hasher {
     STAMP
         .get_or_init(|| {
             let mut hash = blake3::Hasher::new();
-            hash.update(b"livepage-2");
+            hash.update(b"livepage-3");
+            hash.update(blake3::hash(crate::vendor::REACT_JS.as_bytes()).as_bytes());
+            hash.update(blake3::hash(crate::vendor::VUE_JS.as_bytes()).as_bytes());
             hash.update(include_bytes!("styles.rs"));
             hash.update(include_bytes!("compiler.rs"));
             hash.update(include_bytes!("vendor.rs"));
@@ -155,11 +186,11 @@ fn dependencies(root: &Path, inputs: &Site) -> Option<blake3::Hasher> {
             {
                 blake3::hash(data.as_bytes())
             } else {
-                let path = dir.join(name);
-                if !fs::try_exists(&path).ok()? {
-                    continue;
+                match fs::read(dir.join(name)) {
+                    Ok(data) => blake3::hash(&data),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(_) => return None,
                 }
-                blake3::hash(&fs::read(path).ok()?)
             };
             hash.update(name.as_bytes()).update(digest.as_bytes());
             locked |= name != "package.json";
@@ -204,7 +235,7 @@ impl Cache {
         if let Some(index) = image.rules.as_mut().and_then(Arc::get_mut)
             && let Some(asset) = image.tailwind.as_ref().and_then(|a| a.output.as_ref())
         {
-            index.css = Arc::clone(asset);
+            index.css = Arc::clone(asset.text());
         }
         let mut installed = None;
         if image.processors.is_some() {
@@ -360,13 +391,13 @@ impl Cache {
         self.image
             .vendor
             .as_ref()
-            .and_then(|a| a.output.as_ref().map(Arc::clone))
+            .and_then(|a| a.output.as_ref().map(|c| Arc::clone(c.text())))
     }
     pub fn tailwind(&self) -> Option<Arc<String>> {
         self.image
             .tailwind
             .as_ref()
-            .and_then(|a| a.output.as_ref().map(Arc::clone))
+            .and_then(|a| a.output.as_ref().map(|c| Arc::clone(c.text())))
     }
 
     pub fn rules(&self) -> Option<Arc<crate::styles::Index>> {
@@ -376,10 +407,10 @@ impl Cache {
         self.image.rules = frame.prepared.as_ref().map(|s| Arc::clone(&s.index));
         if self.dirty {
             if let Some(asset) = &mut self.image.vendor {
-                asset.output = Some(Arc::clone(&frame.vendor));
+                asset.output = Some(Content::vendor(Arc::clone(&frame.vendor)));
             }
             if let Some(asset) = &mut self.image.tailwind {
-                asset.output = Some(Arc::clone(&frame.css));
+                asset.output = Some(Content::Text(Arc::clone(&frame.css)));
             }
             let payload = serde_json::to_vec(&self.image)?;
             ensure!(payload.len() + 32 <= LIMIT, "native cache exceeds 32 MiB");
@@ -415,4 +446,34 @@ pub fn uses_tailwind(view: &Snapshot) -> bool {
             let value = part.trim_start();
             value.starts_with("\"tailwindcss") || value.starts_with("'tailwindcss")
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_exact_embedded_outputs_are_shared() -> Result<()> {
+        let empty = Content::vendor(Arc::new(String::new()));
+        assert!(matches!(empty, Content::Text(_)));
+        for source in [crate::vendor::REACT_JS, crate::vendor::VUE_JS] {
+            if source.is_empty() {
+                continue;
+            }
+            let bytes = serde_json::to_vec(&Content::vendor(Arc::new(source.to_owned())))?;
+            assert!(bytes.len() < 16);
+            let first: Content = serde_json::from_slice(&bytes)?;
+            let second: Content = serde_json::from_slice(&bytes)?;
+            assert_eq!(first.text().as_str(), source);
+            assert!(Arc::ptr_eq(first.text(), second.text()));
+
+            let mut patched = source.to_owned();
+            patched.replace_range(..1, if source.starts_with(' ') { "x" } else { " " });
+            let bytes = serde_json::to_vec(&Content::vendor(Arc::new(patched.clone())))?;
+            let decoded: Content = serde_json::from_slice(&bytes)?;
+            assert!(matches!(decoded, Content::Text(_)));
+            assert_eq!(decoded.text().as_str(), patched);
+        }
+        Ok(())
+    }
 }

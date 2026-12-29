@@ -9,6 +9,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::{Arc, LazyLock},
 };
 
 fn executable() -> Option<PathBuf> {
@@ -149,15 +150,17 @@ fn verified(root: &Path, imports: &Imports, proof: &Runtime) -> Option<()> {
     Some(())
 }
 
-fn shared_runtime(root: &Path, imports: &Imports) -> Option<&'static str> {
+pub const REACT_JS: &str = include_str!(concat!(env!("OUT_DIR"), "/react.js"));
+pub const VUE_JS: &str = include_str!(concat!(env!("OUT_DIR"), "/vue.js"));
+pub static REACT: LazyLock<Arc<String>> = LazyLock::new(|| Arc::new(REACT_JS.to_owned()));
+pub static VUE: LazyLock<Arc<String>> = LazyLock::new(|| Arc::new(VUE_JS.to_owned()));
+
+fn shared_runtime(root: &Path, imports: &Imports) -> Option<Arc<String>> {
     let (code, metadata) = if imports.len() == 1 && imports.contains_key("vue") {
-        (
-            include_str!(concat!(env!("OUT_DIR"), "/vue.js")),
-            include_str!(concat!(env!("OUT_DIR"), "/vue.js.json")),
-        )
+        (&VUE, include_str!(concat!(env!("OUT_DIR"), "/vue.js.json")))
     } else if imports.contains_key("react-dom/client") && imports.len() <= 4 {
         (
-            include_str!(concat!(env!("OUT_DIR"), "/react.js")),
+            &REACT,
             include_str!(concat!(env!("OUT_DIR"), "/react.js.json")),
         )
     } else {
@@ -170,16 +173,16 @@ fn shared_runtime(root: &Path, imports: &Imports) -> Option<&'static str> {
     }
     let proof: Runtime = serde_json::from_str(metadata).ok()?;
     verified(root, imports, &proof)?;
-    (crate::project::sha256(code) == proof.runtime).then_some(code)
+    (crate::project::sha256(code) == proof.runtime).then(|| Arc::clone(code))
 }
 
-pub fn bundle(root: &Path, imports: &Imports) -> Result<Option<String>> {
+pub fn bundle(root: &Path, imports: &Imports) -> Result<Option<Arc<String>>> {
     // Bare projects may depend on the helper's fallback module search path.
     if !root.join("package.json").is_file() {
         return Ok(None);
     }
     if let Some(runtime) = shared_runtime(root, imports) {
-        return Ok(Some(runtime.to_owned()));
+        return Ok(Some(runtime));
     }
     let Some(program) = executable() else {
         return Ok(None);
@@ -219,7 +222,7 @@ pub fn bundle(root: &Path, imports: &Imports) -> Result<Option<String>> {
         String::from_utf8_lossy(&output.stderr).trim()
     );
     input?;
-    Ok(Some(String::from_utf8(output.stdout)?))
+    Ok(Some(Arc::new(String::from_utf8(output.stdout)?)))
 }
 
 #[cfg(test)]

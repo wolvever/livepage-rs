@@ -42,10 +42,6 @@ export function catalog(root,files){
     for(const [,id] of files[path].matchAll(/\bimport\s*\{[^{}]*\}\s*from\s*['"](lucide-react|date-fns)['"]/g))
       packages.delete(id);
   }
-  for(const id of packages){
-    if(Object.hasOwn(deps,id)&&!manifest.livepage?.imports?.[id]&&existsSync(join(root,'node_modules',id)))
-      modules.set(id,id);
-  }
   return {
     get active(){return Boolean(added||used&&modules.size)},
     cleanup(){if(added)unlinkSync(added)},
@@ -59,9 +55,29 @@ export function catalog(root,files){
         added=join(root,path);
       }
     },
-    code(){
+    async code(ctx){
       used=true;
-      return 'const optional={'+Array.from(modules,([key,id])=>JSON.stringify(key)+':()=>import('+JSON.stringify(id)+')').join(',')+'};\n';
+      // Only React pages with live bindings need these filesystem probes.
+      for(const id of packages){
+        if(Object.hasOwn(deps,id)&&!manifest.livepage?.imports?.[id]&&existsSync(join(root,'node_modules',id)))
+          modules.set(id,id);
+      }
+      // The namespace import keeps every icon. Prefer Lucide's bundled copy
+      // over traversing thousands of files. Never split an existing context
+      // between ESM and CJS, or bypass a project alias.
+      if(ctx?.resolve&&modules.has('lucide-react')&&
+          !paths.some(p=>/\.(?:[mc]?[jt]sx?|vue)$/.test(p)&&files[p].includes('lucide-react'))){
+        const entry=await ctx.resolve('lucide-react','\0livepage:react');
+        if(!entry?.external&&/\/node_modules\/lucide-react\/dist\/esm\/lucide-react\.m?js$/.test(entry?.id)){
+          const bundled=entry.id.replace(/esm\/lucide-react\.m?js$/,'cjs/lucide-react.js');
+          if(existsSync(bundled))modules.set('lucide-react',bundled);
+        }
+      }
+      const loaders=Array.from(modules,([key,id])=>{
+        const unwrap=key==='lucide-react'&&key!==id?'.then(m=>m.default??m)':'';
+        return JSON.stringify(key)+':()=>import('+JSON.stringify(id)+')'+unwrap;
+      });
+      return 'const optional={'+loaders.join(',')+'};\n';
     },
     emit(ctx){
       if(used)ctx.emitFile({type:'asset',fileName:'__lp_edit.json',

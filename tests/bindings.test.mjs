@@ -27,3 +27,29 @@ test('prepared bindings load only the parsers needed by the current module',asyn
   assert.match(hooks.load(resolve('src/Panel.vue')).code,/livepage:vue/);
   assert.equal(loaded('@vue/compiler-sfc'),true);
 });
+
+test('Vue bindings reuse a loaded project compiler only at the pinned version',async t=>{
+  const {mkdtempSync,mkdirSync,writeFileSync,rmSync}=await import('node:fs');
+  const {tmpdir}=await import('node:os');
+  const {bindings,vueComponents}=await import('../scripts/bindings.mjs');
+  const require=createRequire(import.meta.url);
+  const root=mkdtempSync(resolve(tmpdir(),'lp-compiler-'));
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const entry=resolve(root,'node_modules/vue/compiler-sfc.js');
+  mkdirSync(resolve(root,'node_modules/vue'),{recursive:true});
+  writeFileSync(entry,'module.exports={}');
+  const project=require(entry);
+  const compiler=require('@vue/compiler-sfc');
+  let parsed=0;
+  Object.assign(project,compiler,{parse(...args){parsed++;return compiler.parse(...args)}});
+  const files={'src/App.vue':'<script setup>const n=1</script><template><h1>Hello</h1></template>'};
+  const id=resolve(root,'src/App.vue');
+  const load=()=>bindings(root,files,()=>({version:'3'})).load(id);
+  assert.match(load().code,/livepage:vue/);
+  const post=vueComponents(root,files).transform('export default {}',id);
+  assert.match(post.code,/__LpVue/);
+  assert.equal(parsed,2);
+  project.version='3.0.0';
+  assert.match(load().code,/livepage:vue/);
+  assert.equal(parsed,2);
+});
