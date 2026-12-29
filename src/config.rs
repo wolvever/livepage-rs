@@ -12,6 +12,7 @@ use swc_core::{
 #[derive(Default, Debug)]
 pub struct Rules {
     pub aliases: BTreeMap<String, String>,
+    pub tsconfig_paths: bool,
     pub(crate) constants: BTreeMap<String, Lit>,
     pub(crate) modules: BTreeMap<String, String>,
     replacements: Vec<(String, String, String)>,
@@ -337,6 +338,11 @@ impl Rules {
                     let opts = object(v)?;
                     if opts.len() != 1 {
                         return None;
+                    }
+                    if matches!(opts.get("tsconfigPaths"), Some(Expr::Lit(Lit::Bool(b))) if b.value)
+                    {
+                        plan.tsconfig_paths = true;
+                        continue;
                     }
                     for (name, value) in object(opts.get("alias")?)? {
                         // Vite uses first-match order. The graph uses longest-prefix

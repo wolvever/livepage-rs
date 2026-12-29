@@ -575,7 +575,7 @@ impl Project {
 
     fn from_parts(root: PathBuf, mut graph: Graph, inputs: Arc<Site>, assets: Arc<Site>) -> Self {
         let mut transforms = crate::inputs::transforms(&inputs);
-        let mut aliases = crate::inputs::aliases(&inputs);
+        let (mut aliases, complete_paths) = crate::inputs::aliases(&inputs);
         let mut configs = inputs
             .iter()
             .filter(|(k, _)| k.starts_with("vite.config.") && !k.contains(".dev."));
@@ -583,6 +583,7 @@ impl Project {
             && let Some((_, text)) = configs.next()
             && configs.next().is_none()
             && let Some(plan) = livepage_rs::Rules::parse(text)
+            && (!plan.tsconfig_paths || complete_paths)
         {
             aliases.extend(plan.aliases.clone());
             graph.rules = Arc::new(plan);
