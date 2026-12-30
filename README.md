@@ -40,7 +40,7 @@ bin="$(cd "${CARGO_TARGET_DIR:-target}/release" && pwd)/livepage"
 "$bin" dev examples/react
 ```
 
-Open the printed URL. Edit a file and the preview updates. Try `examples/vue` or `examples/dom` in the same way. For an existing project, install dependencies in that project first. The native compiler reads public `VITE_*` variables from the launching environment. It does not load dotenv files. Preview and export expose these values to the page.
+Open the printed URL. Edit a file and the preview updates. Try `examples/vue` or `examples/dom` in the same way. For an existing project, install dependencies in that project first. LivePage reads public `VITE_*` values from root dotenv files for the selected mode. Process values take precedence. When you use `dev --template` with a Taro project, LivePage also copies public `TARO_APP_*` assignments. Use only values that you can expose to a browser.
 
 To keep the terminal free, start a background process with one or more folders. Each gets its own loopback URL. An empty folder waits for its first entry.
 

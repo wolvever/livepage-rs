@@ -80,6 +80,34 @@ fn threshold(current: u64, limit: u64) -> Option<bool> {
     }
 }
 
+// Dependency installs can fill the cgroup with clean page cache. Count
+// only inactive file pages, excluding mapped and dirty data. If accounting
+// is incomplete, use the full memory.current value for admission.
+fn reclaimable(stat: &str) -> Option<u64> {
+    let mut fields = [
+        ("inactive_file", None),
+        ("file", None),
+        ("shmem", None),
+        ("file_mapped", None),
+        ("file_dirty", None),
+        ("file_writeback", None),
+    ];
+    for line in stat.lines() {
+        let (key, value) = line.split_once(' ')?;
+        if let Some((_, bytes)) = fields.iter_mut().find(|(name, _)| *name == key) {
+            *bytes = Some(value.trim().parse::<u64>().ok()?);
+        }
+    }
+    let [inactive, file, shared, mapped, dirty, writing] = fields.map(|(_, n)| n);
+    Some(
+        inactive?
+            .min(file?.saturating_sub(shared?))
+            .saturating_sub(mapped?)
+            .saturating_sub(dirty?)
+            .saturating_sub(writing?),
+    )
+}
+
 // Sample off the request path. A single atomic load is sufficient for admission.
 pub fn monitor() {
     static START: OnceLock<()> = OnceLock::new();
@@ -101,6 +129,14 @@ pub fn monitor() {
         CAPACITY.store(limit >> 20, Ordering::Release);
         let sample = move || {
             if let Some(current) = read("memory.current") {
+                let current = if current >= limit.saturating_sub(limit / 4)
+                    && let Ok(stat) = fs::read_to_string("/sys/fs/cgroup/memory.stat")
+                    && let Some(cached) = reclaimable(&stat)
+                {
+                    current.saturating_sub(cached)
+                } else {
+                    current
+                };
                 FREE.store(limit.saturating_sub(current), Ordering::Relaxed);
                 if let Some(high) = threshold(current, limit) {
                     let prior = PRESSURE.swap(high, Ordering::Relaxed);
@@ -200,6 +236,16 @@ impl Drop for Framework {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn keep_dirty_mapped_and_active_pages_in_the_budget() {
+        let stats = "file 620\nshmem 40\nfile_mapped 30\nfile_writeback 10\nfile_dirty 20\ninactive_file 450\n";
+        assert_eq!(reclaimable(stats), Some(390));
+        assert_eq!(reclaimable(&stats.replace("450", "700")), Some(520));
+        assert_eq!(reclaimable(&stats.replace("450", "10")), Some(0));
+        assert_eq!(reclaimable(&stats.replace("file_dirty", "missing")), None);
+        assert_eq!(reclaimable("inactive_file 500"), None);
+    }
+
     #[test]
     fn reads_fractional_pod_cpu_and_hysteresis() {
         assert_eq!(capacity(1024, 224, 512), 1);

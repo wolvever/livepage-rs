@@ -50,6 +50,7 @@ fn environment(code: &str) -> Option<BTreeSet<String>> {
 
 fn import_table(
     unit: &livepage_rs::Unit,
+    calls: &livepage_rs::Imports,
     capture: &str,
     keys: &BTreeSet<String>,
 ) -> Option<String> {
@@ -81,7 +82,11 @@ fn import_table(
             write!(fields, "[{key}]:{{__esModule:true,").ok()?;
             for symbol in names? {
                 let name = serde_json::to_string(symbol).ok()?;
-                write!(fields, "get [{name}](){{return m{i}[{name}]}},").ok()?;
+                if calls.get(id).is_some_and(|set| set.contains(symbol)) {
+                    write!(fields, "[{name}](){{return m{i}[{name}](...arguments)}},").ok()?;
+                } else {
+                    write!(fields, "get [{name}](){{return m{i}[{name}]}},").ok()?;
+                }
             }
             fields.push_str("},");
         }
@@ -94,7 +99,7 @@ fn import_table(
     Some(source)
 }
 
-fn script(html: &str) -> Option<&str> {
+pub(super) fn script(html: &str) -> Option<&str> {
     let lower = html.to_ascii_lowercase();
     if lower.contains("content-security-policy")
         || lower.contains("<base ")
@@ -114,8 +119,13 @@ fn script(html: &str) -> Option<&str> {
 }
 
 pub(super) fn prepare(project: &Project, original: &Site) -> Option<Vec<u8>> {
+    if crate::limits::pressure() {
+        if env::var("LIVEPAGE_PROFILE").as_deref() == Ok("1") {
+            eprintln!("livepage production graph skipped: memory pressure");
+        }
+        return None;
+    }
     if !graph_enabled()
-        || crate::limits::pressure()
         || project.inputs.iter().any(|(name, src)| {
             name.starts_with("vite.config.")
                 && !name.contains(".dev.")
@@ -140,7 +150,8 @@ pub(super) fn prepare(project: &Project, original: &Site) -> Option<Vec<u8>> {
         return None;
     }
     let text = draft.text(name)?;
-    let unit = livepage_rs::compile(name, &text).ok()?;
+    let mut unit = livepage_rs::compile(name, &text).ok()?;
+    let calls = crate::prepared::namespace::narrow(&mut unit, &text);
     if unit.vite
         || !unit.imports.contains_key("react-dom/client")
         || unit.imports.len() > 64
@@ -160,7 +171,7 @@ pub(super) fn prepare(project: &Project, original: &Site) -> Option<Vec<u8>> {
     }
     let capture = format!("__bind_v1_{}", &sha256(&text)[..24]);
     let keys = environment(&unit.code)?;
-    let mut table = import_table(&unit, &capture, &keys)?;
+    let mut table = import_table(&unit, &calls, &capture, &keys)?;
     // File-based CSS scanners must still see the original candidates.
     // The comment never executes. Verify the resulting styles below.
     table.push_str("/*\n");

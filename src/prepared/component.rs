@@ -217,6 +217,7 @@ struct Boundary {
 }
 
 struct Entry {
+    calls: Imports,
     order: Vec<String>,
     tokens: Arc<String>,
 }
@@ -258,11 +259,13 @@ impl Boundary {
                 .find(|(p, src)| p.ends_with(".js") && src.contains(&key))
                 .map(|(path, chunk)| (key, path, chunk))
         })?;
-        let unit = compile_old(key.starts_with("lp-entry-"))?;
+        let is_entry = key.starts_with("lp-entry-");
+        let mut unit = compile_old(is_entry)?;
         if unit.vite {
             return None;
         }
-        let entry = key.starts_with("lp-entry-").then(|| Entry {
+        let entry = is_entry.then(|| Entry {
+            calls: super::namespace::narrow(&mut unit, old),
             order: unit.static_imports().to_vec(),
             tokens: Arc::clone(&unit.tokens),
         });
@@ -447,8 +450,9 @@ impl Pending {
             {
                 return None;
             }
-            let after = rules.compile(name, &new).ok()?;
-            if after.vite
+            let mut after = rules.compile(name, &new).ok()?;
+            if super::namespace::narrow(&mut after, &new) != entry.calls
+                || after.vite
                 || after.code.contains("import(")
                 || after.code.contains("import.meta")
                 || after.code.contains("exports.")
@@ -747,6 +751,7 @@ mod tests {
         let compile = |code| livepage_rs::compile("start.tsx", code).unwrap();
         let before = compile("import './a.css';import './b.css'");
         let entry = super::Entry {
+            calls: Default::default(),
             order: before.static_imports().to_vec(),
             tokens: before.tokens,
         };

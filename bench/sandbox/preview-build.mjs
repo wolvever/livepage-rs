@@ -14,7 +14,11 @@ const [executable,checkout,cache,mode]=process.argv.slice(2);
 const stock=mode==='stock',paired=stock||mode==='compare';
 if(!['auto','instant','live','manual','compare','stock'].includes(mode)||!cache||!checkout||!executable||stock&&cache!=='-')
   throw Error('Usage: node preview-build.mjs LIVEPAGE APP PACK.lp|- auto|instant|live|manual|compare|stock');
-const bin=resolve(executable),source=resolve(checkout),entry='src/main.tsx';
+const bin=resolve(executable),source=resolve(checkout);
+const html=readFileSync(join(source,'index.html'),'utf8');
+// A starter may retain an unused TSX file after switching to a standalone page.
+const standalone=!/<script\b[^>]*\bsrc\s*=/i.test(html);
+const entry=standalone?'index.html':'src/main.tsx';
 const orig=readFileSync(join(source,entry),'utf8');
 const pack=cache==='-'?null:resolve(cache);
 const dir=mkdtempSync(join(tmpdir(),'preview-build-')),children=[];
@@ -58,7 +62,7 @@ async function launch(args,dev=false){
   });
 }
 async function see(expected,previous=0){
-  const q=pageProbe({origin:base,root:'#root',previous,...(expected?{selector:'#lp-proof',expected}:{})});
+  const q=pageProbe({origin:base,root:standalone?'body':'#root',previous,...(expected?{selector:'#lp-proof',expected}:{})});
   const deadline=now()+14000;
   do{
     const verdict=await b.evaluate(q).catch(()=>null);
@@ -172,22 +176,33 @@ try{
   if(first)r.startToZip=ms(start);
   // Read navigation milestones after the timed first request. Never store
   // resource names or page contents. Each duration uses the top page clock.
-  if(paired)r.navigation=await b.evaluate(`(()=>{
-    const p=document.querySelector('iframe[data-livepage]')?.contentWindow.performance??performance;
+  const navigation=()=>b.evaluate(`(()=>{
+    const win=document.querySelector('iframe[data-livepage]')?.contentWindow??window;
+    const p=win.performance;
     const [n]=p.getEntriesByType('navigation');
     if(!n)return null;
     const offset=p.timeOrigin-performance.timeOrigin;
     const stamp=t=>t?Math.round(offset+t):null;
+    const obs=new win.PerformanceObserver(()=>{});
+    obs.observe({type:'longtask',buffered:true});
+    const long=obs.takeRecords().map(t=>t.duration);
+    obs.disconnect();
     const scripts=p.getEntriesByType('resource').filter(e=>/\\.m?js(?:[?#]|$)/.test(e.name));
     return {frame:Math.round(offset),response:stamp(n.responseEnd),interactive:stamp(n.domInteractive),
       dom:stamp(n.domContentLoadedEventEnd),scripts:scripts.length,
+      maxTask:Math.round(Math.max(0,...long)),
+      cached:scripts.filter(e=>!e.transferSize&&e.decodedBodySize).length,
+      transfer:Math.round(scripts.reduce((a,e)=>a+e.transferSize,0)/1024),
       kb:Math.round(scripts.reduce((a,e)=>a+e.decodedBodySize,0)/1024)};
   })()`).catch(()=>null);
+  if(paired)r.navigation=await navigation();
   let initialEdit,lastEdit;
   for(let j=0;j<3;j++){
     r.phase='edit'+j;
     const tag=marker+'r'+j,nd='feature_'+tag,sub=join(w.directory,'src',nd,'nested');
-    const code=orig+'\nimport {label as currentLabel} from "./'+nd+'/nested/value";\n{const badge=document.createElement("button");badge.id="lp-proof";badge.textContent=currentLabel(4);badge.onclick=()=>{badge.textContent=currentLabel(5)};badge.style.cssText="position:fixed;z-index:2147483647;top:0;left:0;display:block;background:white;color:black";document.getElementById("lp-proof")?.remove();document.body.appendChild(badge);}\n';
+    const prefix=standalone?'./src/':'./';
+    const proof='import {label as currentLabel} from "'+prefix+nd+'/nested/value";\n{const badge=document.createElement("button");badge.id="lp-proof";badge.textContent=currentLabel(4);badge.onclick=()=>{badge.textContent=currentLabel(5)};badge.style.cssText="position:fixed;z-index:2147483647;top:0;left:0;display:block;background:white;color:black";document.getElementById("lp-proof")?.remove();document.body.appendChild(badge);}\n';
+    const code=standalone?orig.replace(/<\/body\s*>/i,()=>'<script type="module">'+proof+'</script></body>'):orig+'\n'+proof;
     const cut=cpu(),t=now();
     lastEdit=t;
     mkdirSync(sub,{recursive:true});
@@ -211,6 +226,7 @@ try{
     if(paired&&j===0){
       r.phase='initialEdit';initialEdit=await archive('initialEdit');
       r.initialEdit.endToEnd=ms(t);
+      r.editNavigation=await navigation();
     }
   }
   r.phase='edited';const edited=await archive('edited');

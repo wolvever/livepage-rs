@@ -18,10 +18,16 @@ impl Cache {
         }
         let dir = crate::cache::directory(root).ok()?;
         let mut hash = blake3::Hasher::new();
-        hash.update(&serde_json::to_vec(&(pin, target, out, crate::project::environment())).ok()?);
+        let mut public = crate::project::environment();
         if target == "taro-h5" {
+            for (name, value) in env::vars_os() {
+                if name.as_encoded_bytes().starts_with(b"TARO_APP_") {
+                    public.insert(name.into_string().ok()?, value.into_string().ok()?);
+                }
+            }
             hash.update(b"taro-h5-tab-icons-v1");
         }
+        hash.update(&serde_json::to_vec(&(pin, target, out, public)).ok()?);
         let dest = root.join(out);
         let mut stack = vec![root.to_owned()];
         let mut remaining = 64_u64 << 20;

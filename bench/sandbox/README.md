@@ -491,7 +491,7 @@ edit only verifies the input. It cannot confirm a backend write.
 
 Use an isolated Linux sandbox with cgroup v2. Install the app dependencies and the LivePage runtime dependencies separately. Check `node -p "require.resolve('@babel/parser')"` from the LivePage directory before preparing a React cache. A missing parser can leave a working initial page without edit metadata. Refresh the cache after restoring the dependency.
 
-Use a React app with a visible `#root` and a `src/main.tsx` entry. Run each command separately. Use the exact cache path from each command. Time cache preparation separately. Keep `TMPDIR` outside the app. The app must be trusted to run its build code.
+Use a React app with a visible `#root` and a `src/main.tsx` entry, or a standalone `index.html` with inline scripts and a closing body tag. For a standalone page the harness edits the HTML and adds a module script that imports the helper. Report this switch to a module build separately. Run each command separately. Use the exact cache path from each command. Time cache preparation separately. Keep `TMPDIR` outside the app. The app must be trusted to run its build code.
 
 ```sh
 export LIVEPAGE_BROWSER_WARM=0 LIVEPAGE_VITE_WARM=0
@@ -513,7 +513,7 @@ A cache creates a private workspace. A dash uses a disposable local checkout wit
 * `instant` downloads immediately at first view and after the third save.
 * `live` starts editing at first view. It skips the initial download.
 * `manual` uses the same edits as `live` with background builds off.
-* `compare` flushes every helper and importer write. It downloads a ZIP at first view, after edit one, after edit three and again with no edits. It verifies all four archives and clicks the added control in both changed exports. It records navigation milestones after the first download.
+* `compare` flushes every helper and importer write. It downloads a ZIP at first view, after edit one, after edit three and again with no edits. It verifies all four archives and clicks the added control in both changed exports. It records navigation milestones after the first download. The largest buffered long task is in ms. A zero means that Chrome reported no long task. Script sizes in KiB come from the inner document. The outer frame can preload these same scripts, so the inner transfer count does not measure all network traffic.
 * `stock` runs the same sequence with the project's Vite dev server and a new Vite CLI build for each ZIP. The machine needs Python 3. Stock Vite has no saved revision API. Compare the visible edit time separately from the LivePage confirmation time.
 
 Use `wall` for elapsed time including the readiness check. Use `zip` for request through local file write. Check `phase`, `err` and `bad`. The test compares repeated ZIP bytes, extracts the changed build, opens it on a separate origin and clicks the added control. It blocks external HTTPS and WSS requests. It cannot test authenticated actions or data delivery. CPU is cgroup time in ms. Memory includes Chrome. The harness samples anonymous memory and total cgroup memory every 80 ms. The latter includes reclaimable file cache. Fields starting with `flow` stop at the last ZIP write, before checking the exported sites.
