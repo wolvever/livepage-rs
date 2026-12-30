@@ -191,16 +191,16 @@ pub(super) async fn site_file(
                 .and_then(|site| pages::lookup(site, &name))
                 .is_some_and(|initial| Arc::ptr_eq(initial, data))
         });
-        let data = original
-            .filter(|t| {
-                name == "index.html" && frame.as_ref().is_some_and(|f| Arc::ptr_eq(f, &t.initial))
-            })
-            .and_then(|t| t.index.as_ref())
-            .unwrap_or(data);
+        let replacement = original
+            .filter(|t| frame.as_ref().is_some_and(|f| Arc::ptr_eq(f, &t.initial)))
+            .and_then(|t| t.preview.get(&name));
+        let data = replacement.unwrap_or(data);
         let version = uri.query().and_then(|q| q.strip_prefix("lp=")).filter(|_| {
             name.starts_with("assets/") && (name.ends_with(".js") || name.ends_with(".css"))
         });
-        let digest = original.and_then(|template| template.digest);
+        let digest = original
+            .filter(|_| replacement.is_none())
+            .and_then(|template| template.digest);
         let hash = if (data.len() >= 64 * 1024 && name != "index.html" || version.is_some())
             && let Some(digest) = digest
         {

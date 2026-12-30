@@ -1,5 +1,139 @@
 # LivePage preview performance
 
+## Preview resources and edit timing
+
+**Fresh Chrome still misses 100 ms.** With Field Notes and 1,000
+workspaces, launch to verified text took **354.07 ms p95**. With the
+app already mounted, the batch and first read took **82.94 ms p95**.
+On the supplied Vite apps the largest gains were in the slowest network
+loads and WebGL edits. Matched startup p95 fell 60% and visible edit
+p95 fell 49%.
+
+Arrows in this section compare `2a79915` with this revision. We used
+one Miaoda pod for Field Notes and a second for the supplied projects.
+Each pod had four CPUs, 8 GiB, Node 24.23.0 and Chrome Headless Shell
+158.0.8127.18. Counts are per binary. Both binaries used the same
+prepared inputs with a fresh process, store and Chrome profile per
+launch. Times exclude installation and cache creation. Memory includes
+Chrome, the driver and the service. Total memory includes filesystem
+cache. Samples every 25 ms and at phase boundaries can miss short peaks.
+
+### Field Notes with 1,000 workspaces
+
+| Operation | Samples | p50 ms | p95 ms |
+| --- | ---: | ---: | ---: |
+| Listening | 40 | 25.70 → 25.94 | 32.35 → 33.28 |
+| 1,000 URLs | 40 | 88.59 → 90.14 | 113.51 → 124.47 |
+| Fresh process to verified text | 40 | 314.81 → 316.01 | 354.00 → 354.07 |
+| First read after readiness | 40 | 2.97 → 3.10 | 3.72 → 4.26 |
+| Prewarmed batch to verified text | 20 | 72.81 → 72.44 | 157.20 → 82.94 |
+| Rapid replacement | 200 | 45.24 → 59.38 | 70.48 → 88.76 |
+| Rapid live read | 20,000 | 0.66 → 0.65 | 1.63 → 1.40 |
+| Rapid PNG crop | 200 | 21.79 → 19.92 | 39.41 → 39.53 |
+| Rapid FULL save | 200 | 1.65 → 1.67 | 3.67 → 3.21 |
+| Rapid save through verified text | 200 | 3.67 → 3.92 | 6.79 → 6.84 |
+| Paused replacement | 40 | 4.38 → 4.61 | 10.24 → 18.14 |
+| Paused live read | 4,000 | 0.70 → 0.74 | 1.40 → 1.33 |
+| Paused PNG crop | 40 | 20.18 → 19.18 | 35.92 → 36.88 |
+| Paused FULL save | 40 | 1.73 → 1.71 | 3.70 → 2.91 |
+| Paused save through verified text | 40 | 3.61 → 4.07 | 5.41 → 6.15 |
+
+| Workload | Mean CPU ms | Peak anonymous MiB | Peak total MiB |
+| --- | ---: | ---: | ---: |
+| Fresh launch | 714.19 → 720.79 | 541.51 → 539.07 | 2,763.23 → 2,762.96 |
+| Prewarmed launch including preparation | 675.49 → 666.51 | 528.18 → 526.91 | 2,755.64 → 2,753.70 |
+| Rapid cycle | 437.37 → 439.22 | 763.07 → 722.90 | 3,004.09 → 2,959.22 |
+| Paused cycle | 484.13 → 492.10 | 605.66 → 598.75 | 2,831.22 → 2,824.07 |
+
+**Why warmup took about 211 ms.** Ten extra launches per binary measured
+median Chrome launch at 51.27 → 49.17 ms, context creation at
+28.16 → 26.06 ms and outer document setup at
+16.20 → 14.81 ms. The next call took 224.81 → 227.78 ms.
+It waits for the app to mount and checks for a paint opportunity.
+These stages overlap service setup and workspace admission.
+
+In ten separate Chrome traces, the last local response arrived at
+11.0 ms from iframe navigation. Chrome processed 1,217,187 bytes of
+JavaScript. DOMContentLoaded ended at 71.0 ms, the heading appeared
+in the DOM at 130.5 ms and the warmup check returned at 226.5 ms.
+Median renderer time included 102.5 ms of script execution and
+69.0 ms of layout. These counters can overlap. The fastest complete
+cold launch took 282.48 ms. The prewarmed request excludes a one-second
+wait after listening. Including preparation its p95 was 1,115.54 ms.
+Two baseline batches alone took 150 and 193 ms. The prewarmed
+medians differed by less than 1 ms, so the p95 change is sensitive
+to those two samples.
+
+**Tradeoffs.** With 999 workspaces open, each cycle replaces one
+workspace, reads the page 100 times, captures a PNG crop and saves
+a text edit with SQLite FULL sync. The paused run waits one second
+after closing a workspace. One spare page instead of two saved 40 MiB
+of peak anonymous memory during rapid cycles. Replacement p95 rose
+18.28 ms. The first immediate replacement in each run still took
+197.32 and 188.28 ms. CPU rose 0.4% during rapid cycles and 1.6% after
+pauses. Edit and crop p95 also rose slightly on this control.
+
+A saved text change gives the next read up to 2 ms to join the same
+Chrome call.
+The writer does not wait. Without a matching read the browser still
+receives the edit. Readiness refers to the current revision. Reads skip
+unused diagnostics and page lists. Every check still queries the DOM.
+
+### Supplied React/Vite projects
+
+We opened 1,000 distinct workspaces for each of the 20 supplied Vite
+apps. Each app ran twice per binary, in opposite order. The table uses
+matched successful operations. On the old binary, one `web01` run showed
+text only on the later check. The new binary showed text on **40/40**
+launches with **521.74 ms p95** across all 40. The slowest took 544.24 ms.
+None of these fresh starts met 100 ms.
+
+| Operation | Samples | p50 ms | p95 ms |
+| --- | ---: | ---: | ---: |
+| Fresh launch to visible text | 39 | 268.16 → 247.03 | 1,364.44 → 539.91 |
+| Viewport PNG | 40 | 92.53 → 79.48 | 228.63 → 146.08 |
+| FULL save | 34 | 3.40 → 3.62 | 5.54 → 4.88 |
+| Save through visible marker | 34 | 6.97 → 7.71 | 171.50 → 86.99 |
+
+| Workload | Mean CPU ms | Peak anonymous MiB | Peak total MiB |
+| --- | ---: | ---: | ---: |
+| Vite launch | 597.06 → 584.68 | 726.08 → 696.81 | 6,334.71 → 6,305.70 |
+| Viewport PNG | 104.30 → 104.89 | 617.62 → 620.80 | 6,249.36 → 6,256.14 |
+| Save through visible marker | 54.10 → 33.35 | 626.10 → 622.43 | 6,259.31 → 6,267.39 |
+
+- **Network.** The initial cached Vite response defers the standard swap
+  font catalog and narrowly matched Google Fonts styles. A sole leading
+  import becomes a link before the local rules. The change affects only the
+  first preview response. The cache, source and exports stay intact.
+  In a separate `web03` trace, local requests finished at 17 → 20 ms. The old CSS request
+  finished at 395 ms. With the font still pending, DOMContentLoaded
+  finished at 132 ms instead of 431 ms. Neither observation alone
+  confirmed visible text. Live network variation was large. In an earlier
+  pass the baseline launch p95 reached 8.19 s.
+- **Edits.** Both versions saved and displayed 34/34 markers in JSX or
+  TSX. Three projects lacked a suitable literal. The new build finished
+  all 34 within 96 ms. The two Three.js edits took 171.50 and 189.56 ms
+  before, 86.99 and 95.41 ms after. Mean edit CPU fell 38%. The median
+  edit took 0.74 ms longer. These are text edits. This run did not time
+  dependency or component logic changes.
+- **Screenshots.** All 80 PNG requests succeeded. Chrome now skips
+  an explicit clip for an exact viewport and allows 16 ms for pending
+  fonts. The capture flags a pending stylesheet even before Chrome
+  registers its fonts. The flag appeared on 18 → 21 images out of 40.
+  The image can show fallback text. 27/40 new captures finished within
+  100 ms. The slowest took 415.79 ms on `freestyle02`.
+- **Expo Web.** We separately revisited `expo-web07` with a 15 s limit.
+  The static export showed text at 2.82 and 12.41 s before, 2.53 and
+  12.44 s after. Another trace finished local responses at 42 ms.
+  The last of three external font requests finished at 11,006 ms and
+  text appeared at 11,206 ms. The static server leaves this app intact.
+  This was one export, outside the pool. We did not rerun the other
+  19 unchanged static exports.
+
+[Field Notes samples](bench/sandbox/preview-control.jsonl) ·
+[Project samples](bench/sandbox/preview-projects.jsonl) ·
+[Method](bench/sandbox/README.md#preview-resources-and-edit-timing)
+
 ## Chrome warmup and 40 real Miaoda projects
 
 **Fresh startup still missed 100 ms.** With Field Notes and 1,000 workspaces,

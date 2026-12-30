@@ -43,7 +43,6 @@ impl Reservations {
             .replace(at)
             .map(|last| at.saturating_duration_since(last))
         {
-            Some(gap) if gap < Duration::from_millis(600) => 2,
             Some(gap) if gap >= Duration::from_secs(1) => 0,
             _ => 1,
         }
@@ -57,7 +56,7 @@ fn speculate_only_after_a_workspace_is_replaced() {
     let now = std::time::Instant::now();
     assert_eq!(next.spare_count(None), 0);
     assert_eq!(next.spare_count(Some(now)), 1);
-    assert_eq!(next.spare_count(Some(now + Duration::from_millis(100))), 2);
+    assert_eq!(next.spare_count(Some(now + Duration::from_millis(100))), 1);
     assert_eq!(next.spare_count(Some(now + Duration::from_secs(1))), 1);
     assert_eq!(next.spare_count(Some(now + Duration::from_secs(2))), 0);
 }
@@ -517,13 +516,24 @@ pub fn pool(template: Project, start: Start) -> Result<()> {
         .frame
         .as_ref()
         .ok_or_else(|| anyhow!("missing cached page"))?;
+    let mut overrides = frame
+        .site
+        .as_deref()
+        .filter(|_| frame.vite)
+        .map(fonts::preview)
+        .unwrap_or_default();
+    // Never issue immutable links for rewritten CSS under the original key.
     let index = template
         .cache_digest
+        .filter(|_| overrides.is_empty())
         .as_ref()
         .and_then(|digest| downloads::version_modules(frame.site.as_deref()?, digest));
     let digest = index.as_ref().and(template.cache_digest.as_ref());
+    if let Some(html) = index {
+        overrides.insert("index.html".into(), html);
+    }
     let payload = Arc::new(Template {
-        index,
+        preview: overrides,
         digest: template.cache_digest,
         document: initial_document(frame, digest)
             .unwrap_or_else(|| Bytes::from_static(HTML.as_bytes())),

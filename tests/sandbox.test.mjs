@@ -48,7 +48,9 @@ test('one prewarmed inspector reads live DOM, applies edits and isolates workspa
   await delay(600);
   assert.equal((await rpc(a,'preview',query)).text,'live');
   await rpc(a,'editor/draft',{base:0,changes:{'main.ts':"export default el=>{el.innerHTML='<h1>Changed</h1>'}"}});
+  assert.equal((await rpc(a,'preview',{})).inspectorReady,undefined);
   const changed=await rpc(a,'preview',query);
+  assert.equal((await rpc(a,'preview',{})).inspectorReady,true);
   assert.equal(changed.text,'Changed');
   assert.equal(changed.revision,1);
   assert.equal((await rpc(b,'preview',query)).text,'clean');

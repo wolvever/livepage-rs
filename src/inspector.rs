@@ -103,17 +103,17 @@ enum Work {
 // Only the owner's close should schedule another template in a busy pool.
 struct Slot {
     owner: Option<String>,
-    ready: bool,
+    ready: Option<u64>,
 }
 static SLOT: Mutex<Slot> = Mutex::new(Slot {
     owner: None,
-    ready: false,
+    ready: None,
 });
 static WORKER: OnceLock<Option<mpsc::SyncSender<Option<Job>>>> = OnceLock::new();
 
-pub fn ready(id: &str) -> bool {
+pub fn ready(id: &str, revision: u64) -> bool {
     SLOT.lock()
-        .is_ok_and(|s| s.ready && s.owner.as_deref() == Some(id))
+        .is_ok_and(|s| s.ready == Some(revision) && s.owner.as_deref() == Some(id))
 }
 
 pub fn enabled() -> bool {
@@ -147,7 +147,7 @@ pub fn prime_pool(load: impl FnOnce() -> Option<Page>, standby: Vec<Page>) {
         .is_ok()
     {
         slot.owner = Some(id);
-        slot.ready = false;
+        slot.ready = None;
     }
 }
 
@@ -157,7 +157,7 @@ pub fn prime_pool(load: impl FnOnce() -> Option<Page>, standby: Vec<Page>) {
 pub fn refresh(page: Page) {
     let Some(Some(tx)) = WORKER.get() else { return };
     if let Ok(mut slot) = SLOT.try_lock()
-        && slot.ready
+        && slot.ready.is_some()
         && slot.owner.as_deref() == Some(&page.id)
         && tx
             .try_send(Some(Job {
@@ -166,7 +166,7 @@ pub fn refresh(page: Page) {
             }))
             .is_ok()
     {
-        slot.ready = false;
+        slot.ready = None;
     }
 }
 
@@ -175,7 +175,7 @@ pub fn closed(id: &str) -> bool {
         && slot.owner.as_deref() == Some(id)
     {
         slot.owner = None;
-        slot.ready = false;
+        slot.ready = None;
         return true;
     }
     false
@@ -191,7 +191,7 @@ pub fn release() {
 
 fn retire(browser: &mut Option<Tab>) {
     if let Ok(mut slot) = SLOT.lock() {
-        slot.ready = false;
+        slot.ready = None;
     }
     if !enabled()
         || crate::limits::pressure()
@@ -216,6 +216,7 @@ fn worker() -> Option<&'static mpsc::SyncSender<Option<Job>>> {
                     None
                 };
                 let mut last_job = Instant::now();
+                let mut queued = None;
                 loop {
                     let current = browser.as_ref().and_then(|b| b.active.page.as_ref());
                     if current.is_some_and(|page| *page.closed.borrow()) {
@@ -231,11 +232,12 @@ fn worker() -> Option<&'static mpsc::SyncSender<Option<Job>>> {
                         Duration::from_secs(15)
                     };
                     let trimming = browser.as_ref().is_some_and(|tab| !tab.spares.is_empty());
-                    let job = match rx.recv_timeout(if trimming {
+                    let idle = if trimming {
                         Duration::from_secs(1)
                     } else {
                         timeout.saturating_sub(last_job.elapsed())
-                    }) {
+                    };
+                    let mut job = match queued.take().map_or_else(|| rx.recv_timeout(idle), Ok) {
                         Ok(Some(job)) => job,
                         Ok(None) => {
                             if crate::limits::pressure() {
@@ -252,7 +254,7 @@ fn worker() -> Option<&'static mpsc::SyncSender<Option<Job>>> {
                                 if (0..tab.spares.len()).rev().any(|i| tab.discard(i).is_err()) {
                                     browser = None;
                                     if let Ok(mut slot) = SLOT.lock() {
-                                        slot.ready = false;
+                                        slot.ready = None;
                                     }
                                 }
                                 continue;
@@ -276,6 +278,25 @@ fn worker() -> Option<&'static mpsc::SyncSender<Option<Job>>> {
                             continue;
                         }
                     };
+                    // A check often follows a FULL save immediately. Apply the
+                    // patch with that check in one browser turn. Preserve FIFO
+                    // order for other owners, revisions and wakeups.
+                    if matches!(job.work, Work::Refresh)
+                        && let Ok(next) = rx.recv_timeout(Duration::from_millis(2))
+                    {
+                        match next {
+                            Some(check)
+                                if job.page.id == check.page.id
+                                    && Arc::ptr_eq(&job.page.frame, &check.page.frame)
+                                    && matches!(&check.work, Work::Check(q, tx)
+                                    if !tx.is_closed() && q.get("steps").is_none()
+                                    && q["reload"] != true && q["screenshot"] != true) =>
+                            {
+                                job = check;
+                            }
+                            other => queued = Some(other),
+                        }
+                    }
                     let Job { page, work } = job;
                     let refresh = matches!(work, Work::Refresh);
                     let (query, reply, standby) = match work {
@@ -310,7 +331,7 @@ fn worker() -> Option<&'static mpsc::SyncSender<Option<Job>>> {
                             }
                             slot.owner = Some(page.id.clone());
                         }
-                        slot.ready = false;
+                        slot.ready = None;
                     }
                     let result = (|| {
                         ensure!(
@@ -340,7 +361,7 @@ fn worker() -> Option<&'static mpsc::SyncSender<Option<Job>>> {
                         && let Ok(mut slot) = SLOT.lock()
                         && slot.owner.as_deref() == Some(&page.id)
                     {
-                        slot.ready = !*page.closed.borrow();
+                        slot.ready = (!*page.closed.borrow()).then_some(page.frame.revision);
                     }
                     last_job = Instant::now();
                     if let Some(reply) = reply {
@@ -662,6 +683,16 @@ impl Tab {
                 data.pop() == Some(0),
                 "browser closed or response too large"
             );
+            // DevTools emits several events per resource. Only response
+            // status and DOM readiness are consumed. Unknown layouts still
+            // take the JSON path so no command reply can be lost.
+            if let Some(event) = data.strip_prefix(br#"{"method":""#)
+                && (event.starts_with(b"Network.") || event.starts_with(b"Page."))
+                && !event.starts_with(br#"Network.responseReceived""#)
+                && !event.starts_with(br#"Page.domContentEventFired""#)
+            {
+                continue;
+            }
             let mut msg: Value = serde_json::from_slice(&data)?;
             if msg["id"]
                 .as_u64()
@@ -806,6 +837,9 @@ impl Tab {
             if old.frame.entry == page.frame.entry
                 && (old.frame.site.is_none() && page.frame.site.is_none()
                     || old.frame.vite
+                        // Apply the change and inspect it in one browser call.
+                        // A gap may have changed imports or styles as well.
+                        && old.frame.revision.checked_add(1) == Some(page.frame.revision)
                         && old.frame.dev_port.is_none()
                         && page
                             .frame
@@ -921,11 +955,18 @@ impl Tab {
         };
         let beyond = !within("x", width, self.active.viewport[0])
             || !within("y", height, self.active.viewport[1]);
-        let mut image = self.call(
-            "Page.captureScreenshot",
-            json!({"format":"png","clip":clip,"captureBeyondViewport":beyond,
-                   "optimizeForSpeed":width * height <= 1_000_000.}),
-        )?;
+        // A full viewport needs no clip override. Leave fractional crops and
+        // taller documents on the explicit bounds path.
+        let full = clip["x"].as_f64() == Some(0.)
+            && clip["y"].as_f64() == Some(0.)
+            && clip["width"].as_f64() == Some(f64::from(self.active.viewport[0]))
+            && clip["height"].as_f64() == Some(f64::from(self.active.viewport[1]));
+        let mut params = json!({"format":"png","captureBeyondViewport":beyond,
+                                "optimizeForSpeed":width * height <= 1_000_000.});
+        if !full {
+            params["clip"] = clip;
+        }
+        let mut image = self.call("Page.captureScreenshot", params)?;
         ensure!(image["data"].is_string(), "missing screenshot");
         result["png"] = image["data"].take();
         Ok(())

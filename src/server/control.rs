@@ -245,7 +245,12 @@ async fn preview_open(app: Shared, input: Value, q: Preview) -> Response {
         } else {
             Duration::ZERO
         };
-        let summary = app.preview(receipt).await;
+        let fields = if inspect {
+            PreviewFields::Inspection
+        } else {
+            PreviewFields::Status
+        };
+        let summary = app.preview(receipt, fields).await;
         if let Some(base) = base
             && summary["revision"] != base
         {

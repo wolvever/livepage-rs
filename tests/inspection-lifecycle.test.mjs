@@ -156,3 +156,30 @@ test('a pending web font does not block a fresh screenshot or the next action',a
   assert.equal(Buffer.from(shot.png,'base64').subarray(1,4).toString(),'PNG');
   assert.equal((await rpc(w,'preview',advance)).text,'Changed');
 });
+
+test('screenshots distinguish pending font styles from a completed swap',async t=>{
+  const {workspace:w}=await service(t,`
+    const sheet=document.createElement('link');
+    sheet.rel='stylesheet';
+    sheet.media='print';
+    sheet.dataset.lpFont='';
+    document.head.append(sheet);
+    root.querySelector('button').onclick=()=>sheet.media='all';
+  `);
+  const shot={sandbox:true,selector:'h1',screenshot:true};
+  assert.equal((await rpc(w,'preview',shot)).fontsPending,true);
+  assert(!(await rpc(w,'preview',{...shot,steps:[{click:'button'}]})).fontsPending);
+});
+
+test('a resized viewport and an element crop keep their exact pixel sizes',async t=>{
+  const {workspace:w}=await service(t,`
+    root.querySelector('h1').style.cssText='margin:0;width:144px;height:48px';
+  `);
+  const size=async selector=>{
+    const shot=await rpc(w,'preview',{sandbox:true,viewport:[720,480],screenshot:true,selector});
+    const png=Buffer.from(shot.png,'base64');
+    return [png.readUInt32BE(16),png.readUInt32BE(20)];
+  };
+  assert.deepEqual(await size(),[720,480]);
+  assert.deepEqual(await size('h1'),[144,48]);
+});

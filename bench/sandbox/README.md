@@ -297,3 +297,34 @@ and the visible marker on that revision, with a 2,400 ms expectation wait.
 Skip edits without a candidate or after a failed capture. A text match
 in source can refer to another instance, so report unverified saves
 separately. Never include app text, source paths or screenshots in samples.
+
+### Preview resources and edit timing
+
+[Field Notes measurements](preview-control.jsonl) follow the warmup
+procedure above. Use commit `2a79915` for `before`. Use the same cache
+file on both versions. We ran the two cold, rapid and paused passes in
+opposite order. Use the four workloads above without the extra
+`follow` cycles. Each profile row records a separate fresh Chrome run.
+For the navigation trace, enable CDP Performance and Page events before
+opening the sandbox preview. Add a mutation observer at document start
+to record the first appearance of the expected heading. Read
+`Performance.getMetrics` after `livepageCheck(null)`. Script and layout
+durations are cumulative renderer counters. They can overlap.
+
+[Project measurements](preview-projects.jsonl) use the same private
+project list. Select the 20 Vite apps and the previously blank
+`expo-web07` export. Run both binaries for each app and reverse their
+order on the second pass. Check unique workspace IDs as well as URLs.
+The text check must return the sandbox session and the expected current
+and saved revisions. Prefer a JSX literal with just one match among
+visible candidates, then headings, standalone lines and longer text.
+For Expo Web use a 1280 × 720 viewport and keep checking for visible
+body text for up to 15 seconds. The static export has no workspace pool.
+Do not compare that longer wait to the earlier pass rate.
+
+Use `kind=project` for the paired comparisons. The `resource` rows use
+direct CDP in separate processes. They sample the iframe at the end
+of the warmup check, before any retries for visible text. Each network
+entry gives the initiator and response end relative to navigation.
+The `export-trace` row records the Expo export and adds the request
+start before each response end. These traces exclude network addresses.
