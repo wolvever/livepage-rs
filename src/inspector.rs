@@ -89,10 +89,14 @@ pub struct Page {
 }
 
 struct Job {
-    standby: Vec<Page>,
     page: Page,
-    query: Value,
-    reply: Option<tokio::sync::oneshot::Sender<Result<Value>>>,
+    work: Work,
+}
+
+enum Work {
+    Prime(Vec<Page>),
+    Refresh,
+    Check(Value, tokio::sync::oneshot::Sender<Result<Value>>),
 }
 
 // Keep ownership through startup, inspections and idle context eviction.
@@ -137,14 +141,31 @@ pub fn prime_pool(load: impl FnOnce() -> Option<Page>, standby: Vec<Page>) {
     let id = page.id.clone();
     if tx
         .try_send(Some(Job {
-            standby,
             page,
-            query: Value::Null,
-            reply: None,
+            work: Work::Prime(standby),
         }))
         .is_ok()
     {
         slot.owner = Some(id);
+        slot.ready = false;
+    }
+}
+
+// A save can overlap the agent's next round trip. Never start Chrome,
+// take ownership, or block a writer to do this. A missed update follows
+// the normal inspection path.
+pub fn refresh(page: Page) {
+    let Some(Some(tx)) = WORKER.get() else { return };
+    if let Ok(mut slot) = SLOT.try_lock()
+        && slot.ready
+        && slot.owner.as_deref() == Some(&page.id)
+        && tx
+            .try_send(Some(Job {
+                page,
+                work: Work::Refresh,
+            }))
+            .is_ok()
+    {
         slot.ready = false;
     }
 }
@@ -255,12 +276,13 @@ fn worker() -> Option<&'static mpsc::SyncSender<Option<Job>>> {
                             continue;
                         }
                     };
-                    let Job {
-                        page,
-                        query,
-                        reply,
-                        standby,
-                    } = job;
+                    let Job { page, work } = job;
+                    let refresh = matches!(work, Work::Refresh);
+                    let (query, reply, standby) = match work {
+                        Work::Check(query, tx) => (query, Some(tx), Vec::new()),
+                        Work::Prime(pages) => (Value::Null, None, pages),
+                        Work::Refresh => (Value::Null, None, Vec::new()),
+                    };
                     if reply.as_ref().is_some_and(|tx| tx.is_closed()) {
                         continue;
                     }
@@ -295,6 +317,12 @@ fn worker() -> Option<&'static mpsc::SyncSender<Option<Job>>> {
                             !crate::limits::pressure(),
                             "browser paused under memory pressure"
                         );
+                        if refresh {
+                            if let Some(tab) = browser.as_mut() {
+                                tab.refresh(page)?;
+                            }
+                            return Ok(Value::Null);
+                        }
                         if browser.is_none() {
                             browser = Some(Tab::open(&exe)?)
                         }
@@ -346,10 +374,8 @@ pub async fn inspect(page: Page, query: Value) -> Result<Value> {
         worker().context("install Chrome or Chromium Headless Shell for sandbox inspection")?;
     let (send, recv) = tokio::sync::oneshot::channel();
     tx.try_send(Some(Job {
-        standby: Vec::new(),
         page,
-        query,
-        reply: Some(send),
+        work: Work::Check(query, send),
     }))
     .map_err(|_| anyhow::anyhow!("browser busy"))?;
     tokio::time::timeout(Duration::from_secs(35), recv)
@@ -672,6 +698,37 @@ impl Tab {
         result
     }
 
+    // Push only a contiguous text change into an already inspected Vite
+    // page. A skipped revision may need new imports or a full reload.
+    fn refresh(&mut self, page: Page) -> Result<()> {
+        let Some(old) = self.active.page.as_ref() else {
+            return Ok(());
+        };
+        if !self.active.inspected
+            || old.id != page.id
+            || !old.frame.vite
+            || old.frame.dev_port.is_some()
+            || old.frame.revision.checked_add(1) != Some(page.frame.revision)
+            || old.frame.entry != page.frame.entry
+            || !Arc::ptr_eq(&old.frame.vendor, &page.frame.vendor)
+        {
+            return Ok(());
+        }
+        let patch = crate::server::update(&page.frame.entry, &page.frame, Some(&old.frame), None);
+        let mut timing = crate::profile::Startup::start();
+        let expr = format!("globalThis.livepageCheck(null,{patch})");
+        self.active.errors.clear();
+        let msg = self.call(
+            "Runtime.evaluate",
+            json!({"expression":expr,"awaitPromise":true,"returnByValue":true}),
+        )?;
+        timing.mark("chrome-refresh");
+        if msg["result"]["value"]["revision"] == page.frame.revision {
+            self.active.page = Some(page);
+        }
+        Ok(())
+    }
+
     fn inspect(&mut self, page: Page, query: &Value, standby: Vec<Page>) -> Result<Value> {
         let mut timing = crate::profile::Startup::start();
         if let Some(i) = self.spares.iter().position(|t| t.owns(&page)) {
@@ -758,6 +815,9 @@ impl Tab {
                     eprintln!("browser standby: {e}");
                 }
             }
+        }
+        if query.is_null() {
+            timing.mark("chrome-standby");
         }
         let expr = format!("globalThis.livepageCheck({query}{patch})");
         let mut msg = self.call(

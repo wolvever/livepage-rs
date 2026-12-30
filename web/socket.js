@@ -484,6 +484,7 @@ async function checkPage(q,patch){
   await initialReceipt;
   if(patch)await display(patch);
   if(q==null){
+    if(patch)return {revision:mounted};
     // Module evaluation can finish before React or Vue commits its first
     // render. Only a speculative mount waits for the next paint opportunity.
     // Bound the wait for empty apps and throttled animation frames.

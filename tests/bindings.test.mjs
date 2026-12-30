@@ -53,3 +53,24 @@ test('Vue bindings reuse a loaded project compiler only at the pinned version',a
   assert.match(load().code,/livepage:vue/);
   assert.equal(parsed,2);
 });
+
+test('large Vite previews separate static dependencies and leave lazy imports alone',async()=>{
+  const {bindings}=await import('../scripts/bindings.mjs');
+  const files={'index.html':'<div id="root"></div>'};
+  for(let n=0;n<16;n++)files['src/components/ui/Control'+n+'.tsx']='export default ()=>null';
+  const project=id=>({version:id==='vite/package.json'?'8.3.8':'18.3.1'});
+  const hooks=bindings(resolve(),files,project);
+  const groups=hooks.config({}).build.rolldownOptions.output.codeSplitting.groups;
+  const entry='/app/index.html', math='/app/node_modules/katex/dist/katex.mjs';
+  const markdown='/app/node_modules/streamdown/index.js',lazy='/app/node_modules/@sentry/react/index.js';
+  hooks.buildEnd.call({meta:{rolldownVersion:'1.2.19'},getModuleIds:()=>[entry,markdown,math,lazy],
+    getModuleInfo:id=>({importedIds:id===entry?[markdown]:id===markdown?[math]:[]})});
+  const group=id=>groups.find(g=>g.test(id))?.name;
+  assert.equal(group(entry),'lp-start');
+  assert.ok(group(math)&&group(markdown));
+  assert.notEqual(group(math),group(markdown));
+  assert.notEqual(group(entry),group(markdown));
+  assert.equal(group(lazy),undefined);
+  const custom=bindings(resolve(),files,project);
+  assert.equal(custom.config({build:{rollupOptions:{output:{}}}}).build.rolldownOptions,undefined);
+});

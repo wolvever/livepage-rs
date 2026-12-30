@@ -620,3 +620,16 @@ test('batch admission is bounded, atomic and returns independent workspaces',asy
   assert.equal((await request(pool,'DELETE workspaces/'+a.id)).status,204);
   assert.equal((await rpc(pool,'workspaces',{count:1})).length,1);
 });
+
+test('a large batch returns capacity one workspace at a time',async t=>{
+  const {start}=await fixture(t);
+  const pool=await start('pool',{LIVEPAGE_BROWSER_WARM:'0',LIVEPAGE_MAX_WORKSPACES:'64'});
+  const all=await rpc(pool,'workspaces',{count:64});
+  assert.equal(new Set(all.map(w=>w.url)).size,64);
+  assert.equal((await request(pool,'DELETE workspaces/'+all[30].id)).status,204);
+  assert.equal((await request(pool,'workspaces',{count:2})).status,503);
+  const replacement=await rpc(pool,'workspaces',{});
+  assert(!all.some(w=>w.id===replacement.id));
+  assert.equal((await request(pool,'workspaces',{})).status,503);
+  assert.equal((await rpc(all[63],'preview',{})).revision,0);
+});

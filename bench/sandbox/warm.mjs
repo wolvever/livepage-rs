@@ -89,10 +89,12 @@ try{
     }));
     log('capture',n,await measure(()=>inspect(label,0,true)));
     const {source,text}=edit(original,'text',n);
-    log('edit',n,await measure(async()=>{
+    log('edit',n,await measure(async start=>{
       const result=await rpc(w,'editor/draft',{base:0,changes:{[file]:source}});
+      const ackMs=elapsed(start);
       assert.equal(result.savedRevision,1);
       await inspect(text,1);
+      return {ackMs};
     }));
   }
 }finally{

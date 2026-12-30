@@ -89,7 +89,46 @@ verifying the new text and saved revision. Every round keeps 999 other
 workspaces open. Include preparation in CPU totals. Memory samples include
 the entire sandbox, including Chrome, the driver and filesystem cache.
 
-For [the new results](burst.jsonl), use the same harness for both versions.
+### Cold startup and durable edit comparison
+
+For [the startup samples](startup.jsonl), build one fresh Vite cache per
+revision from the same app and lockfile. Run each binary with its matching
+scripts and cache. Use the same Chrome Headless Shell in every run. Use
+`BATCH=1 LIVEPAGE_BROWSER=auto` for both versions and set the descriptor
+limit as above. Use the launch loop above for each set of 20 fresh starts.
+Use these two commands for replacement cycles.
+
+```sh
+export BATCH=1 LIVEPAGE_BROWSER=auto
+GAP_MS=0 SAMPLES=100 node bench/sandbox/warm.mjs fixture.mjs app ./livepage preview.lp > burst.jsonl
+GAP_MS=1000 SAMPLES=10 node bench/sandbox/warm.mjs fixture.mjs app ./livepage preview.lp > warm.jsonl
+```
+
+Run the first pair with the baseline first. Reverse the order of the
+binaries and workloads for the second pair. Use a different output directory
+for each run. Pool observations from both runs for nearest-rank p95.
+`edit.ackMs` stops at the save response. Subtract it from the same row's
+`ms` to measure the remaining live check. The two can overlap browser work.
+Compute cold time from `startup.ms + initial.ms` for each launch.
+
+Repeat 10 launches per version with `LIVEPAGE_PROFILE=1` and record stderr
+separately. The revised worker prints `chrome-standby` before the first
+`chrome-inspect`. Add these two durations per launch for `chrome-warm`,
+comparable to the previous worker's first `chrome-inspect`. The second
+`chrome-inspect` is `chrome-check`. Server timings have different clocks
+from the client phases and can overlap.
+
+To isolate the first save, launch 20 new processes per version with
+`BATCH=1 GAP_MS=0 SAMPLES=1 LIVEPAGE_PROFILE=1 LIVEPAGE_BROWSER=auto`.
+Use two runs of ten in opposite order. Each `first-save` row contains
+the single edit and its `edit-render` time from stderr as `renderMs`.
+For the separate one-worker control set `LIVEPAGE_WORKERS=1` on the
+revised binary with profiling off. Repeat the 20-launch loop for
+`onecore`, then use `SAMPLES=4 GAP_MS=0` for `onehandoff`.
+
+### Earlier browser controls
+
+For [the browser comparison](burst.jsonl), use the same harness for both versions.
 `BATCH=1` sends one request for 1,000 distinct IDs and URLs. The default
 sends 1,000 requests with up to 16 in flight. `GAP_MS=0` issues the next
 request immediately after DELETE returns. The first replacement follows

@@ -35,8 +35,11 @@ impl Page<'_> {
         if hits().is_some_and(|hits| hits.contains(key)) {
             return true;
         }
+        // Reuse the vectorized search across chunks on a cold binding hit.
+        let search = memchr::memmem::Finder::new(key.as_bytes());
         let found = self.site.iter().any(|(path, js)| {
-            (path.ends_with(".js") || path.ends_with(".mjs")) && js.contains(key)
+            (path.ends_with(".js") || path.ends_with(".mjs"))
+                && search.find(js.as_bytes()).is_some()
         });
         if found
             && let Some(mut hits) = hits()
@@ -130,6 +133,12 @@ pub fn active(site: &Site) -> bool {
         && site
             .get("index.html")
             .is_some_and(|html| html.contains(TAG))
+}
+
+pub fn text_update(site: &Site) -> bool {
+    site.get(SCRIPT)
+        .is_some_and(|script| script.starts_with("globalThis.__lpValues="))
+        && active(site)
 }
 
 pub(super) fn eligible(site: &Site, name: &str, old: &str) -> Option<()> {
