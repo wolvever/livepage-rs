@@ -1,6 +1,113 @@
 # LivePage preview performance
 
+## Linux cold startup, first check and edits after a pause
+
+**Cold startup missed 100 ms.** On the same Miaoda sandbox, launch to
+verified text improved from **386.89 to 339.58 ms p95**. The prewarmed
+service handled the full batch and first live check in **73.97 ms p95**.
+The two cold pairs measured 386.00 → 342.71 ms and 390.24 → 330.99 ms.
+Even the fastest new launch took 291.83 ms. The previous 409.73 ms was a
+different run of `4b0976c`. This comparison uses that same binary as the
+control.
+
+| Operation | Samples per version | Main `4b0976c` p95, ms | Revised p95, ms |
+| --- | ---: | ---: | ---: |
+| Process start to listening | 40 | 29.74 | 31.13 |
+| Process start to all 1,000 workspace URLs | 40 | 201.57 | 100.64 |
+| From listening to all 1,000 URLs | 40 | 174.55 | 73.36 |
+| Process start to first verified page with fresh Chrome | 40 | 386.89 | **339.58** |
+| First live check after readiness | 40 | 35.94 | **4.56** |
+| Prewarmed service, batch request through first verified page | 20 | 162.54 | **73.97** |
+| Replacement after one second of preparation | 40 | 10.79 | 7.46 |
+| Durable edit after that replacement | 40 | 6.84 | **5.09** |
+| Immediate replacement through visible text | 200 | 56.37 | 57.09 |
+| Live read during immediate replacements | 20,000 | 1.49 | 1.47 |
+| Separate PNG crop during immediate replacements | 200 | 34.80 | 38.23 |
+| Durable edit during immediate replacements | 200 | 6.24 | 6.90 |
+
+**Why the first check was slow.** In a separate Linux trace, the server
+accepted connection 1023. The next nonblocking `accept4` took 14.21 ms
+to return `EAGAIN`. The service could only read the pending request
+after that call. The descriptor table grew at a power-of-two boundary
+while other threads shared it. On Linux, `serve --pool` now duplicates
+one descriptor at a higher number and immediately closes it before
+starting workers. This reserves space for the listeners and connections
+without raising the file limit or holding additional ports. The same
+call took 0.017 ms in the revised trace.
+
+**Why cold launch still takes longer.** Ten separate profiled launches
+per version gave these server medians. Chrome starts while LivePage reads
+the compiled cache. Browser activity overlaps listener setup. The rows
+are not additive.
+
+| Stage | Main median, ms | Revised median, ms |
+| --- | ---: | ---: |
+| Cache read | 4.55 | 4.56 |
+| Cache decode | 15.00 | 14.53 |
+| Listener and workspace setup | 102.11 | 8.95 |
+| Publish all workspaces | 2.31 | 2.17 |
+| Chrome process launch | 45.09 | 43.77 |
+| Fresh browser context | 24.37 | 25.70 |
+| Outer document | 23.81 | 15.21 |
+| App warmup including overlapping spare setup | 244.21 | 210.56 |
+| Browser evaluation for the first check | 1.34 | 1.39 |
+
+The app warmup alone still exceeds 100 ms. The bundle cache avoids
+starting Vite. A new renderer still compiles and executes JavaScript,
+mounts React and computes layout. The control with a prewarmed service
+delays the batch by one second after listening. It measures the user
+request after that delay. Including preparation, its revised p95 was
+1,100.51 ms. Keep the service running from sandbox startup to use this
+path. The normal cold test uses no preparation delay.
+
+**Durable edits.** For an existing compiled text binding, the server
+now sends the key and literal value directly. The browser updates the
+framework binding without inserting a script. Computed expressions and
+reloads keep their scripts. SQLite still commits with FULL sync before
+acknowledgement. After a pause, the response took 3.04 → 2.73 ms p95
+and the remaining live check took 3.50 → 2.45 ms p95. The complete edit
+improved in both pairs. During rapid replacement, save response p95 rose
+from 3.55 to 4.02 ms and the remaining check fell from 2.80 to 2.46 ms.
+The slowest rapid edit took 46.83 ms. All 200 immediate replacements
+verified the new workspace in less than 89 ms.
+
+| Workload | Mean CPU ms, main → revised | Peak anonymous MiB | Peak total MiB |
+| --- | ---: | ---: | ---: |
+| Launch through first verified text | 958.33 → 976.49 | 563.66 → 564.18 | 2,814.02 → 2,814.34 |
+| Prewarmed control including startup and delay | 941.41 → 917.77 | 553.56 → 554.29 | 2,802.79 → 2,803.67 |
+| Immediate replacement cycle | 415.76 → 417.21 | 753.40 → 749.16 | 3,007.38 → 3,009.25 |
+| Cycle with a one-second gap | 446.72 → 447.66 | 590.87 → 591.39 | 2,836.10 → 2,836.51 |
+
+Cold launch used 1.9% more CPU time. Peak total memory changed by
+less than 2 MiB in each comparison. The timings do not show a reduction
+in the cost of rendering the app itself.
+
+**Method.** Real Miaoda development sandbox with four CPUs, 8 GiB,
+Node 24.23.0, Chrome Headless Shell 158.0.8127.18 and Field Notes on
+React 18.3.1, Vite 8.3.8 and Tailwind 3.4.19. Both binaries used the same
+6,681,682-byte cache. Each cold observation starts a new service, journal,
+Chrome process and profile with a warm OS file cache. A single request
+opens 1,000 independent origins. The driver polls readiness every 10 ms,
+then verifies the first workspace's visible text, positive bounds and
+saved revision. It does not open 1,000 browser tabs.
+
+Each replacement keeps 999 workspaces resident, closes the inspected
+workspace, waits zero or 1,000 ms, and requests a fresh workspace. It
+checks the page, repeats 100 reads, captures a PNG, saves a full TSX file
+with a text change and verifies the new text and saved revision.
+Replacement latency starts at the request. CPU includes preparation.
+Cgroup totals include Chrome, the driver and other sandbox activity.
+Total memory includes file cache. Sampling at phase boundaries and every
+25 ms can miss short peaks. For each operation we pooled the two runs
+in opposite order and took nearest-rank p95. We combined durations
+within each observation before computing percentiles.
+
+[Samples](bench/sandbox/admission.jsonl) and
+[reproduction steps](bench/sandbox/README.md#linux-admission-and-first-browser-check).
+
 ## Application warmup and durable edits with 1,000 workspaces
+
+Earlier comparison ending at `4b0976c`.
 
 **A fresh launch still misses 100 ms.** With the app cache available,
 the first verified page took **409.73 ms p95**. Even the fastest admission

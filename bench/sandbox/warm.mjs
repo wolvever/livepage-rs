@@ -17,6 +17,8 @@ const {file,label,selector,edit}=await import(pathToFileURL(resolve(fixture)));
 const original=readFileSync(join(app,file),'utf8');
 const rounds=Number(process.env.SAMPLES??20);
 const gap=Number(process.env.GAP_MS??1000);
+const prewarm=Number(process.env.PREWARM_MS??0);
+assert(Number.isSafeInteger(prewarm)&&prewarm>=0);
 const batch=process.env.BATCH==='1';
 const firstShot=process.env.FIRST_SHOT==='1';
 assert(Number.isSafeInteger(rounds)&&rounds>=0&&Number.isFinite(gap)&&gap>=0);
@@ -42,6 +44,9 @@ try{
     const [line]=await once(child.stdout,'data',{signal:AbortSignal.timeout(20000)});
     admin=JSON.parse(line);
     const listenMs=elapsed(start);
+    // Preserve the entire launch interval, even for a prewarmed control.
+    if(prewarm)await wait(prewarm);
+    const requestAtMs=elapsed(start);
     if(batch){
       const spaces=await rpc(admin,'workspaces',{count:1000});
       assert.equal(new Set(spaces.map(x=>x.id)).size,1000);
@@ -60,7 +65,7 @@ try{
       assert(now()-start<20000,'Chrome did not become ready');
       await wait(10);
     }
-    return {listenMs,poolMs,batch};
+    return {listenMs,poolMs,batch,...(prewarm?{requestAtMs}: {})};
   }));
   log('initial',0,await measure(()=>inspect(label,0)));
   for(let n=1;n<=rounds;n++){

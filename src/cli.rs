@@ -614,6 +614,10 @@ pub fn run(mut args: Vec<String>) -> Result<bool> {
                 "use --vite with --workspace, --pool or dev"
             );
             let path = root(&args)?;
+            #[cfg(target_os = "linux")]
+            if pool {
+                crate::limits::reserve_listeners();
+            }
             crate::limits::monitor();
             #[cfg(unix)]
             crate::inspector::warm();

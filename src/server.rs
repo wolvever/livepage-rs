@@ -714,6 +714,18 @@ pub(crate) fn update(
         {
             return json!({"revision":frame.revision,"site":entry,"unchanged":true}).to_string();
         }
+        // Send small compiled changes with their revision. A later GET can
+        // observe a newer save while the browser is still applying this one.
+        let binding = prev.is_some() && crate::prepared::binding::active(site);
+        let patch = site
+            .get(crate::prepared::binding::SCRIPT)
+            .filter(|code| binding && code.len() <= 128 * 1024);
+        if let Some(text) = patch.and_then(|code| crate::prepared::binding::literal(code)) {
+            return json!({"revision":frame.revision,"site":site_entry(entry,site),
+                "incomplete":frame.incomplete,"root":frame.root_route,"vite":frame.vite,
+                "binding":true,"text":text})
+            .to_string();
+        }
         let scripts = prev.and_then(|f| f.site.as_ref()).is_some_and(|old| {
             old.iter().chain(site.iter()).any(|(p, _)| {
                 (p.ends_with(".js") || p.ends_with(".mjs")) && old.get(p) != site.get(p)
@@ -736,12 +748,6 @@ pub(crate) fn update(
                 .iter()
                 .any(|tag| lower.contains(tag))
         });
-        // Send small compiled changes with their revision. A later GET can
-        // observe a newer save while the browser is still applying this one.
-        let binding = prev.is_some() && crate::prepared::binding::active(site);
-        let patch = site
-            .get(crate::prepared::binding::SCRIPT)
-            .filter(|code| binding && code.len() <= 128 * 1024);
         return json!({"revision":frame.revision,"incomplete":frame.incomplete,"site":entry,
             "root":frame.root_route,"hmr":frame.dev_port.is_some(),"vite":frame.vite,
             "scripts":scripts,"document":inline,"binding":binding,"patch":patch})
