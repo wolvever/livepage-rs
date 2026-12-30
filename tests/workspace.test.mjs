@@ -599,3 +599,24 @@ test('closing a workspace promptly ends pending preview reads',async t=>{
   const result=await Promise.race([pending,new Promise(r=>setTimeout(r,1000).unref())]);
   assert.deepEqual(result?.map(r=>r.status),[410,410]);
 });
+
+test('batch admission is bounded, atomic and returns independent workspaces',async t=>{
+  const {start}=await fixture(t);
+  const pool=await start('pool',{LIVEPAGE_BROWSER_WARM:'0',LIVEPAGE_MAX_WORKSPACES:'3'});
+  for(const body of [{count:0},{count:1025},{count:1,id:'named'},{count:2,editing:true},{count:2,files:[]}]){
+    assert.equal((await request(pool,'workspaces',body)).status,400);
+  }
+  const resident=await rpc(pool,'workspaces',{});
+  assert.equal((await request(pool,'workspaces',{count:3})).status,503);
+  const [a,b]=await rpc(pool,'workspaces',{count:2});
+  for(const key of ['id','url','token','agentToken','sourceToken','previewUrl']){
+    assert.equal(new Set([resident[key],a[key],b[key]]).size,3,key);
+  }
+  assert.equal((await request(pool,'workspaces',{})).status,503);
+  assert.equal((await request({...a,token:b.token},'preview',{})).ok,false);
+  const saved=await rpc(a,'editor/draft',{base:0,changes:{'main.ts':original.replace('template','edited')}});
+  assert.equal(saved.savedRevision,1);
+  assert.equal((await rpc(b,'preview',{})).savedRevision,0);
+  assert.equal((await request(pool,'DELETE workspaces/'+a.id)).status,204);
+  assert.equal((await rpc(pool,'workspaces',{count:1})).length,1);
+});

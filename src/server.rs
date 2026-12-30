@@ -219,8 +219,8 @@ impl App {
             eprintln!("shutdown: {err}");
         }
         #[cfg(unix)]
-        if self.template.is_none() {
-            crate::inspector::closed(&self.viewer);
+        if self.template.is_none() && crate::inspector::closed(&self.viewer) {
+            crate::inspector::release();
         }
     }
 

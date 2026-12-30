@@ -23,8 +23,19 @@ struct Reservation {
     app: Shared,
 }
 
+// Only the first reservation is assignable. Additional admissions must
+// not consume the next inspector owner's clean origin.
+#[derive(Default)]
+struct Reservations {
+    first: Option<Reservation>,
+    #[cfg(unix)]
+    standby: std::collections::VecDeque<Reservation>,
+    #[cfg(unix)]
+    previous_close: Option<std::time::Instant>,
+}
+
 struct Pool {
-    next: Mutex<Option<Reservation>>,
+    next: Mutex<Reservations>,
     db: Database,
     bearer: String,
     template: Project,
@@ -66,6 +77,7 @@ async fn create(
     let unavailable = StatusCode::SERVICE_UNAVAILABLE;
     #[derive(Deserialize, Default)]
     struct Create {
+        count: Option<usize>,
         id: Option<String>,
         files: Option<Vec<String>>,
         editing: Option<bool>,
@@ -75,6 +87,16 @@ async fn create(
     } else {
         serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?
     };
+    if let Some(count) = request.count {
+        if !(1..=1024).contains(&count)
+            || request.id.is_some()
+            || request.files.is_some()
+            || request.editing.is_some()
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        return pool.batch(count).await;
+    }
     let admission = Admission {
         _name: request.id.as_deref().map(|id| pool.claim(id)).transpose()?,
         slot: pool.acquire()?,
@@ -82,7 +104,7 @@ async fn create(
     // Materializing source is independent of starting a development server.
     let editing = request.editing.unwrap_or(false);
     if !editing && request.id.is_none() {
-        let spare = pool.next.lock().map_err(|_| unavailable)?.take();
+        let spare = pool.next.lock().map_err(|_| unavailable)?.first.take();
         if let Some(next) = spare {
             // This origin already has a listener. A cancelled checkout or
             // invalid path must close it without handing its state to a retry.
@@ -141,6 +163,7 @@ async fn create(
     )
     .map_err(|_| unavailable)?;
     let (admission, directory) = admission.expose(&app, request.files).await?;
+    app.prime();
     pool.serve(Arc::clone(&app), listener);
     pool.assign(Reservation { id, secret, app }, admission.slot, directory)
 }
@@ -225,14 +248,13 @@ impl Pool {
         permit: tokio::sync::OwnedSemaphorePermit,
         directory: Value,
     ) -> Result<Json<Value>, StatusCode> {
-        let Reservation { id, secret, app } = reservation;
-        let credentials = json!({"id":id,"directory":directory,"url":format!("http://{}/",app.host),"token":secret,"previewUrl":app.preview_url(),"agentToken":app.agent_token,"sourceToken":app.source_token});
         let mut sessions = self
             .sessions
             .lock()
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        if sessions.active.contains_key(&id) {
-            app.closed.send_replace(true);
+        if sessions.active.contains_key(&reservation.id) {
+            drop(sessions);
+            self.close(&reservation.app);
             return Err(StatusCode::CONFLICT);
         }
         // Do not wait for the first Vite save to open the shared journal.
@@ -240,37 +262,134 @@ impl Pool {
         if self.payload.initial.vite {
             store::warm(&self.db);
         }
+        Ok(Json(Self::insert(
+            &mut sessions,
+            reservation,
+            permit,
+            directory,
+        )))
+    }
+
+    fn insert(
+        sessions: &mut Sessions,
+        reservation: Reservation,
+        permit: tokio::sync::OwnedSemaphorePermit,
+        directory: Value,
+    ) -> Value {
+        let Reservation { id, secret, app } = reservation;
+        let credentials = json!({"id":id,"directory":directory,"url":format!("http://{}/",app.host),"token":secret,"previewUrl":app.preview_url(),"agentToken":app.agent_token,"sourceToken":app.source_token});
         sessions.active.insert(id, (app, permit));
-        Ok(Json(credentials))
+        credentials
+    }
+
+    // Prepare all listeners and admission permits before publishing any
+    // workspace. A failed batch must not consume the mounted reservation.
+    async fn batch(&self, count: usize) -> Result<Json<Value>, StatusCode> {
+        let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+        let permits = (0..count)
+            .map(|_| self.acquire())
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut pending = Vec::with_capacity(count);
+        // Never block the sandbox document or another workspace behind
+        // a thousand socket binds on our single-threaded HTTP runtime.
+        for i in 1..count {
+            pending.push(self.unserved().map_err(|_| unavailable)?);
+            if i % 32 == 0 {
+                tokio::task::yield_now().await
+            }
+        }
+        let mut next = self.next.lock().map_err(|_| unavailable)?;
+        if next.first.is_none() {
+            pending.push(self.unserved().map_err(|_| unavailable)?);
+        }
+        if crate::limits::pressure() {
+            return Err(unavailable);
+        }
+        let mut sessions = self.sessions.lock().map_err(|_| unavailable)?;
+        let mut results = Vec::with_capacity(count);
+        let members =
+            next.first
+                .take()
+                .into_iter()
+                .chain(pending.into_iter().map(|(member, listener)| {
+                    self.serve(Arc::clone(&member.app), listener);
+                    member
+                }));
+        for (member, permit) in members.zip(permits) {
+            if results.is_empty() {
+                member.app.prime();
+            }
+            results.push(Self::insert(&mut sessions, member, permit, Value::Null));
+        }
+        if self.payload.initial.vite {
+            store::warm(&self.db)
+        }
+        Ok(Json(Value::Array(results)))
     }
 
     fn close(&self, app: &App) {
         app.closed.send_replace(true);
         #[cfg(unix)]
-        if crate::inspector::closed(&app.viewer)
-            && let Err(error) = self.reserve()
-        {
-            eprintln!("inspector reservation: {error}");
+        if crate::inspector::closed(&app.viewer) {
+            // The reservation already wakes the worker. A separate wakeup
+            // would fill both queue entries before the real check arrives.
+            if !crate::inspector::enabled() || crate::limits::pressure() {
+                crate::inspector::release();
+            } else if let Err(error) = self.reserve(Some(std::time::Instant::now())) {
+                crate::inspector::release();
+                eprintln!("inspector reservation: {error}");
+            }
         }
     }
 
-    // Mount one unclaimed template at its final origin. Hand it off exactly
-    // once. Never hand a used DOM, storage or credentials to another editor.
+    // A cached Vite pool can overlap the next render with real inspections.
+    // Retain one successor at launch. Prepare two only for a rapid sequence
+    // of replacements, and none when requests are already a second apart.
     #[cfg(unix)]
-    fn reserve(&self) -> Result<()> {
+    fn reserve(&self, closed_at: Option<std::time::Instant>) -> Result<()> {
         if !crate::inspector::enabled() || crate::limits::pressure() {
             return Ok(());
         }
         let mut next = self.next.lock().map_err(|_| anyhow!("pool unavailable"))?;
-        if let Some(spare) = next.as_ref() {
-            spare.app.prime();
-        } else {
-            *next = Some(self.anonymous()?);
+        if next.first.is_none() {
+            next.first = Some(match next.standby.pop_front() {
+                Some(member) => member,
+                None => self.anonymous()?,
+            });
         }
+        let mut count = 0;
+        if self.payload.initial.vite
+            && self.payload.initial.dev_port.is_none()
+            && crate::limits::workspaces() > 1
+        {
+            let last = closed_at.and_then(|at| next.previous_close.replace(at));
+            count = match last.map(|t| t.elapsed()) {
+                Some(gap) if gap < Duration::from_millis(600) => 2,
+                Some(gap) if gap >= Duration::from_secs(1) => 0,
+                _ => 1,
+            };
+        }
+        while next.standby.len() < count && crate::inspector::can_stage(next.standby.len() + 2) {
+            let Ok(member) = self.anonymous() else { break };
+            next.standby.push_back(member);
+        }
+        let standby = next
+            .standby
+            .iter()
+            .take(count)
+            .filter_map(|r| r.app.page())
+            .collect();
+        crate::inspector::prime_pool(|| next.first.as_ref()?.app.page(), standby);
         Ok(())
     }
 
     fn anonymous(&self) -> Result<Reservation> {
+        let (member, listener) = self.unserved()?;
+        self.serve(Arc::clone(&member.app), listener);
+        Ok(member)
+    }
+
+    fn unserved(&self) -> Result<(Reservation, tokio::net::TcpListener)> {
         let socket = std::net::TcpListener::bind("127.0.0.1:0")?;
         socket.set_nonblocking(true)?;
         let host = pool_host(socket.local_addr()?.port());
@@ -286,8 +405,7 @@ impl Pool {
             Some(Arc::clone(&self.payload)),
             None,
         )?;
-        self.serve(Arc::clone(&app), listener);
-        Ok(Reservation { id, secret, app })
+        Ok((Reservation { id, secret, app }, listener))
     }
 
     fn serve(&self, app: Shared, listener: tokio::net::TcpListener) {
@@ -299,7 +417,6 @@ impl Pool {
         {
             vite::Idle::monitor(&app);
         }
-        app.prime();
         // Layer the workspace handle around the single shared route table.
         let service = Extension(Arc::clone(&app)).layer(self.router.clone());
         let router = axum::ServiceExt::<axum::extract::Request>::into_make_service(service);
@@ -396,6 +513,7 @@ pub fn pool(template: Project, start: Start) -> Result<()> {
                     .acquire()
                     .map_err(|_| anyhow!("workspace unavailable"))?;
                 let first = pool.anonymous()?;
+                first.app.prime();
                 // Open the journal while the first page loads. A concurrent save
                 // joins the same OnceCell and still waits for its FULL commit.
                 store::warm(&pool.db);
@@ -407,7 +525,7 @@ pub fn pool(template: Project, start: Start) -> Result<()> {
             Start::Pool =>
             {
                 #[cfg(unix)]
-                if let Err(error) = pool.reserve() {
+                if let Err(error) = pool.reserve(None) {
                     eprintln!("inspector reservation: {error}");
                 }
             }
