@@ -58,3 +58,47 @@ test('Vite transforms an accepted edit once while the browser request is in flig
   await page.getByText('transformed').waitFor({timeout:6000});
   assert.equal(log.match(/custom-transform-ran/g)?.length,1);
 });
+
+test('a self-accepting React entry without exports reloads once per save',async t=>{
+  const cwd=await mkdtemp(join(tmpdir(),'lp-refresh-'));
+  await symlink(resolve('node_modules'),join(cwd,'node_modules'),'junction');
+  const child=spawn(process.execPath,[resolve('scripts/vite-dev.mjs'),'--worker'],{cwd});
+  const exit=once(child,'exit');
+  const browser=await chromium.launch({channel:'chrome'});
+  t.after(async()=>{
+    child.stdin.end();
+    await browser.close();
+    await exit;
+    await rm(cwd,{recursive:true,force:true,maxRetries:4});
+  });
+  const send=async message=>{
+    const out=once(child.stdout,'data',{signal:AbortSignal.timeout(10000)});
+    child.stdin.write(JSON.stringify(message)+'\n');
+    return JSON.parse((await out)[0]);
+  };
+  // Refresh marks a component in the entry as an HMR boundary. The
+  // bootstrap itself has no exports and cannot replace its running root.
+  const source=n=>'document.body.textContent="visit '+n+'"';
+  const {output}=await send({files:{
+    'index.html':'<script type="module" src="/src/main.jsx"></script>',
+    'src/main.jsx':source(0),
+    'vite.config.mjs':`export default {plugins:[{name:'vite:react-refresh',transform(code,id){
+      if(id.endsWith('/src/main.jsx'))return code+';if(import.meta.hot)import.meta.hot.accept(()=>import.meta.hot.invalidate())';
+    }}]}`
+  }});
+  const page=await browser.newPage();
+  const events=[];
+  page.on('websocket',socket=>socket.on('framereceived',({payload})=>{
+    const {type}=JSON.parse(payload);
+    if(type==='update'||type==='full-reload')events.push(type);
+  }));
+  await page.goto('http://127.0.0.1:'+output+'/site/');
+  for(let n=1;n<=3;n++){
+    await page.getByText('visit '+(n-1)).waitFor({timeout:4000});
+    const navigation=page.waitForEvent('framenavigated',{timeout:4000});
+    await send({changes:{'src/main.jsx':source(n)}});
+    await navigation;
+    await page.getByText('visit '+n).waitFor({timeout:4000});
+    assert.deepEqual(events,Array(n).fill('full-reload'));
+  }
+});

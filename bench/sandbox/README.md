@@ -57,6 +57,62 @@ Except for `pool`, each sample starts a new service with an empty journal and re
 - The browser and server stay up for production exports. Each of the 20 first LivePage exports uses the same immutable preview input, a fresh CLI process, empty release directory and new ZIP path. The next 20 processes reuse the last release and destination. The `prebuilt` run requires a separately prepared input containing production output. Record its preparation time separately. It measures first export only. All production tests start from the original application. The comparison uses 20 stock Vite builds followed by an uncompressed ZIP in Python. The driver also records time to the Vite directory alone. Every archive gets an entry and CRC check outside the timed interval.
 - Times are milliseconds. Compute p95 by sorting and taking sample `ceil(n*0.95)`, counting from one. Use a range for three starts. `cpuMs` is the change in cgroup CPU time for the operation. `totalMiB` samples cgroup memory including file cache. `anonMiB` samples anonymous memory. Both include the browser, service, runner and other activity in the same cgroup. Samples are taken before, after and every 25 ms during the operation. Short peaks can be missed and concurrent work can distort the results.
 
+## Direct edits in new directories
+
+The import test above uses an existing file. Run `direct.mjs` separately
+to exercise filesystem delivery and changes to the module graph. Use a
+disposable Vite project with its framework integration, installed dependencies
+and a lockfile. For the two package tests install `clsx` and `lodash-es`
+before preparing the cache. Keep both unused at startup.
+
+The React entry imports `./base.css` and renders `./Page` with
+`createRoot`. The Vue entry imports the same CSS and mounts `./Page.vue`.
+Use `src/base.css` with `h1{color:#111}` and one of the following files.
+
+```tsx
+// src/Page.tsx
+export default function Page(){return <h1>Before</h1>}
+```
+
+```vue
+<!-- src/Page.vue -->
+<template><h1>Before</h1></template>
+```
+
+Run from the repository root. Put the result directory and the store on the
+same volume for the move test. Use a separate result file for each binary.
+
+```sh
+mkdir -p result
+run_direct() {
+  LIVEPAGE_PROFILE=1 node bench/sandbox/direct.mjs "$bin" "$1" result "$2" "$3" >> result/direct.jsonl
+}
+run_direct react 50 mkdir,again
+run_direct react 5 move
+run_direct react 10 text,css,package
+run_direct react 5 package
+run_direct react 5 uncached
+run_direct vue 10 mkdir,again
+```
+
+Each command starts a pool and Chrome. Each round opens a new workspace
+with only the page and CSS checked out. The driver writes synchronously,
+without fsync, a preview hint or a pause between writes. It times the first
+write through the expected visible heading and, after a CSS edit, the
+computed color. It records the saved revision check separately. A timeout
+counts as a failure after 3 seconds. The last step and any failed step
+request a Vite build and search the resulting JavaScript for the label.
+Build time is outside the edit timer. A failed round stops at its first
+failure and the next round starts clean. The driver exits nonzero if any
+round fails. Compare failure counts before comparing latency.
+
+`package` imports a dependency in the prepared catalog. `uncached` imports
+an installed dependency outside it. Neither test runs a package manager.
+For a different dependency set, verify the catalog membership first.
+Use `EDITING=1` to start Vite at workspace creation. Compare `open` plus
+`visible` for the first edit in each workspace. The `mode` and `confirm`
+runs recorded `open`. The earlier runs left this column blank.
+
 ## Check a prewarmed browser with 1,000 workspaces
 
 Run from the repository root in a dedicated cgroup v2 sandbox. Use the
@@ -385,3 +441,79 @@ The file includes the system configuration and excludes condensed Noto
 variants under the Debian font path. The setting applies only to this
 process and its children. Compare screenshots before adopting it. Use
 the system defaults when testing a deployment's exact typography.
+
+### Verify app controls in a disposable profile
+
+Use `checkJourney` for a final, offline interaction after the page has loaded.
+Choose a control whose effect is visible without a backend. Keep network
+access disabled until the profile closes. This example checks that a menu
+opens. Adapt the selector and text to the application.
+
+```js
+import {inspectExport} from './bench/sandbox/export.mjs';
+import {checkJourney} from './bench/sandbox/journey.mjs';
+
+const {result}=await inspectExport(bin,dir,'Inbox',async browser=>{
+  const origin=await browser.evaluate('location.origin');
+  return (await checkJourney(browser,origin,{
+    selector:'button[aria-label="Menu"]',expected:'Preferences'
+  })).ok;
+});
+if(!result.ok)process.exitCode=1;
+```
+
+Without a selector, the check tries up to two visible controls, such as a
+tab or an empty text field. It skips links, form actions and covered controls.
+A missing control leaves the interaction unverified. A successful field
+edit only verifies the input. It cannot confirm a backend write.
+
+### Compare downloaded jobs and a cached sandbox
+
+1. Match each source ZIP to the job by digest in private storage. Record
+   creation, observed start and completion separately. Use numeric slots
+   for public results. Never include download URLs, logs or page text.
+2. Rotate the worker, project Vite and LivePage order. Download the same
+   archive into a fresh directory for each run. Use the same manifest
+   preparation, package manager, registry and package store. Measure
+   download, extraction, preparation, install, compile, ZIP and wall time.
+   Compare `vite build --base ./` and `livepage build DIR --vite --outDir dist`
+   with the same ZIP compressor. Run the worker without publishing.
+3. With dependencies installed, measure `livepage cache DIR --vite --build --json`
+   separately. For each hit, start a new process with
+   `livepage build DIR --cache FILE.lp --zip NEW.zip`. Use a new file path
+   for each ZIP. After edits, request a build of the saved revision.
+4. Verify CRC and extract each output to a new directory. Serve the output
+   alone. Check both viewports, the application root and an effect from the
+   changed code. Record exceptions, missing local resources and app
+   interactions separately from ZIP creation.
+
+## Build during a preview session
+
+Use an isolated Linux sandbox with cgroup v2. Install the app dependencies and the LivePage runtime dependencies separately. Check `node -p "require.resolve('@babel/parser')"` from the LivePage directory before preparing a React cache. A missing parser can leave a working initial page without edit metadata. Refresh the cache after restoring the dependency.
+
+Use a React app with a visible `#root` and a `src/main.tsx` entry. Run each command separately. Use the exact cache path from each command. Time cache preparation separately. Keep `TMPDIR` outside the app. The app must be trusted to run its build code.
+
+```sh
+export LIVEPAGE_BROWSER_WARM=0 LIVEPAGE_VITE_WARM=0
+./livepage cache ./app --vite --refresh --json
+node bench/sandbox/preview-build.mjs ./livepage ./app PREVIEW.lp auto
+node bench/sandbox/preview-build.mjs ./livepage ./app PREVIEW.lp instant
+node bench/sandbox/preview-build.mjs ./livepage ./app PREVIEW.lp live
+node bench/sandbox/preview-build.mjs ./livepage ./app PREVIEW.lp manual
+./livepage cache ./app --vite --build --json
+node bench/sandbox/preview-build.mjs ./livepage ./app PRODUCTION.lp instant
+node bench/sandbox/preview-build.mjs ./livepage ./app PRODUCTION.lp compare
+node bench/sandbox/preview-build.mjs ./livepage ./app - stock
+node bench/sandbox/preview-build.mjs ./livepage ./app - instant
+```
+
+A cache creates a private workspace. A dash uses a disposable local checkout with installed dependencies and no LivePage cache. Each run starts Chrome before timing the service. It adds three nested helpers one at a time. Each write changes the entry to use the newest helper. The harness waits for the computed result and a saved revision before the next write.
+
+* `auto` waits up to 10 seconds for `buildReady` before requesting each new ZIP. Check both ready flags.
+* `instant` downloads immediately at first view and after the third save.
+* `live` starts editing at first view. It skips the initial download.
+* `manual` uses the same edits as `live` with background builds off.
+* `compare` flushes every helper and importer write. It downloads a ZIP at first view, after edit one, after edit three and again with no edits. It verifies all four archives and clicks the added control in both changed exports. It records navigation milestones after the first download.
+* `stock` runs the same sequence with the project's Vite dev server and a new Vite CLI build for each ZIP. The machine needs Python 3. Stock Vite has no saved revision API. Compare the visible edit time separately from the LivePage confirmation time.
+
+Use `wall` for elapsed time including the readiness check. Use `zip` for request through local file write. Check `phase`, `err` and `bad`. The test compares repeated ZIP bytes, extracts the changed build, opens it on a separate origin and clicks the added control. It blocks external HTTPS and WSS requests. It cannot test authenticated actions or data delivery. CPU is cgroup time in ms. Memory includes Chrome. The harness samples anonymous memory and total cgroup memory every 80 ms. The latter includes reclaimable file cache. Fields starting with `flow` stop at the last ZIP write, before checking the exported sites.

@@ -10,6 +10,11 @@ use std::{
 use tokio::sync::{Semaphore, SemaphorePermit};
 use zip::{ZipWriter, write::SimpleFileOptions};
 
+pub(crate) enum BuildIntent {
+    Export,
+    Prepare,
+}
+
 #[derive(Clone)]
 struct Asset {
     data: Arc<String>,
@@ -61,6 +66,7 @@ static ZIP_BUDGET: Semaphore = Semaphore::const_new(4 << 20);
 pub struct Release {
     files: Arc<Assets>,
     public: Option<Arc<Assets>>,
+    public_archive: Option<Arc<Archive>>,
     archive: Arc<Archive>,
     native: Arc<Archive>,
 }
@@ -86,6 +92,14 @@ impl Archive {
     }
 
     fn get_or_build(&self, build: impl FnOnce() -> Result<Vec<u8>>) -> Result<Bytes> {
+        self.collect(BuildIntent::Export, build)
+    }
+
+    fn collect(
+        &self,
+        intent: BuildIntent,
+        build: impl FnOnce() -> Result<Vec<u8>>,
+    ) -> Result<Bytes> {
         if let Some(bytes) = self.cached() {
             return Ok(bytes);
         }
@@ -105,8 +119,9 @@ impl Archive {
         let repeated = in_flight.replace(Arc::downgrade(&data)).is_some();
         let size = data.capacity();
         let bytes = Bytes::from_owner(Transfer(data));
-        // Charge only repeated, retained output, including spare capacity.
-        if repeated
+        // Charge retained output, including spare capacity. Ordinary first
+        // exports stay transient. An explicit prebuild anticipates a reader.
+        if (matches!(intent, BuildIntent::Prepare) || repeated)
             && !crate::limits::pressure()
             && let Ok(size) = u32::try_from(size)
             && let Ok(space) = ZIP_BUDGET.try_acquire_many(size)
@@ -194,6 +209,7 @@ impl Release {
         self.native = Arc::default();
         if self.public.is_none() && public.public.is_none() {
             self.public = Some(Arc::clone(&public.files));
+            self.public_archive = Some(Arc::clone(&public.archive));
             return;
         }
         for (name, asset) in public.entries() {
@@ -253,9 +269,83 @@ impl Release {
             .collect()
     }
 
+    // Preserve the exact sorted layout, even when a generated file shadows
+    // a public name. Merge only when all public paths form a single run.
+    fn public_zip(&self) -> Result<Option<(&String, Bytes)>> {
+        let (Some(files), Some(archive)) = (&self.public, &self.public_archive) else {
+            return Ok(None);
+        };
+        let (Some((first, _)), Some((last, _))) = (files.first_key_value(), files.last_key_value())
+        else {
+            return Ok(None);
+        };
+        if self.files.range::<String, _>(first..=last).next().is_some() {
+            return Ok(None);
+        }
+        if let Some(bytes) = archive.cached() {
+            return Ok(Some((first, bytes)));
+        }
+        let size: usize = files.values().map(|a| a.bytes + 256).sum();
+        if size < 128 * 1024 || size > ZIP_BUDGET.available_permits() || crate::limits::pressure() {
+            return Ok(None);
+        }
+        // First export streams directly into the final ZIP. An empty weak
+        // reference counts this use without holding the generated output.
+        {
+            let mut prior = archive
+                .in_flight
+                .lock()
+                .map_err(|_| anyhow::anyhow!("archive unavailable"))?;
+            if prior.is_none() {
+                *prior = Some(Weak::new());
+                return Ok(None);
+            }
+        }
+        let bytes = archive.get_or_build(|| {
+            Self::zip_entries(
+                files.iter().map(|(k, v)| (k.as_str(), v.data.as_str())),
+                size,
+            )
+        })?;
+        Ok(Some((first, bytes)))
+    }
+
     pub fn archive(&self) -> Result<Bytes> {
-        self.archive.get_or_build(|| {
+        self.pack(BuildIntent::Export)
+    }
+
+    pub(crate) fn prepare_zip(&self) -> Result<()> {
+        let available = ZIP_BUDGET.available_permits();
+        if !crate::limits::pressure()
+            && self.entries().map(|(_, a)| a.bytes + 256).sum::<usize>() <= available
+        {
+            self.pack(BuildIntent::Prepare)?;
+        }
+        Ok(())
+    }
+
+    fn pack(&self, intent: BuildIntent) -> Result<Bytes> {
+        self.archive.collect(intent, || {
             let capacity = self.entries().map(|(_, a)| a.bytes + 256).sum();
+            if let Some((first, public)) = self.public_zip()? {
+                let mut writer = ZipWriter::new(Cursor::new(Vec::with_capacity(capacity)));
+                Self::write_entries(
+                    &mut writer,
+                    self.files
+                        .iter()
+                        .take_while(|(k, _)| *k < first)
+                        .map(|(k, v)| (k.as_str(), v.data.as_str())),
+                )?;
+                writer.merge_archive(zip::ZipArchive::new(Cursor::new(public))?)?;
+                Self::write_entries(
+                    &mut writer,
+                    self.files
+                        .iter()
+                        .skip_while(|(k, _)| *k < first)
+                        .map(|(k, v)| (k.as_str(), v.data.as_str())),
+                )?;
+                return Ok(writer.finish()?.into_inner());
+            }
             Self::zip_entries(self.files(), capacity)
         })
     }
@@ -291,6 +381,14 @@ impl Release {
         capacity: usize,
     ) -> Result<Vec<u8>> {
         let mut writer = ZipWriter::new(Cursor::new(Vec::with_capacity(capacity)));
+        Self::write_entries(&mut writer, files)?;
+        Ok(writer.finish()?.into_inner())
+    }
+
+    fn write_entries<'a>(
+        writer: &mut ZipWriter<Cursor<Vec<u8>>>,
+        files: impl Iterator<Item = (&'a str, &'a str)>,
+    ) -> Result<()> {
         let options =
             SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
         for (name, asset) in files {
@@ -299,12 +397,12 @@ impl Release {
                 // Decode directly into the ZIP, keeping memory bounded even
                 // when one public image accounts for most of the download.
                 let mut raw = base64::read::DecoderReader::new(asset.as_bytes(), &STANDARD);
-                std::io::copy(&mut raw, &mut writer)?;
+                std::io::copy(&mut raw, writer)?;
             } else {
                 writer.write_all(asset.as_bytes())?;
             }
         }
-        Ok(writer.finish()?.into_inner())
+        Ok(())
     }
 }
 
@@ -529,6 +627,38 @@ mod tests {
     }
 
     #[test]
+    fn public_zip_reuses_one_sorted_run_only_after_a_second_export() -> Result<()> {
+        let public = Release::site(&BTreeMap::from([
+            (
+                "img/a.png".into(),
+                Arc::new(STANDARD.encode(vec![7; 160 * 1024])),
+            ),
+            ("img/b.png".into(), Arc::new(STANDARD.encode([1, 2]))),
+        ]))?;
+        for i in 0..3 {
+            let mut release = Release::site(&BTreeMap::from([
+                ("assets/app.js".into(), Arc::new(format!("revision={i}"))),
+                ("index.html".into(), Arc::new("home".into())),
+            ]))?;
+            release.add_public(&public);
+            let bytes = release.archive()?;
+            assert_eq!(bytes.as_ref(), Release::zip(&release.shared_files())?);
+            assert_eq!(public.archive.cached().is_some(), i != 0);
+        }
+        for path in ["img/a.png", "img/ab.txt"] {
+            let mut release =
+                Release::site(&BTreeMap::from([(path.into(), Arc::new("AAAA".into()))]))?;
+            release.add_public(&public);
+            assert!(release.public_zip()?.is_none());
+            assert_eq!(
+                release.archive()?.as_ref(),
+                Release::zip(&release.shared_files())?
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn concurrent_downloads_share_the_repeated_build() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let archive = Archive::default();
@@ -612,11 +742,33 @@ mod tests {
     }
 
     #[test]
+    fn prepared_zip_keeps_exact_bytes_within_the_shared_limit() -> Result<()> {
+        let files = BTreeMap::from([("index.html".into(), Arc::new("ready".into()))]);
+        let release = Release::site(&files)?;
+        release.prepare_zip()?;
+        let cached = release
+            .archive
+            .cached()
+            .ok_or_else(|| anyhow::anyhow!("missing ZIP"))?;
+        assert_eq!(cached.as_ptr(), release.archive()?.as_ptr());
+        assert_eq!(cached.as_ref(), Release::zip(&files)?);
+        Ok(())
+    }
+
+    #[test]
     fn oversized_archives_stay_transient() -> Result<()> {
         let release = Release::site(&BTreeMap::from([(
             "large.js".into(),
             Arc::new("x".repeat(4 << 20)),
         )]))?;
+        release.prepare_zip()?;
+        assert!(
+            release
+                .archive
+                .in_flight
+                .lock()
+                .is_ok_and(|slot| slot.is_none())
+        );
         for _ in 0..2 {
             assert!(release.archive()?.len() > 4 << 20);
         }

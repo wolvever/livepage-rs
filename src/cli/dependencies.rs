@@ -20,6 +20,21 @@ fn version(app: &Path, executable: &str) -> Result<Vec<u8>> {
     Ok(result.stdout)
 }
 
+// Only retry the manager's explicit manifest mismatch. Integrity, network,
+// policy and lifecycle failures must propagate from the frozen install.
+fn outdated(manager: &str, output: &std::process::Output) -> bool {
+    [&output.stderr, &output.stdout].into_iter().any(|bytes| {
+        let message = String::from_utf8_lossy(bytes);
+        if manager == "npm" {
+            message.contains("EUSAGE")
+                && message.contains("can only install packages when your package.json")
+                && message.contains("are in sync")
+        } else {
+            message.contains("ERR_PNPM_OUTDATED_LOCKFILE")
+        }
+    })
+}
+
 pub(super) fn prepare(app: &Path, store: &Path) -> Result<Value> {
     let npm = app.join("package-lock.json").is_file();
     ensure!(
@@ -99,40 +114,57 @@ pub(super) fn prepare(app: &Path, store: &Path) -> Result<Value> {
             .update(v.as_encoded_bytes())
             .update(&[0]);
     }
-    let key = hash.finalize().to_hex().to_string();
+    let frozen = hash.finalize().to_hex();
+    let resolved = hash.update(b"/reconciled-v1").finalize().to_hex();
     let dest = app.join("node_modules");
-    let entry = store.join(&key);
-    let packages = entry.join("node_modules");
-    let guard = fs::File::create(store.join(format!(".{key}.lock")))?;
+    let guard = fs::File::create(store.join(format!(".{frozen}.lock")))?;
     guard.lock()?;
-    let hit = packages.is_dir();
+    // Serialize both attempts on the input key. A non-frozen resolution
+    // never occupies the frozen entry, even for concurrent checkouts.
     let attached = dest.try_exists()?;
-    if attached {
+    let mut reconciled = false;
+    let (key, packages, hit) = loop {
+        let key = if reconciled { &resolved } else { &frozen };
+        let entry = store.join(key.as_str());
+        let packages = entry.join("node_modules");
+        if packages.is_dir() {
+            break (key, packages, true);
+        }
+        if !reconciled && store.join(resolved.as_str()).is_dir() {
+            reconciled = true;
+            continue;
+        }
         ensure!(
-            !dest.is_symlink()
-                && hit
-                && fs::read(dest.join(".livepage-deps"))
-                    .is_ok_and(|data| data == packages.as_os_str().as_encoded_bytes()),
+            !attached,
             "node_modules already exists or inputs changed. Move it aside before caching"
         );
-    }
-    if !hit {
         let stage = tempfile::tempdir_in(&store)?;
         for (name, data) in &inputs {
             fs::write(stage.path().join(name), data)?;
         }
         let mut cmd = Command::new(manager);
         if npm {
-            cmd.args(["ci", "--prefer-offline", "--no-fund"]);
+            cmd.args([if reconciled { "install" } else { "ci" }, "--no-fund"]);
         } else {
-            cmd.args(["install", "--frozen-lockfile", "--prefer-offline"]);
+            // Override the CI preference, not an explicit frozen-lockfile policy.
+            let mode = if reconciled {
+                "--no-prefer-frozen-lockfile"
+            } else {
+                "--frozen-lockfile"
+            };
+            cmd.args(["install", mode]);
         }
         let result = cmd
+            .arg("--prefer-offline")
             .current_dir(stage.path())
             .env_remove("LIVEPAGE_TOKEN")
             .env_remove("LIVEPAGE_URL")
             .stdin(Stdio::null())
             .output()?;
+        if !result.status.success() && !reconciled && outdated(manager, &result) {
+            reconciled = true;
+            continue;
+        }
         ensure!(
             result.status.success(),
             "{manager} install failed ({})\n{}\n{}",
@@ -144,12 +176,20 @@ pub(super) fn prepare(app: &Path, store: &Path) -> Result<Value> {
             stage.path().join("node_modules").is_dir(),
             "{manager} did not install dependencies"
         );
-        for (name, _) in inputs {
+        for (name, _) in &inputs {
             fs::remove_file(stage.path().join(name))?;
         }
         fs::rename(stage.path(), &entry)?;
-    }
-    if !attached {
+        break (key, packages, false);
+    };
+    if attached {
+        ensure!(
+            !dest.is_symlink()
+                && fs::read(dest.join(".livepage-deps"))
+                    .is_ok_and(|data| data == packages.as_os_str().as_encoded_bytes()),
+            "node_modules already exists or inputs changed. Move it aside before caching"
+        );
+    } else {
         let tmp = tempfile::tempdir_in(app)?;
         let links = tmp.path().join("node_modules");
         super::template::packages(&packages, &links)?;
@@ -159,5 +199,5 @@ pub(super) fn prepare(app: &Path, store: &Path) -> Result<Value> {
         )?;
         fs::rename(links, dest)?;
     }
-    Ok(json!({"manager":manager,"key":key,"hit":hit}))
+    Ok(json!({"manager":manager,"key":key.as_str(),"hit":hit,"reconciled":reconciled}))
 }

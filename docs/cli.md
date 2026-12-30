@@ -14,7 +14,7 @@ livepage dev --template ./starter ./shop --vite -d
 livepage -C ./shop preview --after src/App.tsx --role heading --expect Welcome --wait 5000
 ```
 
-Use a new folder outside the starter. For a short name such as `miaoda-react`, set `LIVEPAGE_TEMPLATES` to the parent directory. An existing local path takes precedence. The new project gets its own source files, session and build directories. Copy-on-write depends on the filesystem. LivePage skips Git metadata, dependency folders, dist, environment files and npmrc files. Source symlinks are rejected. Check other files for secrets before publishing.
+Use a new folder outside the starter. For a short name such as `miaoda-react`, set `LIVEPAGE_TEMPLATES` to the parent directory. An existing local path takes precedence. The new project gets its own source files, session and build directories. Copy-on-write depends on the filesystem. LivePage skips Git metadata, dependency folders, dist and npmrc files. It copies only public `VITE_*` assignments from root `.env` files, including local, development and production overrides. Source symlinks are rejected. Check other files for secrets before publishing.
 
 On Unix, package links point to the starter's installed packages. Treat the starter as read-only. To change dependencies, stop the preview, move the generated node_modules aside, install privately with the project's package manager, then restart. Other platforms need a private install. Local Vite reads the starter's default prepared page only if the inputs and Vite path still match. Prepare a new version after dependency changes.
 
@@ -30,7 +30,22 @@ livepage dev --template ./starter ./shop --vite -d
 
 Only `cache --deps` can install packages. An npm lockfile selects `npm ci`. A pnpm lockfile selects `pnpm install --frozen-lockfile`. Both use `--prefer-offline` and can run package install scripts. The store must be private to trusted projects with the same registry and system configuration. Choose a different store after changing system libraries or user-level package manager settings. Use a private install for monorepos, local packages, patches and root install scripts.
 
+If the manager reports that the lockfile and manifest are out of sync, LivePage retries once in a new temporary directory with `npm install` or `pnpm install --no-prefer-frozen-lockfile`. An explicit pnpm frozen lockfile policy still applies. The project manifest and lockfile stay unchanged. LivePage stores the result under a separate key and reports `dependencies.reconciled: true` on both installs and hits. Update the project lockfile to pin this resolution for other machines. Other install failures do not trigger a retry.
+
 Each key includes the manifest, lockfile, project npmrc and pnpm settings, Node and package manager versions, platform, architecture, NODE_ENV and npm/pnpm configuration environment variables. Same-key installers serialize. Only a successful install publishes a dependency tree. Package links and the bin directory are local. Treat the shared targets as read-only. Keep the store mounted while links exist. An existing private install or mismatched links cause an error. Move them aside before retrying. JSON reports `dependencies.manager`, `dependencies.key` and `dependencies.hit` separately from the page cache.
+
+To reuse compiler work across trusted checkouts, set the same absolute cache path before starting LivePage.
+
+```sh
+export LIVEPAGE_CACHE_DIR=/data/livepage/cache
+livepage cache ./starter --deps /data/livepage/deps --vite --build --json
+livepage dev --template ./starter ./shop --vite -d
+livepage -C ./shop build --zip ../shop.zip
+```
+
+The package store holds read-only installations. The cache directory holds generated files and a private working directory while Vite runs. Keep both outside the source tree. Give separate tenants separate paths. With no shared path, Vite uses the project's `.livepage` directory.
+
+A local preview and a production build can reuse Node compiler bytecode. Vite can reuse optimized packages across sequential checkouts with the same managed installation, root configuration and public environment. A busy or abandoned working directory forces a private fallback. Custom optimizer hooks and unresolved local includes also skip shared optimizer output. A package hit alone does not supply a rendered page or a production bundle.
 
 ### Prepare imports for future React edits
 
@@ -166,7 +181,7 @@ Use `--vite` for a trusted local project with an installed Vite and `index.html`
 
 Inspect `started` and `completed` even on `stale_revision`. A click may have run before a later edit arrived. Null means the outcome is unknown. Check the current page before retrying. Role matching covers common HTML controls, headings, strong text and explicit roles in the app document. It does not implement the full accessibility tree.
 
-A local Vite production builder stays available for up to 5 idle seconds. Edits to existing scripts, Vue components and CSS under src can reuse its working directory and builder. Vite still runs a build. New files and configuration changes require fresh setup. Repeat the same build on an unchanged revision to reuse the release. Use `build --vite --zip site.zip` for the current release. Use `build --dist dist --zip site.zip` to include every file already in the output folder, including earlier hashed assets.
+A local Vite production builder stays available for up to 5 idle seconds. Edits to existing scripts, Vue components and CSS under src can reuse its working directory and builder. A compatible incremental Vite graph can also follow up to eight new JS or TS helpers imported by a changed module. Changes to configuration, ambiguous import resolution and file discovery can require a clean build. LivePage keeps development and production output separate. Repeat the same build on an unchanged revision to reuse the release. Use `build --vite --zip site.zip` for the current release. Use `build --dist dist --zip site.zip` to include every file already in the output folder, including earlier hashed assets.
 
 ### Cached previews
 
@@ -177,6 +192,10 @@ To export an exact Vite revision from the same disk, NFS or object address, use 
 Use `livepage cache DIR --build` to include the default Vite production output. Run this once where the dependencies are installed. It can reuse a matching preview and adds time and space for the production build. The CLI prints an export command. With `--json`, check for `"build":true` and use the returned `path`. An imported file retains its production output. Use `--from` separately, without `--build`. After a dependency replacement, run `livepage cache DIR --build --refresh`.
 
 ### Build after preview
+
+For a pool, use `livepage cache ./shop --vite --build --refresh` once after upgrading. The builder can run a second production pass for a single React entry with static imports. It keeps the original output and a separate set of compressed production chunks. The pool shares these bytes across workspaces. An unchanged preview does not expand the extra chunks.
+
+When an edit retains the original imports and their order, the default relative ZIP can reuse these chunks. Rust compiles the changed entry and its private JS or TS functions during preview. Export uses the production bindings, environment and CSS. It never runs the preview runtime in the exported app. This path can change chunk names, tree shaking and ZIP size. For a different public base, new package imports, changed CSS, new environment keys or other component edits, allow time for Vite. Set `LIVEPAGE_BUILD_REUSE=0` to disable reuse when preparing and serving. Set `LIVEPAGE_PROFILE=1` to check for `livepage production graph reused` in stderr.
 
 Choose when Vite should compile the production files.
 
@@ -194,11 +213,13 @@ livepage -C ./shop preview --json
 livepage -C ./shop build --zip ../site.zip
 ```
 
-Use `--build` only with trusted projects. Vite can run project code on each displayed revision. A user opening the preview or an agent inspecting it starts a 750 ms quiet period. A newer revision cancels pending work. A status query alone cannot start a build. Saving a displayed draft makes it eligible. Native rendering and `--project` scripts have separate build paths.
+Use `--build` only with trusted projects. Vite can run project code on each displayed revision. The browser must report a successful preview or an agent must inspect it. The first view and compiled previews wait for 250 ms to combine related writes. After editing with a running Vite dev server, the delay is 750 ms because the browser can still be loading modules. A newer revision cancels pending work. A compile already in progress can finish only for its own revision. A status query alone cannot start a build. Saving a displayed draft makes it eligible. Native rendering and `--project` scripts have separate build paths.
 
 `buildReady: true` means the default relative-base Vite release is in memory. You can request a ZIP at any time. A request during the quiet period starts immediately. A request during compilation shares its result. A new revision, another base URL or the web preset can require another build. An explicit `--cache FILE.lp` on the build command selects the original cache contents, even after edits.
 
-LivePage runs at most one background compiler per service and leaves capacity for a foreground worker. It skips work under memory pressure. Unclaimed output has a shared 48 MiB budget. A background compiler times out after 30 seconds. A failed or skipped attempt leaves the ordinary export available.
+LivePage runs one background build at a time per service. It reserves capacity for foreground work and skips preparation under memory pressure. The production worker is separate from the editor and can stay idle for 5 seconds. A compatible export can reuse it before the next background build starts. A background request times out after 30 seconds. A failed or skipped attempt leaves the ordinary export available.
+
+Unclaimed output shares a 48 MiB budget. Small prepared ZIPs share a separate 4 MiB budget. The first request can still pay for packing a large ZIP. A published production cache avoids the first compile for that exact source. It does not start a production compiler for later edits.
 
 ### Private workspaces
 

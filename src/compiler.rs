@@ -304,6 +304,10 @@ fn compile_source(
 // Only reuse a literal if SWC mapped this exact JSX node to an unescaped JS string.
 // The template is immutable. Each workspace compares against those same source bytes.
 impl Unit {
+    pub fn static_imports(&self) -> &[String] {
+        &self.styles
+    }
+
     fn static_import(&mut self, src: &Str) -> &mut BTreeSet<String> {
         let spec = src.value.to_string_lossy().into_owned();
         self.styles.push(spec.clone());

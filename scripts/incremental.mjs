@@ -1,6 +1,7 @@
 // A single private snapshot is owned by one serial build worker. Only that
 // worker changes it. Never watch the user's checkout or write dist here.
-import {resolve} from 'node:path';
+import {dirname,resolve} from 'node:path';
+import {statSync,utimesSync,realpathSync} from 'node:fs';
 import {createRequire} from 'node:module';
 
 const adapters=new Set(['vite:vue','vite:react-babel','vite:react-refresh-fbm',
@@ -110,6 +111,54 @@ function tailwindPolicy(root){
   return {inputs,accepts};
 }
 
+const glob=/\bimport\s*\.\s*meta\s*\.\s*glob|\b(?:import|new\s+URL)\s*\((?!\s*['"])/;
+
+// A non-watching builder still resolves and links the entire graph. Reuse
+// its config for explicit relative imports, never for implicit file discovery.
+export function fullUpdates(vite,root,files,project){
+  let helpers=/^8\.[234]\./.test(vite.version)&&!Object.values(files).some(source=>glob.test(source));
+  const sheets=Object.keys(files).filter(name=>name.endsWith('.css')&&files[name].includes('@tailwind'));
+  function imported(edits,added){
+    // A burst can leave unused helpers on disk. A full relink sees the
+    // entire final tree, including files only read by the CSS scanner.
+    for(const [name,source] of Object.entries(edits)){
+      const lang=name.match(/\.([jt]sx?)$/)?.[1];
+      if(!lang||added.has(name))continue;
+      const body=vite.parseAst(source,{lang},name).body;
+      for(const node of body){
+        if(node.type!=='ImportDeclaration'||node.importKind==='type'||!node.source.value.startsWith('.'))continue;
+        const target=resolve(root,dirname(name),node.source.value);
+        for(const path of added){
+          const file=resolve(root,path);
+          if(target===file||target===file.slice(0,file.lastIndexOf('.')))return true;
+        }
+      }
+    }
+    return false;
+  }
+  return (edits,added)=>{
+    try{
+      if(helpers&&Object.values(edits).some(source=>glob.test(source)))helpers=false;
+      if(added.size&&(!helpers||!imported(edits,added)))return false;
+      for(const [name,source] of Object.entries(edits)){
+        if(name.endsWith('.css')&&sheets.includes(name)!==source.includes('@tailwind'))return false;
+      }
+      // Tailwind 3 tracks only new candidates until the stylesheet changes.
+      // Advance the private CSS dependency's timestamp to remove stale rules.
+      if(sheets.length&&project('tailwindcss/package.json').version.startsWith('3.4.')){
+        for(const name of sheets){
+          const path=resolve(root,name);
+          if(realpathSync(path)!==path)return false;
+          const {mtimeMs,atime}=statSync(path);
+          utimesSync(path,atime,new Date(Math.ceil(mtimeMs)+1));
+          if(statSync(path).mtimeMs<=mtimeMs)return false;
+        }
+      }
+      return true;
+    }catch{return false}
+  };
+}
+
 export function productionGraph(vite,root,files){
   // Other Vite/Rolldown pairs use the normal builder. In particular, older
   // watchers can skip generateBundle when skipWrite is set.
@@ -169,7 +218,7 @@ export function productionGraph(vite,root,files){
       options.ssrManifest||options.license||options.watch||options.write||!input||
       configured(input.plugins)||configured(input.output?.plugins)||env.config.css?.postcss||
       Array.isArray(input.output)||input.input||input.experimental?.incrementalBuild!=null||
-      (edits&&(!watcher||[...inputs.keys()].some(id=>!seen.has(id)))))return;
+      (edits&&(!watcher||![...inputs.keys()].some(id=>seen.has(id)))))return;
     const {watch}=options,{experimental}=input;
     let timer;
     try{
@@ -192,5 +241,12 @@ export function productionGraph(vite,root,files){
       input.experimental=experimental;
     }
   }
-  return {hooks,close,build,accepts:styles.accepts,contains:id=>seen.has(id)};
+  // Vite also expands dynamic import and URL templates to glob lookups.
+  // A new file can change an untouched importer's generated module list.
+  let discovery=styles!==plain||Object.values(files).some(source=>glob.test(source));
+  function accepts(edits){
+    if(!discovery&&Object.values(edits).some(source=>glob.test(source)))discovery=true;
+    return styles.accepts(edits);
+  }
+  return {hooks,close,build,accepts,acceptsNew:()=>!discovery,contains:id=>seen.has(id)};
 }

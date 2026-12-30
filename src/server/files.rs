@@ -1,4 +1,5 @@
 // One watcher for every private directory under a pool. The registry owns no sessions.
+mod trees;
 use super::{App, Shared};
 use anyhow::{Result, anyhow};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
@@ -10,7 +11,13 @@ use std::{
     time::{Duration, Instant},
 };
 use tempfile::TempDir;
+use trees::Scope;
 
+pub(super) type Watch = Arc<Observer>;
+pub(super) struct Observer {
+    observer: Mutex<RecommendedWatcher>,
+    tx: mpsc::Sender<Notice>,
+}
 type Paths = BTreeSet<PathBuf>;
 type Registry = Arc<Mutex<BTreeMap<PathBuf, Weak<App>>>>;
 
@@ -31,14 +38,15 @@ impl Drop for Registration {
 
 pub(super) struct Hub {
     registry: Registry,
-    _watcher: RecommendedWatcher,
+    watcher: Watch,
     root: TempDir,
 }
 
 fn dispatch(app: &Weak<App>, batch: Batch) {
     // Only an empty replacement waits. On a busy volume a truncate and
     // its write can arrive several frames apart.
-    if let Some(handle) = app.upgrade()
+    if !batch.paths.is_empty()
+        && let Some(handle) = app.upgrade()
         && let Err(e) = handle.refresh(&batch, Some(Duration::from_millis(72)))
     {
         eprintln!("watch: {e}");
@@ -56,13 +64,34 @@ impl Hub {
         // workspace must not delay file notifications in every other workspace.
         let runtime = tokio::runtime::Handle::try_current()?;
         let base = root.path().to_path_buf();
-        let watcher = watch(root.path(), None, move |events| {
-            let mut batches = BTreeMap::<PathBuf, Paths>::new();
-            for path in events.paths {
-                if let Ok(tail) = path.strip_prefix(&base)
-                    && let Some(id) = tail.iter().next()
-                {
-                    batches.entry(base.join(id)).or_default().insert(path);
+        let watcher = watch(root.path(), None, move |mut events, watch| {
+            let mut batches = BTreeMap::<PathBuf, Batch>::new();
+            for (paths, directory) in [(events.paths, false), (events.folders, true)] {
+                for path in paths {
+                    if let Ok(tail) = path.strip_prefix(&base)
+                        && let Some(id) = tail.iter().next()
+                    {
+                        let dir = base.join(id);
+                        if dir == path {
+                            continue;
+                        }
+                        let batch = batches.entry(dir).or_default();
+                        if directory {
+                            batch.folders.insert(path);
+                        } else {
+                            if let Some(hash) = events.expected.remove(&path) {
+                                batch.expected.insert(path.clone(), hash);
+                            }
+                            batch.paths.insert(path);
+                        }
+                    }
+                }
+            }
+            if events.rescan
+                && let Ok(registry) = members.lock()
+            {
+                for dir in registry.keys() {
+                    batches.entry(dir.clone()).or_default().rescan = true;
                 }
             }
             for (dir, batch) in batches {
@@ -73,28 +102,32 @@ impl Hub {
                     let Some(handle) = registry.get(&dir) else {
                         continue;
                     };
-                    handle.clone()
+                    Weak::clone(handle)
                 };
+                let watch = Arc::clone(watch);
                 runtime.spawn_blocking(move || {
-                    dispatch(
-                        &target,
-                        Batch {
-                            paths: batch,
-                            ..Batch::default()
-                        },
-                    )
+                    let mut batch = batch;
+                    batch.expand(&target, &dir, Scope::Project, &watch);
+                    dispatch(&target, batch)
                 });
             }
         })?;
         Ok(Self {
             registry,
-            _watcher: watcher,
+            watcher,
             root,
         })
     }
 
     pub fn attach(&self, app: &Shared) -> Result<Arc<TempDir>> {
         let dir = Arc::new(tempfile::tempdir_in(self.root.path())?);
+        // The first materialization can start before notify observes the checkout.
+        if cfg!(target_os = "linux") {
+            trees::subscribe(&self.watcher, dir.path())?;
+        }
+        app.flush
+            .set(self.watcher.tx.clone())
+            .map_err(|_| anyhow!("watcher already registered"))?;
         app.registration
             .set(Registration {
                 registry: Arc::clone(&self.registry),
@@ -109,84 +142,56 @@ impl Hub {
     }
 }
 
-pub(super) fn local(app: &Shared, dir: &Path) -> Result<RecommendedWatcher> {
+pub(super) fn local(app: &Shared, dir: &Path) -> Result<Watch> {
     let weak = Arc::downgrade(app);
-    let root = dir
-        .parent()
-        .filter(|_| app.entry.starts_with("src/") && dir.ends_with("src"));
-    let tasks = root.map(|base| base.join("tasks"));
-    let mut task_watch = None;
-    watch(dir, Some(app), move |mut batch| {
-        let paths = &mut batch.paths;
-        // Watch only src and tasks recursively. A shallow parent watch picks
-        // up a new tasks folder without traversing the install.
-        if let Some(folder) = &tasks
-            && paths.contains(folder)
-        {
-            drop(task_watch.take());
-            if folder.is_dir() && !folder.is_symlink() {
-                let handle = weak.clone();
-                task_watch = watch(folder, None, move |batch| dispatch(&handle, batch)).ok();
-            }
-            // A rename can introduce a complete tree before the watcher starts.
-            if let Some(app) = weak.upgrade()
-                && let Some(frame) = app.latest.borrow().as_ref()
-            {
-                paths.extend(frame.tasks.keys().map(|p| folder.join(p)));
-            }
-            collect_pages(folder, paths);
-        }
-        dispatch(&weak, batch)
-    })
-}
-
-fn collect_pages(root: &Path, paths: &mut Paths) {
-    if root.is_symlink() {
-        return;
-    }
-    let Ok(items) = std::fs::read_dir(root) else {
-        return;
-    };
-    for file in items.flatten() {
-        if paths.len() >= livepage_rs::MAX_FILES {
-            break;
-        }
-        let name = file.file_name();
-        let Some(name) = name.to_str() else { continue };
-        if name.starts_with('.') || !crate::inputs::source_dir(name) {
-            continue;
-        }
-        let Ok(kind) = file.file_type() else { continue };
-        if kind.is_dir() {
-            collect_pages(&file.path(), paths)
-        } else if kind.is_file() && crate::assets::document(name) {
-            paths.insert(file.path());
-        }
-    }
+    watch(dir, Some(app), move |batch, _| dispatch(&weak, batch))
 }
 
 // New helpers often precede the component importing them. Hold only paths,
 // never the workspace lock. A page change or an explicit --after ends the wait.
 pub(super) enum Notice {
     Paths(Vec<PathBuf>),
+    Folders(Vec<PathBuf>),
+    Rescan,
     After(PathBuf, String),
 }
 
 #[derive(Default)]
 pub(super) struct Batch {
     pub paths: Paths,
+    pub(super) folders: Paths,
+    pub(super) rescan: bool,
     pub expected: BTreeMap<PathBuf, String>,
 }
 
 impl Batch {
+    // A real event or a directory scan takes precedence over a preview hint.
+    fn observed(&mut self, path: PathBuf) {
+        self.expected.remove(&path);
+        self.paths.insert(path);
+    }
+
     fn add(&mut self, notice: Notice) -> bool {
         match notice {
             Notice::Paths(paths) => {
                 for path in paths {
-                    // A real event takes precedence over a preview hint.
-                    self.expected.remove(&path);
-                    self.paths.insert(path);
+                    self.observed(path);
                 }
+                false
+            }
+            Notice::Folders(paths) => {
+                // A rename has no file type. Keep file candidates and the
+                // directory check together, even at the batch size limit.
+                for path in paths {
+                    if watch_input(&path) {
+                        self.observed(path.to_owned());
+                    }
+                    self.folders.insert(path);
+                }
+                false
+            }
+            Notice::Rescan => {
+                self.rescan = true;
                 false
             }
             Notice::After(path, hash) => {
@@ -200,7 +205,7 @@ impl Batch {
 }
 
 fn helpers(app: &Weak<App>, paths: &Paths) -> bool {
-    if paths.len() > 8 {
+    if paths.is_empty() || paths.len() > 8 {
         return false;
     }
     let Some(app) = app.upgrade() else {
@@ -228,7 +233,12 @@ fn helpers(app: &Weak<App>, paths: &Paths) -> bool {
         })
 }
 
-fn collect(rx: &mpsc::Receiver<Notice>, local: Option<&Weak<App>>, first: Notice) -> Batch {
+fn collect(
+    rx: &mpsc::Receiver<Notice>,
+    local: Option<&Weak<App>>,
+    first: Notice,
+    expand: impl Fn(&mut Batch),
+) -> Batch {
     let mut last_new = Instant::now();
     let mut batch = Batch::default();
     let mut flush = batch.add(first);
@@ -239,6 +249,7 @@ fn collect(rx: &mpsc::Receiver<Notice>, local: Option<&Weak<App>>, first: Notice
         for msg in rx.try_iter().take(256) {
             flush |= batch.add(msg);
         }
+        expand(&mut batch);
         if flush || !local.is_some_and(|app| helpers(app, &batch.paths)) {
             break;
         }
@@ -259,25 +270,15 @@ fn collect(rx: &mpsc::Receiver<Notice>, local: Option<&Weak<App>>, first: Notice
     batch
 }
 
-fn consume(
-    rx: mpsc::Receiver<Notice>,
-    local: Option<Weak<App>>,
-    mut handle: impl FnMut(Batch) + Send + 'static,
-) {
-    thread::spawn(move || {
-        while let Ok(first) = rx.recv() {
-            handle(collect(&rx, local.as_ref(), first));
-        }
-    });
-}
-
 #[cfg(test)]
 pub(super) fn without_notifications(app: &Shared) {
     let (tx, rx) = mpsc::channel();
     assert!(app.flush.set(tx).is_ok());
     let local = Arc::downgrade(app);
-    consume(rx, Some(local.clone()), move |batch| {
-        dispatch(&local, batch)
+    thread::spawn(move || {
+        while let Ok(first) = rx.recv() {
+            dispatch(&local, collect(&rx, Some(&local), first, |_| {}));
+        }
     });
 }
 
@@ -301,8 +302,8 @@ fn watch_input(path: &Path) -> bool {
 fn watch(
     dir: &Path,
     local: Option<&Shared>,
-    handle: impl FnMut(Batch) + Send + 'static,
-) -> Result<RecommendedWatcher> {
+    mut handle: impl FnMut(Batch, &Watch) + Send + 'static,
+) -> Result<Watch> {
     let (tx, rx) = mpsc::channel();
     if let Some(app) = local {
         app.flush
@@ -310,39 +311,100 @@ fn watch(
             .map_err(|_| anyhow!("watcher already registered"))?;
     }
     let weak = local.map(Arc::downgrade);
-    let mut watcher =
-        notify::recommended_watcher(move |result: notify::Result<notify::Event>| match result {
-            Ok(mut event) if !event.kind.is_access() => {
-                // Do not wake the compiler for SQLite, session and temp files.
-                // Removals can include source files on either side of a rename.
-                if !event.kind.is_remove() {
-                    event.paths.retain(|path| watch_input(path));
+    let parent = dir
+        .parent()
+        .filter(|_| local.is_some_and(|app| app.entry.starts_with("src/")) && dir.ends_with("src"));
+    let filter = parent.map(Path::to_owned);
+    let hints = tx.clone();
+    let send = move |notice| {
+        if let Err(e) = tx.send(notice) {
+            eprintln!("watch: {e}");
+        }
+    };
+    let mut watcher = RecommendedWatcher::new(
+        move |result: notify::Result<notify::Event>| {
+            use notify::{
+                EventKind,
+                event::{CreateKind, ModifyKind, RemoveKind},
+            };
+            let mut event = match result {
+                Ok(e) if e.need_rescan() => {
+                    send(Notice::Rescan);
+                    return;
                 }
-                if !event.paths.is_empty()
-                    && let Err(e) = tx.send(Notice::Paths(event.paths))
-                {
-                    eprintln!("watch: {e}")
+                Ok(e) if !e.kind.is_access() => e,
+                Err(e) => {
+                    eprintln!("watch: {e}");
+                    return;
+                }
+                _ => return,
+            };
+            if let Some(root) = &filter {
+                event.paths.retain(|path| {
+                    path.strip_prefix(root)
+                        .is_ok_and(|p| p.starts_with("src") || p.starts_with("tasks"))
+                });
+                if event.paths.is_empty() {
+                    return;
                 }
             }
-            Err(e) => eprintln!("watch: {e}"),
-            _ => {}
-        })?;
+            match event.kind {
+                EventKind::Create(CreateKind::Folder | CreateKind::Any)
+                | EventKind::Remove(RemoveKind::Folder | RemoveKind::Any)
+                | EventKind::Modify(ModifyKind::Name(_)) => send(Notice::Folders(event.paths)),
+                _ => {
+                    event.paths.retain(|path| watch_input(path));
+                    if !event.paths.is_empty() {
+                        send(Notice::Paths(event.paths));
+                    }
+                }
+            }
+        },
+        notify::Config::default().with_follow_symlinks(false),
+    )?;
     // Adding paths separately stops and restarts the FSEvents stream each
     // time. Commit the complete watch set before advertising the URL.
     let mut paths = watcher.paths_mut();
-    paths.add(dir, RecursiveMode::Recursive)?;
-    if local.is_some_and(|app| app.entry.starts_with("src/"))
-        && dir.ends_with("src")
-        && let Some(root) = dir.parent()
+    // FSEvents is recursive at the OS level. Filter the parent stream
+    // instead of restarting it and losing src events when tasks appears.
+    if let Some(root) = parent
+        && cfg!(target_os = "macos")
     {
-        paths.add(root, RecursiveMode::NonRecursive)?;
-        let tasks = root.join("tasks");
-        if tasks.is_dir() && !tasks.is_symlink() {
-            paths.add(&tasks, RecursiveMode::Recursive)?;
+        paths.add(root, RecursiveMode::Recursive)?;
+    } else {
+        paths.add(dir, RecursiveMode::Recursive)?;
+        if let Some(root) = parent {
+            paths.add(root, RecursiveMode::NonRecursive)?;
+            let tasks = root.join("tasks");
+            if tasks.is_dir() && !tasks.is_symlink() {
+                paths.add(&tasks, RecursiveMode::Recursive)?;
+            }
         }
     }
     paths.commit()?;
-    consume(rx, weak, handle);
+    let scope = if parent.is_some() {
+        Scope::SrcAndTasks
+    } else {
+        Scope::Project
+    };
+    let root = parent.unwrap_or(dir).to_owned();
+    let watcher = Arc::new(Observer {
+        observer: Mutex::new(watcher),
+        tx: hints,
+    });
+    let owner = Arc::downgrade(&watcher);
+    thread::spawn(move || {
+        while let Ok(first) = rx.recv()
+            && let Some(watch) = owner.upgrade()
+        {
+            let batch = collect(&rx, weak.as_ref(), first, |batch| {
+                if let Some(app) = &weak {
+                    batch.expand(app, &root, scope, &watch);
+                }
+            });
+            handle(batch, &watch);
+        }
+    });
     Ok(watcher)
 }
 
@@ -379,7 +441,7 @@ pub(super) fn read(path: &Path) -> Result<Source> {
         );
         match opened {
             Ok(fd) => Some(File::from(fd)),
-            Err(Errno::NOENT) => return Ok(Source::Missing),
+            Err(Errno::NOENT | Errno::NOTDIR) => return Ok(Source::Missing),
             Err(Errno::LOOP | Errno::NXIO) => return Ok(Source::Ignore),
             // Older kernels and container profiles may not provide openat2.
             Err(Errno::NOSYS | Errno::INVAL | Errno::PERM) => None,
@@ -395,7 +457,9 @@ pub(super) fn read(path: &Path) -> Result<Source> {
             Ok(m) if m.is_symlink() => return Ok(Source::Ignore),
             Ok(m) if !m.is_file() => return Ok(Source::Missing),
             Ok(_) => {}
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Source::Missing),
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                return Ok(Source::Missing);
+            }
             Err(e) => return Err(e.into()),
         }
         if path.canonicalize()? != path {

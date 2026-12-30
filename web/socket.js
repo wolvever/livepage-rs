@@ -359,21 +359,27 @@ async function showSite(frame){
     }
     // A plain entry may import CSS without mounting a React component.
     // Install the stylesheet handler only for a live update in this frame.
-    if(frame.patch?.startsWith('/*lp-css*/'))site.contentWindow.__lpStyle=(path,version)=>new Promise((resolve,reject)=>{
+    // A skipped revision may carry both a stylesheet and an async import.
+    // Keep the two completions independent and wait for both before the ack.
+    let stylesheet;
+    if(frame.patch?.startsWith('/*lp-css*/'))site.contentWindow.__lpStyle=(path,version)=>{
       const old=[...document.querySelectorAll('link[rel=stylesheet]')].find(el=>new URL(el.href).pathname.endsWith('/'+path));
-      if(!old)return reject(Error('No stylesheet for '+path));
-      const link=old.cloneNode();
-      link.onload=()=>{old.remove();resolve()};
-      link.onerror=()=>{link.remove();reject(Error('Failed to update '+path))};
-      link.href=old.href.split('?')[0]+'?lp='+version;
-      old.after(link);
-    });
+      if(!old){stylesheet=Promise.reject(Error('No stylesheet for '+path));return}
+      if(new URL(old.href).searchParams.get('lp')===version)return;
+      stylesheet=new Promise((resolve,reject)=>{
+        const link=old.cloneNode();
+        link.onload=()=>{old.remove();resolve()};
+        link.onerror=()=>{link.remove();reject(Error('Failed to update '+path))};
+        link.href=old.href.split('?')[0]+'?lp='+version;
+        old.after(link);
+      });
+    };
     const script=document.createElement('script');
     try{
       if(frame.patch&&!document.querySelector('meta[http-equiv="Content-Security-Policy" i]')){
         script.text=frame.patch;
         document.head.append(script);
-        await site.contentWindow.__lpReady;
+        await Promise.all([stylesheet,site.contentWindow.__lpReady]);
         return;
       }
       script.src='/site/__lp_value.js?r='+frame.revision;

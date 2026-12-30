@@ -12,32 +12,41 @@ use std::{
 // The caller can block on a full pipe in either direction. Keep the Child
 // handle on a separate thread so a stalled hook cannot hold the build lock.
 pub(super) fn bounded<T>(
-    mut child: Child,
+    child: &mut Child,
     timeout: Duration,
     request: impl FnOnce() -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    let (done, wait) = mpsc::channel::<()>();
-    let supervisor = thread::spawn(move || {
-        let timed_out = wait.recv_timeout(timeout) == Err(mpsc::RecvTimeoutError::Timeout);
-        if !timed_out {
-            for _ in 0..20 {
-                if child.try_wait()?.is_some() {
-                    return Ok(());
-                }
-                thread::sleep(Duration::from_millis(10));
+    thread::scope(|scope| {
+        let (done, wait) = mpsc::channel::<()>();
+        let supervisor = scope.spawn(move || {
+            if wait.recv_timeout(timeout) == Err(mpsc::RecvTimeoutError::Timeout) {
+                child.kill()?;
+                child.wait()?;
+                anyhow::bail!("background build timed out");
             }
+            Ok::<_, anyhow::Error>(())
+        });
+        let reply = request();
+        drop(done);
+        supervisor
+            .join()
+            .map_err(|_| anyhow::anyhow!("build supervisor stopped"))??;
+        reply
+    })
+}
+
+// A project can leave timers running after stdin closes. Give the worker
+// time to clean its private tree, then release the compiler reservation.
+pub(super) fn retire(child: &mut Child) -> anyhow::Result<()> {
+    for _ in 0..20 {
+        if child.try_wait()?.is_some() {
+            return Ok(());
         }
-        child.kill()?;
-        child.wait()?;
-        anyhow::ensure!(!timed_out, "background build timed out");
-        Ok::<_, anyhow::Error>(())
-    });
-    let reply = request();
-    drop(done);
-    supervisor
-        .join()
-        .map_err(|_| anyhow::anyhow!("build supervisor stopped"))??;
-    reply
+        thread::sleep(Duration::from_millis(10));
+    }
+    child.kill()?;
+    child.wait()?;
+    Ok(())
 }
 
 #[derive(Default)]
@@ -89,10 +98,32 @@ impl Build {
 }
 
 fn changes(previous: &Site, next: &Site) -> Option<Site> {
-    if previous.len() != next.len() {
-        return None;
-    }
+    let mut additions = next.len().checked_sub(previous.len())?;
     let mut edits = Site::new();
+    if additions != 0 {
+        // Allow a new local helper and its importer in one delta. Deletions
+        // and configuration changes must force a clean snapshot.
+        for (name, new) in next {
+            if let Some(old) = previous.get(name) {
+                if Arc::ptr_eq(old, new) || old == new {
+                    continue;
+                }
+            } else {
+                additions = additions.checked_sub(1)?;
+                if !name.starts_with("src/")
+                    || !matches!(
+                        name.rsplit_once('.'),
+                        Some((_, "ts" | "tsx" | "js" | "jsx"))
+                    )
+                    || name.ends_with(".d.ts")
+                {
+                    return None;
+                }
+            }
+            edits.insert(name.clone(), Arc::clone(new));
+        }
+        return Some(edits);
+    }
     for ((name, old), (path, new)) in previous.iter().zip(next) {
         if name != path {
             return None;
@@ -124,7 +155,7 @@ mod tests {
             .stdout
             .take()
             .ok_or_else(|| anyhow::anyhow!("missing pipe"))?;
-        let result = bounded(child, Duration::from_millis(20), move || {
+        let result = bounded(&mut child, Duration::from_millis(20), move || {
             pipe.read_to_end(&mut Vec::new())?;
             Ok(())
         });
@@ -158,6 +189,20 @@ mod tests {
         assert_eq!(data["binary"], json!([]));
         full(&build, &json!({"owner":"two","base":"./"}), &files)?;
         full(&build, &json!({"owner":"one","base":"/cdn/"}), &files)?;
+        files.insert("src/new.ts".into(), Arc::new("export const n=1".into()));
+        let data: Value = serde_json::from_slice(&build.encode(&options, &files)?)?;
+        assert_eq!(data["incremental"], true);
+        assert_eq!(
+            data["vite"],
+            json!({"src/app.ts":"b","src/new.ts":"export const n=1"})
+        );
+        files.insert(
+            "vite.config.ts".into(),
+            Arc::new("export default {}".into()),
+        );
+        full(&build, &options, &files)?;
+        files.remove("vite.config.ts");
+        files.remove("src/new.ts");
         files.remove("src/app.ts");
         full(&build, &options, &files)?;
         files.insert("src/other.ts".into(), Arc::new(String::new()));

@@ -1,9 +1,9 @@
-import {productionGraph} from './incremental.mjs';
+import {productionGraph,fullUpdates} from './incremental.mjs';
 import {snapshot} from './snapshot.mjs';
 import * as modules from 'node:module';
-import {resolve} from 'node:path';
+import {relative,resolve} from 'node:path';
 import {isDeepStrictEqual} from 'node:util';
-import {projectVite,buildOptions} from './vite-api.mjs';
+import {projectVite,buildOptions,barrelDefaults} from './vite-api.mjs';
 
 // Resolve framework integrations from the installed project. The web preset
 // deliberately ignores vite.config.*. Its options are never supplied by a client.
@@ -64,11 +64,10 @@ export async function closeBuilder(){
 }
 
 function changes(previous,next){
-  if(Object.keys(previous).length!==Object.keys(next).length)return;
+  if(Object.keys(previous).some(name=>!Object.hasOwn(next,name)))return;
   const edits=Object.create(null);
   for(const [name,data] of Object.entries(next)){
     if(previous[name]===data)continue;
-    if(!Object.hasOwn(previous,name))return;
     edits[name]=data;
   }
   return edits;
@@ -100,10 +99,31 @@ export async function buildSite(files,base='./',preset=false,binary=[],preview=f
   }
   if(edits&&Object.keys(edits).every(name=>
     /^src\/.*\.(?:[mc]?[jt]sx?|vue|css)$/.test(name)&&!active.configFiles.has(resolve(active.root,name)))){
+    const added=new Set(Object.keys(edits).filter(name=>!active.names.has(name)));
     if(active.accepts&&!active.accepts(edits))return restart;
+    let writes=edits;
+    if(added.size){
+      // A new file can shadow an existing extensionless import.
+      if(added.size>8||active.scansFiles)return restart;
+      if(active.graph&&(!active.graph.acceptsNew()||!Object.keys(edits).some(name=>
+        active.graph.contains(resolve(active.root,name)))))return restart;
+      // Put helpers on disk before the watcher sees the changed importer.
+      writes=Object.create(null);
+      for(const name of added){
+        if(!/\.[jt]sx?$/.test(name)||name.endsWith('.d.ts'))return restart;
+        const stem=name.slice(0,name.lastIndexOf('.'));
+        for(const path of active.names){
+          if(path===stem||path.startsWith(stem+'.')||path.startsWith(stem+'/'))return restart;
+        }
+        writes[name]=edits[name];
+      }
+      Object.assign(writes,edits);
+    }
+    if(!active.graph&&!active.fullUpdates(edits,added))return restart;
     const cwd=process.cwd();
     try{
-      active.sync(edits,binary);
+      active.sync(writes,binary);
+      for(const name of added)active.names.add(name);
       process.chdir(active.root);
       mark('sync');
       const output=await active.compile(mark,edits);
@@ -129,6 +149,7 @@ export async function buildSite(files,base='./',preset=false,binary=[],preview=f
     const options=!preset&&(preview||context)?buildOptions(vite,files):{};
     const config={
       root,base,logLevel:'silent',
+      ...(preview?{mode:'development'}:{}),
       ...options,
       ...(preset?{configFile:false,resolve:{alias:{'@':resolve('src')}}}:{}),
       build:{
@@ -140,6 +161,10 @@ export async function buildSite(files,base='./',preset=false,binary=[],preview=f
       },
       plugins:preset?webPreset(project,files):previewTools?[previewTools.bindings(root,files,project),previewTools.vueComponents(root,files)]:graph?.hooks??[],
     };
+    if(!preset&&!options.build?.rolldownOptions){
+      const defaults=barrelDefaults(vite,files);
+      if(defaults)config.plugins.push(defaults);
+    }
     if(!context){
       try{return collect(await build(config),mark)}
       catch(error){
@@ -155,7 +180,14 @@ export async function buildSite(files,base='./',preset=false,binary=[],preview=f
     const builder=await createBuilder(config,true);
     const environment=Object.values(builder.environments)[0];
     const deps=builder.config?.configFileDependencies??environment.config.configFileDependencies??[];
+    context.names=new Set(Object.keys(files));
+    context.fullUpdates=fullUpdates(vite,root,files,project);
     context.configFiles=new Set(deps.map(path=>resolve(root,path)));
+    // An added module can also change values computed at config load time.
+    const scan=/\b(?:readdir|opendir|glob)(?:Sync)?\b|['"](?:fast-glob|tinyglobby|globby)['"]/;
+    const configFile=builder.config?.configFile??environment.config.configFile;
+    if(configFile)context.configFiles.add(resolve(root,configFile));
+    context.scansFiles=[...context.configFiles].some(path=>scan.test(files[relative(root,path)]??''));
     mark('config');
     context.graph=graph;
     // Tailwind can retain removed utilities even after a watcher closes.

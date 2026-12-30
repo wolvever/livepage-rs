@@ -43,6 +43,9 @@ echo 'shared' > node_modules/a/index.js
   assert.deepEqual(pair.map(r=>r.dependencies.hit).sort(),[false,true]);
   const target=name=>realpath(join(dir,name,'node_modules/a'));
   assert.equal(await target('x'),await target('y'));
+  run('dev','--template','x','app','-d');
+  assert.equal(await target('app'),await target('x'));
+  assert.equal((await cache('app')).dependencies.hit,true);
   assert.equal((await cache('x')).dependencies.hit,true);
   assert.equal((await cache('z')).dependencies.hit,false);
   assert.notEqual(await target('x'),await target('z'));
@@ -52,6 +55,77 @@ echo 'shared' > node_modules/a/index.js
   await writeFile(join(dir,'x',lock),'next');
   assert.throws(()=>run('cache','x','--deps','shared'));
   assert.equal(await target('x'),await target('y'));
+});
+
+for(const manager of ['npm','pnpm'])test(manager+' resolves a stale lock in private staging and reuses it',async t=>{
+  const {dir,options}=await fixture(t);
+  const npm=manager==='npm',lock=npm?'package-lock.json':'pnpm-lock.yaml';
+  const mismatch=npm?'npm error code EUSAGE\\nnpm error npm ci can only install packages when your package.json and package-lock.json or npm-shrinkwrap.json are in sync.':'ERR_PNPM_OUTDATED_LOCKFILE Cannot install with "frozen-lockfile" because pnpm-lock.yaml is not up to date with package.json';
+  await writeFile(join(dir,manager),`#!/bin/sh
+if [ "$1" = "--version" ]; then echo 10; exit; fi
+echo "$@" >> "${dir}/installs"
+test "$npm_config_ignore_scripts" = true || exit 5
+${npm?'':'test -f pnpm-workspace.yaml || exit 6'}
+if [ "$1" = ci ] || [ "$2" = --frozen-lockfile ]; then
+  echo partial > tmp
+  printf '%b\\n' '${mismatch}' ${npm?'>&2':''}
+  exit 1
+fi
+test ! -e tmp || exit 7
+echo resolved > ${lock}
+mkdir -p node_modules/demo
+`,{mode:0o755});
+  const manifest='{"dependencies":{"demo":"1.0.0"}}';
+  for(const name of ['x','y']){
+    const app=join(dir,name);
+    await mkdir(app);
+    await writeFile(join(app,'package.json'),manifest);
+    await writeFile(join(app,lock),'original');
+    if(!npm)await writeFile(join(app,'pnpm-workspace.yaml'),'packages: []');
+    await writeFile(join(app,'index.html'),'<h1>Ready</h1>');
+  }
+  options.env.npm_config_ignore_scripts='true';
+  const cache=name=>promisify(execFile)(bin,['cache',name,'--deps','shared','--json'],options);
+  const pair=(await Promise.all(['x','y'].map(cache))).map(r=>JSON.parse(r.stdout).dependencies);
+  assert.deepEqual(pair.map(r=>r.hit).sort(),[false,true]);
+  assert.ok(pair.every(r=>r.reconciled && r.key===pair[0].key));
+  for(const name of ['x','y']){
+    assert.equal(await readFile(join(dir,name,lock),'utf8'),'original');
+    assert.equal(await readFile(join(dir,name,'package.json'),'utf8'),manifest);
+  }
+  const result=execFileSync(bin,['cache','x','--deps','shared'],options);
+  assert.match(result,/out of sync/);
+  const calls=(await readFile(join(dir,'installs'),'utf8')).trim().split('\n');
+  assert.equal(calls.length,2);
+  assert.match(calls[0],npm?/^ci /:/--frozen-lockfile/);
+  assert.match(calls[1],npm?/^install /:/--no-prefer-frozen-lockfile/);
+});
+
+test('install failures outside manifest drift never relax the lock',async t=>{
+  const {dir,options}=await fixture(t);
+  const app=join(dir,'app');
+  await mkdir(app);
+  await writeFile(join(app,'package.json'),'{}');
+  await writeFile(join(app,'index.html'),'<h1>Ready</h1>');
+  for(const [manager,lock,error] of [
+    ['npm','package-lock.json','npm error code EUSAGE: npm ci requires an existing lock'],
+    ['pnpm','pnpm-lock.yaml','ERR_PNPM_TARBALL_INTEGRITY checksum mismatch']
+  ]){
+    await writeFile(join(app,lock),'original');
+    await writeFile(join(dir,manager),`#!/bin/sh
+if [ "$1" = "--version" ]; then echo 10; exit; fi
+echo "$@" >> "${dir}/${manager}.log"
+echo '${error}' >&2
+exit 1
+`,{mode:0o755});
+    const r=spawnSync(bin,['cache','app','--deps','shared','--json'],options);
+    assert.equal(r.status,1);
+    assert.ok(JSON.parse(r.stdout).error.includes(error));
+    assert.equal((await readFile(join(dir,manager+'.log'),'utf8')).trim().split('\n').length,1);
+    await rm(join(app,lock));
+  }
+  assert.ok((await readdir(join(dir,'shared'))).every(n=>n.endsWith('.lock')));
+  await assert.rejects(realpath(join(app,'node_modules')));
 });
 
 test('wait once per browser action without replaying earlier events',async t=>{
@@ -385,6 +459,7 @@ test('optional precompilation keeps named imports tree-shakable',async t=>{
   t.after(()=>rm(dir,{recursive:true,force:true}));
   for(const name of ['lucide-react','date-fns'])await mkdir(join(dir,'node_modules',name),{recursive:true});
   const manifest=JSON.stringify({dependencies:{'lucide-react':'*','date-fns':'*'}});
+  assert.equal(catalog(dir,{'src/routes.ts':'import(`./pages/${name}.ts`)'}),null);
   const code=src=>catalog(dir,{'package.json':manifest,'src/App.tsx':src}).code();
   assert.match(await code('export default ()=>null'),/import\("lucide-react"\)/);
   const initial=await code("import {Pencil as Edit} from 'lucide-react';export default ()=> <Edit/>");

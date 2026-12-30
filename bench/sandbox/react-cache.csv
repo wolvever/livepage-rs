@@ -1,0 +1,17 @@
+slot,prepare_preview_ms,upgrade_to_production_ms,prepare_both_ms,zip_ms,new_path_zip_ms,desktop,mobile,exceptions,local_failures,action
+0,3727,1965,5921,21,17,ok,ok,0,0,no-control
+1,1950,1656,3726,14,11,ok,ok,0,0,choice
+2,6354,3131,9653,32,30,ok,ok,0,0,no-control
+3,3769,1572,5635,17,13,ok,ok,0,0,no-control
+4,3714,1474,5303,15,12,ok,ok,0,0,expand
+5,3894,1413,5521,13,11,ok,ok,0,0,tab
+6,3742,1534,5485,14,14,ok,ok,0,0,no-control
+7,4148,1424,5613,15,14,ok,ok,0,0,expand
+8,3886,1497,4991,14,12,ok,ok,0,0,input
+9,3985,1403,5491,15,12,ok,ok,0,0,no-control
+10,3733,1424,5617,14,14,ok,ok,0,0,input
+11,3584,1441,5507,13,13,ok,ok,0,0,no-control
+12,4109,1642,5641,15,13,ok,ok,0,0,no-control
+13,3907,1602,5741,15,13,ok,ok,0,0,no-control
+14,4072,1514,5554,15,15,ok,ok,0,0,no-control
+15,4265,1870,6591,16,14,ok,ok,0,0,no-control

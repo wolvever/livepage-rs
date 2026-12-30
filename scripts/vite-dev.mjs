@@ -4,10 +4,12 @@ import {createServer as http} from 'node:http';
 import {createRequire} from 'node:module';
 import * as modules from 'node:module';
 import {resolve} from 'node:path';
-import {entries,externalMap,generatedAtBoot,warmGraph,sourceCache,profileHooks} from './vite-warm.mjs';
+import {entries,bootstrapReload,dependencyMap,externalMap,generatedAtBoot,warmGraph,sourceCache,profileHooks} from './vite-warm.mjs';
 import {projectVite} from './vite-api.mjs';
 import {createInterface} from 'node:readline';
 import {once} from 'node:events';
+import {devSlot,customOptimizer} from './vite-cache.mjs';
+import {parallelCss} from './vite-css.mjs';
 import {snapshot} from './snapshot.mjs';
 import {respond} from './worker-output.mjs';
 
@@ -35,15 +37,17 @@ async function main(){
     console.error(`livepage vite-${phase} ${(now-previous).toFixed(2)} ms`);
     previous=now;
   }
-  const {files,binary,private:isolated,layer,slot,host}=JSON.parse(first.value);
+  const {files,binary,private:isolated,layer,slot,host,parallelStyles}=JSON.parse(first.value);
   // Local sessions own a directory lease. Keep optimized dependencies outside
   // the disposable revision, and let the project version validate its cache.
-  const cacheDir=slot?resolve(slot,'vite'):resolve('.livepage','vite');
+  const mount=isolated?undefined:process.env.LIVEPAGE_VITE_MOUNT;
   if ((!isolated||slot) && !process.env.NODE_COMPILE_CACHE && !process.env.NODE_DISABLE_COMPILE_CACHE)
-    modules.enableCompileCache?.(resolve(slot??'.livepage','bytecode'));
+    modules.enableCompileCache?.(resolve(slot||process.env.LIVEPAGE_CACHE_DIR||'.livepage','bytecode'));
   const {createServer,version}=await projectVite(project);
   profile('import');
+  const lease=!isolated&&!mount&&!layer?devSlot(process.cwd(),files,process.env.LIVEPAGE_CACHE_DIR):undefined;
   await snapshot(files,binary,async (root,sync)=>{
+    const cacheDir=lease?.cache??(slot?resolve(slot,'vite'):mount?resolve('.livepage','vite'):resolve(root,'.vite-cache'));
     profile('snapshot');
     const server=http();
     let owner=host;
@@ -65,6 +69,7 @@ async function main(){
     const bundled=process.env.LIVEPAGE_VITE_BUNDLED==='1'&&(major>8||major===8&&minor>=1);
     const cache=sourceCache(root);
     const starts=entries(root);
+    const bootstrap=new Map(starts.map(url=>[resolve(root,url.slice(1)),files[url.slice(1)]]));
     let vite,warming;
     const started=performance.now();
     const timings=process.env.LIVEPAGE_PROFILE==='1'?[{
@@ -78,8 +83,11 @@ async function main(){
     const preparing=new Set();
     const updates={
       name:'livepage-snapshot',enforce:'post',
-      hotUpdate({server,type,timestamp,modules}){
+      ...(major>=8&&!bundled?{transform:dependencyMap}:{}),
+      hotUpdate({server,type,timestamp,modules,file}){
         const client=this.environment;
+        if(type==='update'&&client===server.environments?.client&&bootstrap.has(file)&&
+          bootstrapReload(client,starts,modules,timestamp,bootstrap.get(file)))return [];
         if(!managed||type!=='update'||client!==server.environments?.client||
           !client?.config?.dev?.preTransformRequests||!server.ws?.clients?.size||modules.length>4)return;
         // HMR runs after the hooks. Only overlap confirmed self-accepting
@@ -103,6 +111,7 @@ async function main(){
       config(config){
         // Integrations that generate files or install their own listeners
         // require real file events, including writes outside sync().
+        if(lease?.packages&&customOptimizer(config,project,lease.packages))config.cacheDir=resolve(root,'.vite-cache');
         const extensions=config.plugins?.flat(Infinity).filter(p=>p&&!p.name?.startsWith('livepage-'))??[];
         const custom=extensions.some(p=>p?.configureServer||p?.handleHotUpdate||p?.hotUpdate);
         managed=major>=6&&!bundled&&!config.experimental?.bundledDev&&!custom&&config.server?.watch===undefined;
@@ -113,7 +122,8 @@ async function main(){
     };
     try{
       vite=await createServer({root,base:'/site/',logLevel:'error',clearScreen:false,
-        cacheDir,plugins:[...timings,updates,cache.hook],
+        cacheDir,plugins:[...timings,updates,cache.hook,
+          parallelStyles&&!isolated&&!bundled&&major===8&&parallelCss(root,files,project)],
         ...(bundled?{experimental:{bundledDev:true}}:{}),
         server:{middlewareMode:true,host:'127.0.0.1',open:false,cors:false,
           ...(parseInt(version)>=8?{ws:socket}:{hmr:socket})}});
@@ -130,7 +140,13 @@ async function main(){
             console.error('livepage vite-graph '+(performance.now()-t).toFixed(2)+' ms');
         });
       }
+      // Publish the compiler bytecode to a subsequent build worker while
+      // the preview is still open. Keep disk writes off the first request.
+      let flush;
+      if(!isolated&&modules.flushCompileCache&&modules.getCompileCacheDir?.())
+        flush=setTimeout(()=>{flush=undefined;modules.flushCompileCache()},1500).unref();
       server.on('request',(req,res)=>{
+        flush?.refresh();
         if(isolated&&(!owner||req.headers['x-livepage-workspace']!==owner)){
           res.writeHead(403).end();
           return;
@@ -179,6 +195,7 @@ async function main(){
           const path=resolve(root,name);
           if(added.has(name)||value==null||!/^src\/.*\.(?:[mc]?[jt]sx?|vue)$/.test(name)
             ||!vite.moduleGraph.getModulesByFile(path)?.size)discard('module '+name);
+          if(bootstrap.has(path))bootstrap.set(path,value);
           written.add(path);
         }
         if(reset&&!reusable)throw Error('Changed graph requires a fresh workspace');
@@ -207,7 +224,7 @@ async function main(){
       await vite?.close();
       await warming;
     }
-  },isolated?undefined:process.env.LIVEPAGE_VITE_MOUNT,layer?{layer,slot}:undefined);
+  },mount,layer?{layer,slot}:undefined,undefined,lease);
 }
 // On a rejected reset or failed startup the worker cannot accept another
 // request. Flush the error and release its slot even if project timers remain.

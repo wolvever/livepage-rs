@@ -360,7 +360,25 @@ fn inspect(client: &Client, mut args: Vec<String>) -> Result<Value> {
     if let Some(selector) = args.first() {
         query["selector"] = json!(selector);
     }
+    let start = std::time::Instant::now();
     let mut result = client.call("preview", &query)?;
+    // A second watcher batch can supersede the server's inferred revision.
+    // Retry one read with the original file hash and the remaining wait budget.
+    if result["code"] == "stale_revision"
+        && result["started"] == false
+        && result["completed"] == 0
+        && query.get("after").is_some()
+        && ["base", "steps", "reload", "route", "viewport"]
+            .iter()
+            .all(|key| query.get(*key).is_none())
+    {
+        let wait = std::time::Duration::from_millis(query["waitMs"].as_u64().unwrap_or(2000));
+        let remaining = wait.saturating_sub(start.elapsed()).as_millis();
+        if remaining > 0 {
+            query["waitMs"] = json!(remaining);
+            result = client.call("preview", &query)?;
+        }
+    }
     if let Some(file) = file
         && let Some(data) = result["png"].take().as_str()
     {

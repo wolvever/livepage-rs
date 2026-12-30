@@ -46,7 +46,7 @@ fn open(
 ) -> Result<(
     std::net::TcpListener,
     Shared,
-    notify::RecommendedWatcher,
+    files::Watch,
     Arc<SessionFile>,
     Value,
 )> {

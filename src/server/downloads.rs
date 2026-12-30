@@ -125,6 +125,38 @@ pub(super) fn version_modules(
     Some(Arc::new(result))
 }
 
+// A changed bootstrap remounts React but keeps the original Vite graph.
+// Use the same immutable URLs as the first visit, including import maps.
+// Any other HTML or asset change must use the ordinary revision instead.
+fn entry_document(
+    site: &crate::project::Site,
+    initial: &crate::project::Site,
+    versioned: &str,
+) -> Option<Arc<String>> {
+    use crate::prepared::rewrite::ENTRY_TAG;
+    let script = site.get("__lp_entry.js")?;
+    let (before, after) = site.get("index.html")?.split_once(ENTRY_TAG)?;
+    let original = initial.get("index.html")?;
+    if original.strip_prefix(before)? != after
+        || initial.contains_key("__lp_entry.js")
+        || site.len() != initial.len() + 1
+        || !initial.iter().all(|(path, data)| {
+            path == "index.html" || site.get(path).is_some_and(|asset| Arc::ptr_eq(asset, data))
+        })
+    {
+        return None;
+    }
+    // version_modules already rejected CSP, integrity and extra scripts.
+    let at = versioned.find(r#"<script type="module" crossorigin src="/site/"#)?;
+    let mut html = versioned.to_owned();
+    if script.len() <= 32 * 1024 && inline_script(script) {
+        html.insert_str(at, &format!("<script>{script}</script>"));
+    } else {
+        html.insert_str(at, ENTRY_TAG);
+    }
+    Some(Arc::new(html))
+}
+
 pub(super) fn version(digest: &[u8; 32], name: &str) -> String {
     format!(
         "?lp={}",
@@ -194,7 +226,18 @@ pub(super) async fn site_file(
         let replacement = original
             .filter(|t| frame.as_ref().is_some_and(|f| Arc::ptr_eq(f, &t.initial)))
             .and_then(|t| t.preview.get(&name));
-        let data = replacement.unwrap_or(data);
+        let entry = (name == "index.html" && replacement.is_none())
+            .then(|| {
+                let frame = frame.as_ref()?;
+                let template = app.template.as_ref()?;
+                entry_document(
+                    frame.site.as_deref()?,
+                    template.initial.site.as_deref()?,
+                    template.preview.get(&name)?,
+                )
+            })
+            .flatten();
+        let data = replacement.or(entry.as_ref()).unwrap_or(data);
         let version = uri.query().and_then(|q| q.strip_prefix("lp=")).filter(|_| {
             name.starts_with("assets/") && (name.ends_with(".js") || name.ends_with(".css"))
         });

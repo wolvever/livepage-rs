@@ -20,7 +20,7 @@ fn parse(source: &str) -> Option<Module> {
     parse_module(source, TsSyntax::default())
 }
 
-fn parse_module(source: &str, syntax: TsSyntax) -> Option<Module> {
+pub(super) fn parse_module(source: &str, syntax: TsSyntax) -> Option<Module> {
     let file = SourceMap::default().new_source_file(FileName::Anon.into(), source.to_owned());
     let mut errors = Vec::new();
     let module = parse_file_as_module(
@@ -179,7 +179,7 @@ pub(super) fn unmodified(path: &str) -> bool {
 
 // Inlining a helper with module-level effects could create a second singleton.
 // Only instantiate declarations. Leave full module semantics to Vite.
-pub(super) fn functions(source: &str) -> Option<Vec<String>> {
+pub(crate) fn functions(source: &str) -> Option<Vec<String>> {
     let mut names = vec![];
     for item in parse(source)?.body {
         let ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(export)) = item else {
@@ -213,6 +213,22 @@ struct Boundary {
     path: String,
     chunk: Weak<String>,
     imports: Imports,
+    entry: Option<Entry>,
+}
+
+struct Entry {
+    order: Vec<String>,
+    tokens: Arc<String>,
+}
+
+impl Entry {
+    fn retains_order(&self, before: &Imports, after: &Unit) -> bool {
+        after
+            .static_imports()
+            .iter()
+            .filter(|id| before.contains_key(*id))
+            .eq(&self.order)
+    }
 }
 
 impl Boundary {
@@ -221,7 +237,7 @@ impl Boundary {
         site: &Site,
         name: &str,
         old: &str,
-        compile_old: impl FnOnce() -> Option<Unit>,
+        compile_old: impl FnOnce(bool) -> Option<Unit>,
     ) -> Option<Arc<Self>> {
         if let Some(saved) = slot {
             let chunk = site.get(&saved.path)?;
@@ -236,15 +252,22 @@ impl Boundary {
             "module"
         };
         let hash = sha256(&format!("{name}\0{old}"));
-        let key = format!("lp-{kind}-{}", &hash[..32]);
-        let (path, chunk) = site
-            .iter()
-            .find(|(p, src)| p.ends_with(".js") && src.contains(&key))?;
-        let unit = compile_old()?;
+        let (key, path, chunk) = [kind, "entry"].into_iter().find_map(|k| {
+            let key = format!("lp-{k}-{}", &hash[..32]);
+            site.iter()
+                .find(|(p, src)| p.ends_with(".js") && src.contains(&key))
+                .map(|(path, chunk)| (key, path, chunk))
+        })?;
+        let unit = compile_old(key.starts_with("lp-entry-"))?;
         if unit.vite {
             return None;
         }
+        let entry = key.starts_with("lp-entry-").then(|| Entry {
+            order: unit.static_imports().to_vec(),
+            tokens: Arc::clone(&unit.tokens),
+        });
         let boundary = Arc::new(Self {
+            entry,
             key,
             path: path.clone(),
             chunk: Arc::downgrade(chunk),
@@ -263,6 +286,9 @@ pub struct Pending {
     // Keep the immutable module source for the first logic edit after a label.
     label: Option<Arc<String>>,
     boundary: Option<Arc<Boundary>>,
+    module: Option<Arc<String>>,
+    // A stylesheet update must leave the owning React boundary intact.
+    style: Option<(String, Arc<String>)>,
     added: BTreeSet<String>,
 }
 
@@ -296,7 +322,16 @@ impl Pending {
                 continue;
             }
             if let Some(old) = draft.shared_text(key).filter(|_| !added.contains(key)) {
-                if let Some(p) = &pending {
+                if let Some(p) = &mut pending {
+                    if edit.changes.len() == 1
+                        && key.ends_with(".css")
+                        && (p.boundary.is_some() || p.label.is_some())
+                        && (p.name.ends_with(".tsx") || p.name.ends_with(".jsx"))
+                        && added == p.added
+                    {
+                        p.style = Some((key.clone(), old));
+                        continue;
+                    }
                     if key != &p.name && !p.added.contains(key) {
                         return None;
                     }
@@ -307,6 +342,8 @@ impl Pending {
                         old,
                         label: None,
                         boundary: None,
+                        module: None,
+                        style: None,
                         added: BTreeSet::new(),
                     });
                 }
@@ -318,6 +355,10 @@ impl Pending {
         pending.base = draft.revision;
         pending.added = added;
         Some(pending)
+    }
+
+    pub(crate) fn entry_module(&self) -> Option<(&str, &str)> {
+        Some((&self.name, self.module.as_deref()?.as_str()))
     }
 
     // For configurations with asset and development integrations, leave
@@ -337,9 +378,16 @@ impl Pending {
         transforms: crate::inputs::Transforms,
         manifest: Option<&str>,
     ) -> Option<Site> {
+        self.module = None;
         let site = page.site;
         if transforms.scripts && !(transforms.prepared_react && self.prepared_react()) {
             return None;
+        }
+        if let Some((path, old)) = self.style.take() {
+            if transforms.scripts {
+                return None;
+            }
+            return super::rewrite::stylesheet(site, &path, &old, &draft.text(&path)?);
         }
         let name = &self.name;
         let old = &self.old;
@@ -381,20 +429,55 @@ impl Pending {
             }
             return self.vue_component(tools, site, &new, rules);
         }
-        let before = Boundary::get(&mut self.boundary, site, name, old, || {
+        let before = Boundary::get(&mut self.boundary, site, name, old, |entry| {
+            if entry {
+                return rules.compile(name, old).ok();
+            }
             rules
                 .compile(name, &super::factories::bind(site, name, old)?)
                 .ok()
         })?;
+        if let Some(entry) = &before.entry {
+            if rules.replaces_source(name)
+                || site.contains_key(binding::SCRIPT)
+                || new
+                    .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '$')
+                    .any(|id| matches!(id, "require" | "__env"))
+                || new.contains("@jsx")
+            {
+                return None;
+            }
+            let after = rules.compile(name, &new).ok()?;
+            if after.vite
+                || after.code.contains("import(")
+                || after.code.contains("import.meta")
+                || after.code.contains("exports.")
+                || after.code.contains("await ")
+                || !entry.retains_order(&before.imports, &after)
+            {
+                return None;
+            }
+            return super::rewrite::Replacement {
+                name,
+                key: &before.key,
+                entry_tokens: Some(&entry.tokens),
+                added: &self.added,
+                rules,
+                before: &before.imports,
+                after: &after,
+            }
+            .patch_entry(site, draft, &mut self.module);
+        }
         let key = &before.key;
-        if let Some(script) = site.get(binding::SCRIPT)
-            && (!binding::active(site)
-                || !(script.starts_with("/*lp-css*/")
-                    || self.label.is_some() && script.starts_with("globalThis.__lpValues=")
-                    || script.starts_with(&format!("globalThis.__lpComponents={{\"{key}\":"))
-                    || script.starts_with(&format!("globalThis.__lpEdit={{key:\"{key}\""))))
-        {
-            return None;
+        let (style, script) = super::rewrite::parts(site)?;
+        if site.contains_key(binding::SCRIPT) {
+            let owned = !style.is_empty() && script.is_empty()
+                || self.label.is_some() && script.starts_with("globalThis.__lpValues=")
+                || script.starts_with(&format!("globalThis.__lpComponents={{\"{key}\":"))
+                || script.starts_with(&format!("globalThis.__lpEdit={{key:\"{key}\""));
+            if !binding::active(site) || !owned {
+                return None;
+            }
         }
         let after = rules
             .compile(name, &super::factories::bind(site, name, &new)?)
@@ -405,6 +488,7 @@ impl Pending {
         if let Some(page) = (super::rewrite::Replacement {
             name,
             key,
+            entry_tokens: None,
             added: &self.added,
             rules,
             before: &before.imports,
@@ -454,13 +538,17 @@ impl Pending {
             return None;
         }
         let code = after.code;
-        binding::apply(
-            site,
-            format!(
-                r#"globalThis.__lpComponents={{"{key}":lookup=>{{const require=id=>{{{deps}return lookup(id)}};const exports={{}};{code}
-return exports.default}}}};"#
-            ),
-        )
+        let factory = format!(
+            r#"lookup=>{{const require=id=>{{{deps}return lookup(id)}};const exports={{}};{code}
+return exports.default}}"#
+        );
+        // CSS updates replay this script for browsers that skipped a revision.
+        // Keep the same factory on a live page so React retains local state.
+        let version = sha256(&factory);
+        let component = format!(
+            r#"globalThis.__lpComponents={{"{key}":globalThis.__lpComponents?.version==="{version}"?globalThis.__lpComponents["{key}"]:{factory},version:"{version}"}};"#
+        );
+        super::rewrite::combined(site, style, component)
     }
 
     fn helper(
@@ -555,7 +643,7 @@ return exports.default}}}};"#
             unit.imports.remove("vue");
             (!unit.vite && sfc.css.is_empty()).then_some(unit)
         };
-        let before = Boundary::get(&mut self.boundary, site, name, &self.old, || build(old))?;
+        let before = Boundary::get(&mut self.boundary, site, name, &self.old, |_| build(old))?;
         let prefix = format!(r#"globalThis.__lpVue={{"{}":"#, before.key);
         if site
             .get(binding::SCRIPT)
@@ -653,6 +741,25 @@ return exports.default}}}};"#
 #[cfg(test)]
 mod tests {
     use super::{Draft, Site, functions, standalone};
+
+    #[test]
+    fn entry_keeps_existing_side_effects_in_order() {
+        let compile = |code| livepage_rs::compile("start.tsx", code).unwrap();
+        let before = compile("import './a.css';import './b.css'");
+        let entry = super::Entry {
+            order: before.static_imports().to_vec(),
+            tokens: before.tokens,
+        };
+        assert!(entry.retains_order(
+            &before.imports,
+            &compile("import './a.css';import './b.css';import './new'")
+        ));
+        assert!(!entry.retains_order(
+            &before.imports,
+            &compile("import './b.css';import './a.css'")
+        ));
+        assert!(!entry.retains_order(&before.imports, &compile("import './a.css'")));
+    }
 
     #[test]
     fn repeated_logic_edits_reuse_only_the_original_component_imports() {
@@ -766,6 +873,8 @@ mod tests {
             old: String::new().into(),
             label: None,
             boundary: None,
+            module: None,
+            style: None,
             added: Default::default(),
         };
         let rules = livepage_rs::Rules::parse("export default {define:{TOTAL:42}}").unwrap();

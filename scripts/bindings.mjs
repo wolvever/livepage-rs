@@ -58,6 +58,14 @@ const runtime={
     };
     globalThis.__lpApply=()=>globalThis.__lpReady=load(globalThis.__lpEdit);
     if(globalThis.__lpEdit)globalThis.__lpApply();
+    // An entry owns the document. Never run both bootstraps in one realm.
+    export function start(key,imports,env){
+      const patch=globalThis.__lpEntry;
+      if(!patch||patch.key!==key)return false;
+      const deps=imports();
+      patch.run(id=>id==='react'?React:id==='react/jsx-runtime'?jsx:deps[id],env);
+      return true;
+    }
     export function component(key,original,imports){
       let current=original,version;
       const snapshot=()=>{
@@ -187,6 +195,38 @@ function factories(tree,src,name){
   return [...refs.values()];
 }
 
+// Keep static imports in the original Vite graph. Only an unexported
+// bootstrap can be replaced without invalidating its importers.
+function entryBoundary(body,src,name,changes,used){
+  const first=body.find(n=>n.type!=='ImportDeclaration');
+  if(!first||!body.some(n=>n.type==='ImportDeclaration'&&n.source.value==='react-dom/client')||
+      body.some(n=>n.type.startsWith('Export')||n.type==='ImportDeclaration'&&n.start>first.start)||
+      /\b(?:await|__LpStart|__lpEntry)\b/.test(src))return;
+  const deps=new Map();
+  for(const n of body){
+    if(n===first)break;
+    if(n.importKind==='type')continue;
+    const id=n.source.value;
+    if(id==='react'||id==='react/jsx-runtime')continue;
+    if(deps.has(id))return;
+    const fields=[];
+    let ns;
+    for(const spec of n.specifiers){
+      if(spec.importKind==='type'||!used.has(spec.local.name))continue;
+      if(spec.type==='ImportNamespaceSpecifier'){ns=spec.local.name;continue}
+      const prop=spec.imported?.name??spec.imported?.value??'default';
+      // SWC reads properties on each use. Preserve mutable ESM exports.
+      fields.push('get ['+JSON.stringify(prop)+'](){return '+spec.local.name+'}');
+    }
+    deps.set(id,ns??'{__esModule:true,'+fields.join(',')+'}');
+  }
+  const key='lp-entry-'+createHash('sha256').update(name+'\0'+src).digest('hex').slice(0,32);
+  const refs=Array.from(deps,([id,value])=>'['+JSON.stringify(id)+']:'+value);
+  changes.push({start:first.start,end:first.start,code:"\nimport {start as __LpStart} from 'livepage:react';\n"+
+    'if(!__LpStart("'+key+'",()=>({'+refs.join(',')+'}),import.meta.env)){\n'});
+  changes.push({start:src.length,end:src.length,code:'\n}'});
+}
+
 // Retain project imports so the replacement shares the original React.
 function boundary(body,src,name,changes,used){
   const exported=body.find(n=>n.type==='ExportDefaultDeclaration');
@@ -260,6 +300,7 @@ export function bindings(root,files,project,automatic=true){
         const used=new Set();
         reactLeaves(parsed,add,used);
         if(!src.includes('__LpComponent'))boundary(parsed.program.body,src,name,changes,used);
+        if(imports&&files['index.html']?.includes(name))entryBoundary(parsed.program.body,src,name,changes,used);
         if(changes.length)src+="\nimport {LiveText as __LpText} from 'livepage:react';";
       }
     }catch{return}

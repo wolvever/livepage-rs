@@ -15,7 +15,7 @@ use swc_core::{
 };
 
 pub(crate) const SCRIPT: &str = "__lp_value.js";
-const SIGNAL: &str = "dispatchEvent(new Event('lp:value'));";
+pub(super) const SIGNAL: &str = "dispatchEvent(new Event('lp:value'));";
 const TAG: &str = r#"<script src="/site/__lp_value.js"></script>"#;
 
 // Only the immutable starter frame shares hits between workspaces. Cache
@@ -184,10 +184,13 @@ pub(super) fn leaf<'a>(
         return None;
     }
     let site = page.site;
-    if let Some(previous) = site.get(SCRIPT)
-        && (!active(site) || !previous.starts_with(&format!("globalThis.__lpValues={{\"{key}\":")))
-    {
-        return None;
+    let (style, previous) = super::rewrite::parts(site)?;
+    if site.contains_key(SCRIPT) {
+        let owned = previous.starts_with(&format!("globalThis.__lpValues={{\"{key}\":"))
+            || !style.is_empty() && previous.is_empty() && !name.ends_with(".vue");
+        if !active(site) || !owned {
+            return None;
+        }
     }
     // The previous interpolation can itself use Math. Only declarations
     // outside the replaced child could shadow the global in the new code.
@@ -206,8 +209,10 @@ pub fn patch(page: Page<'_>, name: &str, old: &str, new: &str) -> Option<Site> {
 }
 
 pub(super) fn value(site: &Site, key: &str, code: &str) -> Option<Site> {
-    apply(
+    let (style, _) = super::rewrite::parts(site)?;
+    super::rewrite::combined(
         site,
+        style,
         format!("globalThis.__lpValues={{\"{key}\":({code})}};"),
     )
 }
@@ -215,9 +220,12 @@ pub(super) fn value(site: &Site, key: &str, code: &str) -> Option<Site> {
 // Keep the standalone script for a full reload. A mounted preview can
 // receive a literal as data. Never interpret a computed expression here.
 pub fn literal(script: &str) -> Option<(&str, String)> {
+    literal_body(script.strip_suffix(SIGNAL)?)
+}
+
+pub(super) fn literal_body(script: &str) -> Option<(&str, String)> {
     let body = script
         .strip_prefix("globalThis.__lpValues={\"")?
-        .strip_suffix(SIGNAL)?
         .strip_suffix(")};")?;
     let (key, code) = body.split_once("\":(")?;
     if !key.starts_with("lp-") || !code.starts_with('"') {

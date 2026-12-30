@@ -15,7 +15,8 @@ function candidates(){
 
 export function catalog(root,files){
   const paths=Object.keys(files);
-  const glob=paths.some(p=>/\.[jt]sx?$/.test(p)&&/import\.meta\.glob|require\.context/.test(files[p]));
+  const glob=paths.some(p=>/\.(?:[mc]?[jt]sx?|vue)$/.test(p)&&
+    /\bimport\s*\.\s*meta\s*\.\s*glob|require\.context|\b(?:import|new\s+URL)\s*\((?!\s*['"])/.test(files[p]));
   if(glob)return null;
   const tailwind=paths.some(p=>p.endsWith('.css')&&files[p].includes('@tailwind utilities'));
   const manifest=JSON.parse(files['package.json']??'{}');
