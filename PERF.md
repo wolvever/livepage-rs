@@ -1,6 +1,112 @@
 # LivePage preview performance
 
+## Cold launch and immediate replacement with 1,000 workspaces
+
+**Immediate replacement met the 100 ms target. Cold launch missed it.**
+All 40 replacements returned the correct visible app text in under 87 ms
+with no sleep after closing the previous workspace. Starting LivePage
+and Chrome from scratch, opening 1,000 workspaces and reading the first
+visible text took **411.96 ms p95**. The 5.46 ms check after readiness
+excludes almost all startup work.
+
+| Operation | Samples per version | Main `8a51dbf` p95, ms | Revised p95, ms |
+| --- | ---: | ---: | ---: |
+| Spawn to service listening | 40 | 30.95 | 40.17 |
+| Spawn to all 1,000 admissions | 40 | 639.87 | 204.23 |
+| Spawn through visible text, including admission and Chrome | 40 | 818.71 | **411.96** |
+| Visible text check after readiness | 40 | 12.24 | 5.46 |
+| Immediate replacement request through visible text | 40 | 402.18 | **53.16** |
+| Same replacement including DELETE | 40 | 403.05 | **54.21** |
+| Live read during replacement cycles | 4,000 | 2.01 | 1.50 |
+| Separate PNG crop | 40 | 66.85 | 34.84 |
+| Durable TSX text save through visible text and matching saved revision | 40 | 5.70 | 9.04 |
+| Replacement after a one-second preparation interval | 40 | 10.36 | 10.96 |
+| Durable save in the one-second case | 40 | 7.92 | 7.37 |
+
+The previous 962.39 and 504.47 ms results were from another sandbox run.
+The comparison above reruns that release on the same pod as the new code.
+Startup phases overlap. Each total uses times from the same launch before
+taking p95. The first replacements in the two series took 41.90 and
+40.64 ms. The slowest took 86.20 ms.
+
+**Why startup remains slow.** Reading the cache avoids a Vite build. It
+still leaves 1,000 listeners, credentials, a fresh browser and a real app
+to start. Even the fastest batch returned all credentials at 157.35 ms
+from spawn. A separate Chrome trace saw the 1.22 MB JavaScript entry
+and 104 KB of CSS arrive in about 10 ms. The new renderer still had to
+evaluate the modules, run React and lay out the page before a live check
+could pass. The service prints its URL well before that.
+
+Ten separate profiled launches per version put the largest remaining wait
+in the app warmup. Median browser launch fell from 214 to 46 ms, context
+setup from 137 to 26 ms, and loading the outer document from 29 to 20 ms.
+From that point to the warmup response took 361 → 254 ms, including the
+overlapping spare setup on the revised path. Reading and parsing the
+compiled cache took about 20 ms in both versions.
+
+**What changed.** The old service spent much of startup processing 1,000
+individual HTTP requests. A single `POST /v2/workspaces` with
+`{"count":1000}` now creates 1,000 separate origins and credentials. The
+server yields between groups of socket binds so Chrome can load the app.
+Linux now finds the installed Chrome Headless Shell automatically. The
+inspector loads a clean successor before the current owner closes. It
+can overlap a second load during bursts. It checks the live DOM again
+on every request. Chrome never hands a used context to another workspace.
+
+| Browser and admission path | Cold p95, ms | Immediate p95, ms | CPU ms per cycle | Peak cycle total MiB |
+| --- | ---: | ---: | ---: | ---: |
+| Main, Chromium 156, 1,000 requests | 818.71 | 402.18 | 1,417 | 3,235 |
+| Main, Headless Shell 158, 1,000 requests | 505.88 | 220.95 | 419 | 3,107 |
+| Revised, Headless Shell 158, 1,000 requests | 515.75 | 73.31 | 439 | 3,186 |
+| Revised, Chromium 156, one batch | 729.53 | 387.75 | 1,404 | 3,160 |
+| Revised, Headless Shell 158, one batch | 411.96 | 53.16 | 437 | 3,169 |
+
+The three middle rows are separate controls with 20 launches and 20
+replacements each. On the same shell and request pattern, overlap improved
+replacement latency but slightly increased cold time, CPU and memory.
+The largest CPU saving came from changing browsers. With full Chromium
+the inspector keeps only one page and misses the replacement target.
+Browser versions also differ. This comparison cannot isolate the effect
+of version from the effect of using the shell.
+
+**Resource cost.** CPU is mean cgroup CPU time in milliseconds. Memory
+is peak sampled MiB for the entire sandbox. Each cell shows main → revised.
+
+| Workload | CPU ms | Anonymous MiB | Total MiB |
+| --- | ---: | ---: | ---: |
+| Launch to first visible text | 2,531.70 → 992.21 | 767.48 → 651.22 | 3,174.32 → 3,051.84 |
+| Complete immediate cycle | 1,417.32 → 436.79 | 825.20 → 762.91 | 3,234.84 → 3,168.80 |
+| Complete cycle with a one-second gap | 1,417.29 → 460.25 | 807.05 → 673.24 | 3,216.71 → 3,070.05 |
+
+Preparation overlaps reads during bursts. The cgroup charged 1.92 → 2.27
+CPU ms per read during that phase. The full cycle used 69% less CPU.
+Burst saves and the listening milestone were slower. Spare contexts cost
+memory compared with a single shell page. A busy pool uses up to three
+contexts in one browser, one active and up to two preparing. The extra
+contexts expire on idle. Startup effects can run before assignment.
+Use `LIVEPAGE_BROWSER_WARM=0` to disable this work.
+
+**Method.** Real Miaoda development sandbox, four CPUs, 8 GiB, Node 24,
+Field Notes on React 18, Vite 8 and Tailwind 3, same 6.68 MB Vite cache.
+Cold means new service, journal, Chrome process and profile with an existing
+compiled cache. The OS file cache was left intact. Two runs of 20 per
+version in opposite orders used one driver, a soft file limit of 8,192 and
+one browser per service. Each cycle kept 999 workspaces resident, closed
+the inspected workspace, created one, checked visible text and bounds,
+read the live page 100 times, captured a PNG and saved a TSX edit. CPU
+includes preparation. This measures sequential churn and DOM visibility,
+not 1,000 concurrent browsers or display scanout. The 25 ms memory samples
+and phase boundaries include Chrome, the driver, sandbox services and,
+for total memory, file cache. Brief peaks can be missed.
+
+[Numeric samples](bench/sandbox/burst.jsonl) ·
+[Reproduction](bench/sandbox/README.md#check-a-prewarmed-browser-with-1000-workspaces) ·
+[Pool API](docs/api.md) · [Browser behavior](docs/sandbox.md)
+
 ## First visible preview in a shared Miaoda sandbox
+
+This earlier comparison ends at `8a51dbf`. See the cold launch and
+immediate replacement results above for the latest run.
 
 **35.22 ms p95** from requesting a new workspace to reading its visible
 app text with one shared, prewarmed Chromium and **1,000 open workspaces**.

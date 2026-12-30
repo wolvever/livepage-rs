@@ -17,6 +17,7 @@ const {file,label,selector,edit}=await import(pathToFileURL(resolve(fixture)));
 const original=readFileSync(join(app,file),'utf8');
 const rounds=Number(process.env.SAMPLES??20);
 const gap=Number(process.env.GAP_MS??1000);
+const batch=process.env.BATCH==='1';
 const firstShot=process.env.FIRST_SHOT==='1';
 assert(Number.isSafeInteger(rounds)&&rounds>=0&&Number.isFinite(gap)&&gap>=0);
 const store=mkdtempSync(join(tmpdir(),'lp-warm-'));
@@ -34,25 +35,32 @@ async function inspect(text,base,screenshot=false){
 try{
   log('startup',0,await measure(async start=>{
     child=spawn(resolve(bin),['serve',resolve(app),'--pool','--cache',resolve(cache)],{
-      env:{...process.env,LIVEPAGE_STORE:store,LIVEPAGE_BROWSER_WARM:'1',LIVEPAGE_BROWSER:'chrome'},
+      env:{...process.env,LIVEPAGE_STORE:store,LIVEPAGE_BROWSER_WARM:'1',LIVEPAGE_BROWSER:process.env.LIVEPAGE_BROWSER??'chrome'},
       stdio:['ignore','pipe','inherit']
     });
     exit=once(child,'exit');
     const [line]=await once(child.stdout,'data',{signal:AbortSignal.timeout(20000)});
     admin=JSON.parse(line);
     const listenMs=elapsed(start);
-    w=await rpc(admin,'workspaces',{});
-    const ids=new Set([w.id]);
-    await Promise.all(Array.from({length:16},async(_,lane)=>{
-      for(let i=lane;i<999;i+=16)ids.add((await rpc(admin,'workspaces',{})).id);
-    }));
-    assert.equal(ids.size,1000);
+    if(batch){
+      const spaces=await rpc(admin,'workspaces',{count:1000});
+      assert.equal(new Set(spaces.map(x=>x.id)).size,1000);
+      assert.equal(new Set(spaces.map(x=>x.url)).size,1000);
+      w=spaces[0];
+    }else{
+      w=await rpc(admin,'workspaces',{});
+      const ids=new Set([w.id]);
+      await Promise.all(Array.from({length:16},async(_,lane)=>{
+        for(let i=lane;i<999;i+=16)ids.add((await rpc(admin,'workspaces',{})).id);
+      }));
+      assert.equal(ids.size,1000);
+    }
     const poolMs=elapsed(start);
     while(!(await rpc(w,'preview',{})).inspectorReady){
       assert(now()-start<20000,'Chrome did not become ready');
       await wait(10);
     }
-    return {listenMs,poolMs};
+    return {listenMs,poolMs,batch};
   }));
   log('initial',0,await measure(()=>inspect(label,0)));
   for(let n=1;n<=rounds;n++){
@@ -60,7 +68,7 @@ try{
     log('prepare',n,await measure(async start=>{
       assert.equal((await request(admin,'DELETE workspaces/'+old)).status,204);
       const closeMs=elapsed(start);
-      await wait(gap);
+      if(gap)await wait(gap);
       return {gap,closeMs};
     }));
     log('first',n,await measure(async t=>{

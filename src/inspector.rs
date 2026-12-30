@@ -59,6 +59,17 @@ fn executable() -> Option<PathBuf> {
                 return Some(p);
             }
         }
+        // The Linux sandbox image installs Chrome Headless Shell without
+        // the Playwright directory layout. Explicit "chrome" still wins.
+        #[cfg(target_os = "linux")]
+        for path in [
+            "/opt/chrome-headless-shell/chrome-headless-shell-linux64/chrome-headless-shell",
+            "/usr/bin/chrome-headless-shell",
+        ] {
+            if std::path::Path::new(path).is_file() {
+                return Some(path.into());
+            }
+        }
         if mode == "shell" {
             return None;
         }
@@ -78,6 +89,7 @@ pub struct Page {
 }
 
 struct Job {
+    standby: Vec<Page>,
     page: Page,
     query: Value,
     reply: Option<tokio::sync::oneshot::Sender<Result<Value>>>,
@@ -110,9 +122,12 @@ pub fn warm() {
     }
 }
 
-// Use one renderer for the service. Only a shared template may mount
-// during warmup. Ordinary checkouts wait for an explicit inspection.
+// Ordinary checkouts wait for an explicit inspection before mounting.
 pub fn prime(load: impl FnOnce() -> Option<Page>) {
+    prime_pool(load, Vec::new());
+}
+
+pub fn prime_pool(load: impl FnOnce() -> Option<Page>, standby: Vec<Page>) {
     let Ok(mut slot) = SLOT.lock() else { return };
     if slot.owner.is_some() || !enabled() || crate::limits::pressure() {
         return;
@@ -122,6 +137,7 @@ pub fn prime(load: impl FnOnce() -> Option<Page>) {
     let id = page.id.clone();
     if tx
         .try_send(Some(Job {
+            standby,
             page,
             query: Value::Null,
             reply: None,
@@ -138,12 +154,7 @@ pub fn closed(id: &str) -> bool {
         && slot.owner.as_deref() == Some(id)
     {
         slot.owner = None;
-        // A queued or running load will check the closed flag itself.
-        // Leave the other queue entry free for the next reservation.
-        if slot.ready {
-            slot.ready = false;
-            release();
-        }
+        slot.ready = false;
         return true;
     }
     false
@@ -183,21 +194,27 @@ fn worker() -> Option<&'static mpsc::SyncSender<Option<Job>>> {
                 } else {
                     None
                 };
+                let mut last_job = Instant::now();
                 loop {
-                    let current = browser.as_ref().and_then(|b| b.page.as_ref());
+                    let current = browser.as_ref().and_then(|b| b.active.page.as_ref());
                     if current.is_some_and(|page| *page.closed.borrow()) {
                         retire(&mut browser);
                         continue;
                     }
-                    let timeout = if browser.as_ref().is_some_and(|b| b.interactive) {
+                    let timeout = if browser.as_ref().is_some_and(|b| b.active.interactive) {
                         // Agents need a short interval to read a receipt and plan the next step.
                         Duration::from_secs(30)
-                    } else if browser.as_ref().is_some_and(|b| b.inspected) {
+                    } else if browser.as_ref().is_some_and(|b| b.active.inspected) {
                         Duration::from_millis(if warm { 3500 } else { 1500 })
                     } else {
                         Duration::from_secs(15)
                     };
-                    let job = match rx.recv_timeout(timeout) {
+                    let trimming = browser.as_ref().is_some_and(|tab| !tab.spares.is_empty());
+                    let job = match rx.recv_timeout(if trimming {
+                        Duration::from_secs(1)
+                    } else {
+                        timeout.saturating_sub(last_job.elapsed())
+                    }) {
                         Ok(Some(job)) => job,
                         Ok(None) => {
                             if crate::limits::pressure() {
@@ -207,14 +224,27 @@ fn worker() -> Option<&'static mpsc::SyncSender<Option<Job>>> {
                         }
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                         Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if trimming
+                                && !crate::limits::pressure()
+                                && let Some(tab) = browser.as_mut()
+                            {
+                                if (0..tab.spares.len()).rev().any(|i| tab.discard(i).is_err()) {
+                                    browser = None;
+                                    if let Ok(mut slot) = SLOT.lock() {
+                                        slot.ready = false;
+                                    }
+                                }
+                                continue;
+                            }
+                            last_job = Instant::now();
                             // Keep the unused template mounted until assignment. An
                             // inspected page can release its context independently
                             // of the shared process. Pressure always wins.
                             let keep = warm && !crate::limits::pressure();
                             if keep
                                 && browser.as_ref().is_some_and(|b| {
-                                    !b.inspected
-                                        && b.page.as_ref().is_none_or(|page| {
+                                    !b.active.inspected
+                                        && b.active.page.as_ref().is_none_or(|page| {
                                             page.template && !*page.closed.borrow()
                                         })
                                 })
@@ -225,7 +255,12 @@ fn worker() -> Option<&'static mpsc::SyncSender<Option<Job>>> {
                             continue;
                         }
                     };
-                    let Job { page, query, reply } = job;
+                    let Job {
+                        page,
+                        query,
+                        reply,
+                        standby,
+                    } = job;
                     if reply.as_ref().is_some_and(|tx| tx.is_closed()) {
                         continue;
                     }
@@ -264,7 +299,7 @@ fn worker() -> Option<&'static mpsc::SyncSender<Option<Job>>> {
                             browser = Some(Tab::open(&exe)?)
                         }
                         let tab = browser.as_mut().context("browser unavailable")?;
-                        tab.inspect(page, &query)
+                        tab.inspect(page, &query, standby)
                     })();
                     // A crop can fail after actions have already updated the page.
                     // Keep the tab available when the clip itself is invalid.
@@ -273,12 +308,13 @@ fn worker() -> Option<&'static mpsc::SyncSender<Option<Job>>> {
                     }
                     // Publish readiness before answering. Never resurrect a
                     // closed workspace or overwrite a newer reservation.
-                    if let Some(page) = browser.as_ref().and_then(|tab| tab.page.as_ref())
+                    if let Some(page) = browser.as_ref().and_then(|tab| tab.active.page.as_ref())
                         && let Ok(mut slot) = SLOT.lock()
                         && slot.owner.as_deref() == Some(&page.id)
                     {
                         slot.ready = !*page.closed.borrow();
                     }
+                    last_job = Instant::now();
                     if let Some(reply) = reply {
                         // A disconnected caller must not stop the shared worker.
                         drop(reply.send(result));
@@ -292,11 +328,25 @@ fn worker() -> Option<&'static mpsc::SyncSender<Option<Job>>> {
         .as_ref()
 }
 
+pub fn can_stage(count: usize) -> bool {
+    static SHELL: OnceLock<bool> = OnceLock::new();
+    enabled()
+        && !crate::limits::pressure()
+        && crate::limits::workers() >= count
+        && crate::limits::available_mib()
+            >= crate::limits::browser_budget(224).saturating_mul(count as u64)
+        && *SHELL.get_or_init(|| {
+            cfg!(target_os = "linux")
+                && executable().is_some_and(|path| path.ends_with("chrome-headless-shell"))
+        })
+}
+
 pub async fn inspect(page: Page, query: Value) -> Result<Value> {
     let tx =
         worker().context("install Chrome or Chromium Headless Shell for sandbox inspection")?;
     let (send, recv) = tokio::sync::oneshot::channel();
     tx.try_send(Some(Job {
+        standby: Vec::new(),
         page,
         query,
         reply: Some(send),
@@ -329,14 +379,27 @@ struct Tab {
     _dir: tempfile::TempDir,
     pipe: BufReader<UnixStream>,
     seq: u64,
+    browser: Value,
+    active: Target,
+    spares: Vec<Target>,
+}
+
+#[derive(Default)]
+struct Target {
     session: Value,
     context: Value,
-    browser: Value,
     errors: Vec<String>,
     page: Option<Page>,
+    staged: Option<Instant>,
     inspected: bool,
     interactive: bool,
     viewport: [u32; 2],
+}
+
+impl Target {
+    fn owns(&self, page: &Page) -> bool {
+        self.page.as_ref().is_some_and(|p| p.id == page.id)
+    }
 }
 
 impl Drop for Tab {
@@ -437,14 +500,9 @@ impl Tab {
             _dir: dir,
             pipe: BufReader::new(parent),
             seq: 0,
-            session: Value::Null,
-            context: Value::Null,
             browser: Value::Null,
-            errors: Vec::new(),
-            page: None,
-            inspected: false,
-            interactive: false,
-            viewport: [0; 2],
+            active: Target::default(),
+            spares: Vec::new(),
         };
         let version = tab.call("Browser.getVersion", json!({}))?;
         tab.browser = json!(
@@ -459,63 +517,63 @@ impl Tab {
     }
 
     fn park(&mut self) -> Result<()> {
-        self.errors.clear();
-        self.page = None;
-        self.inspected = false;
-        self.interactive = false;
-        self.session = Value::Null;
-        if !self.context.is_null() {
+        self.active.errors.clear();
+        self.active.page = None;
+        self.active.inspected = false;
+        self.active.interactive = false;
+        self.active.session = Value::Null;
+        if !self.active.context.is_null() {
             self.call(
                 "Target.disposeBrowserContext",
-                json!({"browserContextId":self.context}),
+                json!({"browserContextId":self.active.context}),
             )?;
         }
-        self.context = Value::Null;
+        self.active.context = Value::Null;
         Ok(())
     }
 
     fn resize(&mut self, size: [u32; 2]) -> Result<()> {
-        if self.viewport != size {
+        if self.active.viewport != size {
             self.call(
                 "Emulation.setDeviceMetricsOverride",
                 json!({"width":size[0],"height":size[1],"deviceScaleFactor":1,"mobile":false}),
             )?;
-            self.viewport = size;
+            self.active.viewport = size;
         }
         Ok(())
     }
 
     fn reset(&mut self, size: [u32; 2]) -> Result<()> {
-        self.context = self.call(
+        self.active.context = self.call(
             "Target.createBrowserContext",
             json!({"disposeOnDetach":true}),
         )?["browserContextId"]
             .take();
         let target = self.call(
             "Target.createTarget",
-            json!({"browserContextId":self.context,"url":"about:blank"}),
+            json!({"browserContextId":self.active.context,"url":"about:blank"}),
         )?;
-        self.session = self.call(
+        self.active.session = self.call(
             "Target.attachToTarget",
             json!({"targetId":target["targetId"],"flatten":true}),
         )?["sessionId"]
             .take();
-        self.viewport = [0; 2];
+        self.active.viewport = [0; 2];
         self.resize(size)?;
         self.call(
             "Network.enable",
             json!({"maxTotalBufferSize":0,"maxResourceBufferSize":0}),
         )?;
         self.call("Page.enable", json!({}))?;
-        self.errors.clear();
+        self.active.errors.clear();
         Ok(())
     }
 
     fn call(&mut self, method: &str, params: Value) -> Result<Value> {
         self.seq += 1;
         let mut cmd = json!({"id":self.seq,"method":method,"params":params});
-        if !self.session.is_null() {
-            cmd["sessionId"] = self.session.clone()
+        if !self.active.session.is_null() {
+            cmd["sessionId"] = self.active.session.clone()
         }
         let mut line = serde_json::to_vec(&cmd)?;
         line.push(0);
@@ -546,20 +604,30 @@ impl Tab {
                 );
                 return Ok(msg["result"].take());
             }
-            if msg["sessionId"] != self.session {
+            let target = if msg["sessionId"] == self.active.session {
+                if matches!(until, WaitFor::Document)
+                    && msg["method"] == "Page.domContentEventFired"
+                {
+                    return Ok(Value::Null);
+                }
+                &mut self.active
+            } else if let Some(target) = self
+                .spares
+                .iter_mut()
+                .find(|t| msg["sessionId"] == t.session)
+            {
+                target
+            } else {
                 continue;
-            }
-            if matches!(until, WaitFor::Document) && msg["method"] == "Page.domContentEventFired" {
-                return Ok(Value::Null);
-            }
-            if msg["method"] == "Network.responseReceived" && self.errors.len() < 12 {
+            };
+            if msg["method"] == "Network.responseReceived" && target.errors.len() < 12 {
                 let r = &msg["params"]["response"];
                 if let Some(status) = r["status"].as_u64().filter(|s| *s >= 400)
                     && let Some(url) = r["url"]
                         .as_str()
                         .and_then(|s| s.parse::<axum::http::Uri>().ok())
                 {
-                    self.errors.push(format!(
+                    target.errors.push(format!(
                         "{status} {}",
                         url.path().chars().take(250).collect::<String>()
                     ));
@@ -568,13 +636,67 @@ impl Tab {
         }
     }
 
-    fn inspect(&mut self, page: Page, query: &Value) -> Result<Value> {
+    fn navigate(&mut self, page: &Page) -> Result<()> {
+        self.active.errors.clear();
+        let url = format!("http://{}/?sandbox=1", page.host);
+        let nav = self.call("Page.navigate", json!({"url":url}))?;
+        ensure!(nav["errorText"].is_null(), "navigation failed");
+        self.read(WaitFor::Document)?;
+        Ok(())
+    }
+
+    // Only wait for the outer document. The iframe can evaluate the Vite
+    // entry while Chrome handles inspections of the current workspace.
+    fn stage(&mut self, page: Page) -> Result<()> {
+        self.spares.push(std::mem::take(&mut self.active));
+        let result = (|| {
+            self.reset([1280, 720])?;
+            ensure!(!*page.closed.borrow(), "workspace closed");
+            self.navigate(&page)?;
+            self.active.page = Some(page);
+            self.active.staged = Some(Instant::now());
+            Ok(())
+        })();
+        let old = self.spares.last_mut().context("missing active target")?;
+        std::mem::swap(&mut self.active, old);
+        if result.is_err() {
+            self.discard(self.spares.len() - 1)?;
+        }
+        result
+    }
+
+    fn discard(&mut self, index: usize) -> Result<()> {
+        std::mem::swap(&mut self.active, &mut self.spares[index]);
+        let result = self.park();
+        self.active = self.spares.swap_remove(index);
+        result
+    }
+
+    fn inspect(&mut self, page: Page, query: &Value, standby: Vec<Page>) -> Result<Value> {
         let mut timing = crate::profile::Startup::start();
-        let same = self.page.as_ref().is_some_and(|old| old.id == page.id);
+        if let Some(i) = self.spares.iter().position(|t| t.owns(&page)) {
+            self.park()?;
+            self.active = self.spares.swap_remove(i);
+            timing.mark("chrome-handoff");
+        }
+        // A failed checkout, a slow lease, or a change in available
+        // resources can make a speculative load unnecessary.
+        for index in (0..self.spares.len()).rev() {
+            let target = &self.spares[index];
+            if target.page.as_ref().is_none_or(|p| *p.closed.borrow())
+                || target
+                    .staged
+                    .is_some_and(|t| t.elapsed() >= Duration::from_secs(1))
+                || query.is_null() && !standby.iter().any(|p| target.owns(p))
+            {
+                self.discard(index)?;
+            }
+        }
+        let same = self.active.owns(&page);
         let mut patch = String::new();
         let load = if !same || query["reload"] == true {
             true
-        } else if let Some(old) = &self.page
+        } else if let Some(old) = &self.active.page
             && !Arc::ptr_eq(&old.frame, &page.frame)
         {
             if old.frame.entry == page.frame.entry
@@ -595,7 +717,7 @@ impl Tab {
                     Some(&old.frame),
                     None,
                 ));
-                self.errors.clear();
+                self.active.errors.clear();
                 false
             } else {
                 true
@@ -609,7 +731,7 @@ impl Tab {
             .transpose()?
             .unwrap_or([1280, 720]);
         if !same {
-            if !self.context.is_null() {
+            if !self.active.context.is_null() {
                 self.park()?
             }
             self.reset(size)?;
@@ -618,17 +740,24 @@ impl Tab {
             self.resize(size)?;
         }
         if load {
-            self.errors.clear();
-            let url = format!("http://{}/?sandbox=1", page.host);
-            let nav = self.call("Page.navigate", json!({"url":url}))?;
-            ensure!(nav["errorText"].is_null(), "navigation failed");
-            self.read(WaitFor::Document)?;
+            self.navigate(&page)?;
             timing.mark("chrome-document");
         }
         let warm_template = page.template && page.frame.revision == 0;
-        self.page = Some(page);
+        self.active.page = Some(page);
         if query.is_null() && !warm_template {
             return Ok(Value::Null);
+        }
+        if query.is_null() {
+            for spare in standby {
+                if !*spare.closed.borrow()
+                    && can_stage(self.spares.len() + 2)
+                    && !self.spares.iter().any(|t| t.owns(&spare))
+                    && let Err(e) = self.stage(spare)
+                {
+                    eprintln!("browser standby: {e}");
+                }
+            }
         }
         let expr = format!("globalThis.livepageCheck({query}{patch})");
         let mut msg = self.call(
@@ -645,16 +774,16 @@ impl Tab {
         if query.is_null() {
             return Ok(Value::Null);
         }
-        self.inspected = true;
-        self.interactive |= result["started"] == true;
+        self.active.inspected = true;
+        self.active.interactive |= result["started"] == true;
         if query["screenshot"] == true && result.get("error").is_none() {
             self.capture(&mut result)?;
         }
         result["browser"] = self.browser.clone();
-        if !self.errors.is_empty() {
+        if !self.active.errors.is_empty() {
             result["ok"] = json!(false);
             if let Some(items) = result["issues"].as_array_mut() {
-                items.extend(self.errors.iter().cloned().map(Value::String));
+                items.extend(self.active.errors.iter().cloned().map(Value::String));
             }
         }
         Ok(result)
@@ -683,8 +812,8 @@ impl Tab {
                 .as_f64()
                 .is_some_and(|p| p >= 0. && p + size <= f64::from(edge))
         };
-        let beyond =
-            !within("x", width, self.viewport[0]) || !within("y", height, self.viewport[1]);
+        let beyond = !within("x", width, self.active.viewport[0])
+            || !within("y", height, self.active.viewport[1]);
         let mut image = self.call(
             "Page.captureScreenshot",
             json!({"format":"png","clip":clip,"captureBeyondViewport":beyond,

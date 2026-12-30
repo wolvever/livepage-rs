@@ -490,7 +490,10 @@ async function checkPage(q,patch){
     const root=doc().querySelector('#root,#app');
     const stop=performance.now()+400;
     while(root?.isConnected&&!root.hasChildNodes()&&performance.now()<stop)await waitForChange(stop);
-    await Promise.race([new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))),pause(100)]);
+    // A reserved iframe can have painted while the previous page was active.
+    const painted=doc().defaultView.performance.getEntriesByName('first-contentful-paint','paint').length;
+    if(!painted)await Promise.race([new Promise(resolve=>requestAnimationFrame(()=>setTimeout(resolve,0))),pause(100)]);
+    else settleUntil=0;
     return {revision:attempted};
   }
   const deadline=performance.now()+10000;

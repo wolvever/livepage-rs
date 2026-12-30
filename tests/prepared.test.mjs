@@ -1549,3 +1549,27 @@ test('dev --build waits for a real inspection and respects the compiler budget',
     }finally{await stop()}
   }
 });
+
+test('a prepared Vite pool never hands a used cookie jar to its next owner',async t=>{
+  const {app,file}=await fixture(t);
+  // Ports do not isolate cookies. A shared browser context would leak state.
+  await writeFile(file,`
+    document.querySelector('h1').textContent=document.cookie.includes('seen=1')?'leak':'clean';
+    document.cookie='seen=1; path=/';
+  `);
+  run(['cache',app,'--vite']);
+  const {rpc,request}=await import('./http.mjs');
+  const child=spawn(bin,['serve',app,'--pool','--vite'],{
+    env:{...env,LIVEPAGE_BROWSER_WARM:'1',LIVEPAGE_STORE:join(app,'.livepage-store')},
+    stdio:['ignore','pipe','inherit']});
+  t.after(()=>child.kill());
+  const admin=JSON.parse((await once(child.stdout,'data',{signal:AbortSignal.timeout(15000)}))[0]);
+  const [first,resident]=await rpc(admin,'workspaces',{count:2});
+  const check=w=>rpc(w,'preview',{sandbox:true,selector:'h1',expect:'clean',waitMs:3000});
+  for(let i=0;i<7;i++){
+    const w=i===0?first:await rpc(admin,'workspaces',{});
+    assert.equal((await check(w)).text,'clean');
+    assert.equal((await request(admin,'DELETE workspaces/'+w.id)).status,204);
+  }
+  assert.equal((await check(resident)).text,'clean');
+});

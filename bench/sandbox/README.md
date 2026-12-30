@@ -65,6 +65,11 @@ page and separate release binaries for each comparison. The service runs
 with one shared Chromium process tree and a fresh store per launch.
 
 ```sh
+ulimit -Sn 8192
+# Use the original 1,000 requests and full Chromium for the baseline.
+export LIVEPAGE_BROWSER=chrome BATCH=0
+# For the optimized path use the automatic browser selection and one request.
+# export LIVEPAGE_BROWSER=auto BATCH=1
 node bench/sandbox/warm.mjs fixture.mjs app ./livepage preview.lp > handoff.jsonl
 FIRST_SHOT=1 node bench/sandbox/warm.mjs fixture.mjs app ./livepage preview.lp > crop.jsonl
 GAP_MS=0 node bench/sandbox/warm.mjs fixture.mjs app ./livepage preview.lp > burst.jsonl
@@ -84,7 +89,35 @@ verifying the new text and saved revision. Every round keeps 999 other
 workspaces open. Include preparation in CPU totals. Memory samples include
 the entire sandbox, including Chrome, the driver and filesystem cache.
 
-In [the recorded data](warm.jsonl), group by `scenario`, `version` and `kind`.
+For [the new results](burst.jsonl), use the same harness for both versions.
+`BATCH=1` sends one request for 1,000 distinct IDs and URLs. The default
+sends 1,000 requests with up to 16 in flight. `GAP_MS=0` issues the next
+request immediately after DELETE returns. The first replacement follows
+the initial text check. Later cycles include the 100 reads, crop and edit
+of the preceding workspace before DELETE. This tests sequential replacement,
+not 1,000 simultaneous inspections. Use the `launch`, `burst` and `warm`
+rows for comparisons. Keep the browser and admission controls separate.
+
+| Scenario suffix | Version | Browser | Batch |
+| --- | --- | --- | --- |
+| none | before | chrome | 0 |
+| none | after | auto | 1 |
+| `-shell` | before | shell | 0 |
+| `-single` | after | auto | 0 |
+| `-full` | after | chrome | 1 |
+
+For the older binary's `-shell` control, point `PLAYWRIGHT_BROWSERS_PATH`
+to a directory with `chromium_headless_shell-1/chrome-headless-shell-linux64`
+linked to the installed Chrome Headless Shell directory. Verify that both
+shell runs use the same executable. The driver does not start Playwright.
+
+The `profile` rows come from 10 extra `SAMPLES=0` launches per version
+with `LIVEPAGE_PROFILE=1`. Use the normal before and after settings and
+capture stderr separately. Each stage is in milliseconds. The two
+`chrome-inspect` entries are labeled `chrome-warm` and `chrome-read` in
+order. They measure the template warmup and first live DOM check.
+
+For both this and [the earlier data](warm.jsonl), group by `scenario`, `version` and `kind`.
 The paired results use `before` and `after`. Keep `verification` separate.
 Pool both values of `pair` and use nearest rank on `ms` or on all entries of
 `times` for a phase with individual observations. For total launch time,

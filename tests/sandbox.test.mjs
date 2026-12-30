@@ -138,3 +138,20 @@ test('a rejected writable workspace leaves the next origin eligible for warmup',
   const view=await rpc(next,'preview',{sandbox:true,selector:'h1'});
   assert(['clean','live'].includes(view.text));
 });
+
+test('immediate replacements see fresh content without polling for readiness',async t=>{
+  const admin=await service(t,{},`export default root=>{
+    root.innerHTML='<h1>fresh</h1><button>change</button>';
+    root.querySelector('button').onclick=()=>root.querySelector('h1').textContent='private';
+  }`);
+  const [first,resident]=await rpc(admin,'workspaces',{count:2});
+  const query={sandbox:true,selector:'h1',expect:'fresh',waitMs:3000};
+  for(let i=0;i<5;i++){
+    const w=i===0?first:await rpc(admin,'workspaces',{});
+    assert.equal((await rpc(w,'preview',query)).text,'fresh');
+    const changed=await rpc(w,'preview',{...query,steps:[{click:'button'}],expect:'private'});
+    assert.equal(changed.text,'private');
+    assert.equal((await request(admin,'DELETE workspaces/'+w.id)).status,204);
+  }
+  assert.equal((await rpc(resident,'preview',query)).text,'fresh');
+});
