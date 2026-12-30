@@ -143,6 +143,39 @@ fn imports<'a>(
     Some(())
 }
 
+// A chunk assignment changes where Vite writes a module. The prepared
+// preview still captures the original imports from the emitted chunk.
+// Reject other output hooks, which can rewrite the program.
+fn chunk_layout(build: &Expr) -> Option<()> {
+    let opts = object(build)?;
+    if opts.len() != 1 {
+        return None;
+    }
+    let output = object(
+        opts.get("rollupOptions")
+            .or_else(|| opts.get("rolldownOptions"))?,
+    )?;
+    if output.len() != 1 {
+        return None;
+    }
+    let Expr::Object(layout) = *output.get("output")? else {
+        return None;
+    };
+    let [PropOrSpread::Prop(single)] = layout.props.as_slice() else {
+        return None;
+    };
+    let prop = match &**single {
+        Prop::Method(f) => &f.key,
+        Prop::KeyValue(kv)
+            if matches!(&*kv.value, Expr::Fn(_) | Expr::Arrow(_) | Expr::Object(_)) =>
+        {
+            &kv.key
+        }
+        _ => return None,
+    };
+    (key(prop)? == "manualChunks").then_some(())
+}
+
 // These integrations leave React component source alone. Keep their asset
 // resolution in Vite and reuse only bindings from an existing preview.
 fn react_adapter(call: &CallExpr, names: &BTreeMap<&str, Binding>) -> Option<()> {
@@ -393,6 +426,7 @@ impl Rules {
         for (k, v) in config {
             match k {
                 "cacheDir" if string(v).is_some() => {}
+                "build" if purpose == Purpose::PreparedReact => chunk_layout(v)?,
                 "optimizeDeps" if purpose == Purpose::PreparedReact => {
                     let opts = object(v)?;
                     let Expr::Array(list) = *opts.get("include")? else {
@@ -552,6 +586,20 @@ mod tests {
             config.replace("mark()", "...plugins"),
         ] {
             assert!(!Rules::supports_prepared_react(&other), "{other}");
+        }
+    }
+
+    #[test]
+    fn prepared_imports_keep_the_project_chunk_layout() {
+        let config = "export default {build:{rollupOptions:{output:{manualChunks(id){return id.includes('vendor')?'lib':undefined}}}}}";
+        assert!(Rules::supports_prepared_react(config));
+        assert!(Rules::parse(config).is_none());
+        for other in [
+            config.replace("manualChunks", "renderChunk"),
+            config.replace("output:", "plugins:[myTransform()],output:"),
+            config.replace("manualChunks", "...shared,manualChunks"),
+        ] {
+            assert!(!Rules::supports_prepared_react(&other));
         }
     }
 

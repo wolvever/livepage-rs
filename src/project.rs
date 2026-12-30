@@ -1,9 +1,10 @@
+mod link;
 pub mod objects;
 mod pack;
 use crate::assets::document;
 use crate::cache::{Cache, Stats, Usage, uses_tailwind};
 use crate::inputs::Scope;
-use crate::release::Release;
+use crate::release::{BuildIntent, Release};
 use crate::styles::{Index, Prepared};
 use crate::tools::{ROOT, Tools};
 use crate::volume as fs;
@@ -37,11 +38,6 @@ pub const HTML: &str = r#"<!DOCTYPE html><html><head><meta charset="utf-8"><meta
 type Styles = Arc<Mutex<std::collections::VecDeque<(u64, Arc<String>)>>>;
 pub type Site = BTreeMap<String, Arc<String>>;
 
-enum BuildIntent {
-    Export,
-    Prepare,
-}
-
 struct ViteOutput {
     preset: ViteConfig,
     base: String,
@@ -55,6 +51,7 @@ static SPARES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(48 << 
 
 pub struct Frame {
     pub entry: String,
+    pub env: Arc<serde_json::Value>,
     pub site: Option<Arc<Site>>,
     pub vite: bool,
     pub root_route: bool,
@@ -185,9 +182,9 @@ pub enum ClientMode<'a> {
     Prerender,
 }
 
-pub fn client_environment(mode: ClientMode<'_>) -> serde_json::Value {
+fn client_environment(inputs: &Site, mode: ClientMode<'_>) -> serde_json::Value {
     let preview = matches!(mode, ClientMode::Preview);
-    let mut values = json!(environment());
+    let mut values = json!(crate::inputs::dotenv::values(inputs, &mode));
     values["MODE"] = json!(if preview { "development" } else { "production" });
     values["BASE_URL"] = json!(match mode {
         ClientMode::Preview => "/",
@@ -887,6 +884,7 @@ impl Project {
         let frame = Arc::new(Frame {
             tasks: self.tasks(),
             entry: self.graph.entry.to_owned(),
+            env: Arc::default(),
             site: Some(files),
             vite,
             root_route: vite && self.root_route(),
@@ -919,8 +917,7 @@ impl Project {
             return Ok(());
         }
         // Never queue editor operations behind a speculative compiler.
-        self.tools = Tools::temporary(&self.root);
-        self.host = None;
+        self.tools = self.tools.background();
         self.vite_output("./", ViteConfig::Project, BuildIntent::Prepare)?;
         Ok(())
     }
@@ -998,6 +995,7 @@ impl Project {
             else {
                 return Ok(release);
             };
+            release.prepare_zip()?;
             Some(space)
         } else {
             None
@@ -1021,6 +1019,14 @@ impl Project {
         // Automatic builds render first, explicit Vite builds enter here directly.
         // Both must consult the same production cache before starting a worker.
         let generate = |files| self.vite_with_files(base, preset, files);
+        if base == "./"
+            && preset == ViteConfig::Project
+            && self.graph.draft.revision > 0
+            && let Some(build) = &self.production
+            && let Some(site) = build.link(self)
+        {
+            return Ok(site);
+        }
         if self.graph.draft.revision == 0 && base == "./" && preset == ViteConfig::Project {
             if let Some(build) = &self.production {
                 return build.site();
@@ -1392,6 +1398,14 @@ impl Project {
         let frame = Arc::new(Frame {
             tasks: self.tasks(),
             entry: self.graph.entry.to_owned(),
+            env: self
+                .frame
+                .as_ref()
+                .filter(|old| old.site.is_none())
+                .map_or_else(
+                    || Arc::new(client_environment(&self.inputs, ClientMode::Preview)),
+                    |old| Arc::clone(&old.env),
+                ),
             site: None,
             vite: false,
             root_route: false,
@@ -1582,7 +1596,8 @@ impl Project {
             let mut files = BTreeMap::new();
             let mut html = static_html();
             let entry = serde_json::to_string(&self.graph.entry)?;
-            let env = serde_json::to_string(&client_environment(ClientMode::Build(url)))?;
+            let env =
+                serde_json::to_string(&client_environment(&self.inputs, ClientMode::Build(url)))?;
             files.insert(
                 "app.js".into(),
                 Arc::new(format!(
@@ -1606,7 +1621,7 @@ impl Project {
         }
         ensure!(matches!(mode, "static" | "hydrate"), "unknown release mode");
         let body = self.tools.run(
-            json!({"render":self.graph.entry,"modules":frame.view.delta(None),"env":client_environment(ClientMode::Prerender)}),
+            json!({"render":self.graph.entry,"modules":frame.view.delta(None),"env":client_environment(&self.inputs, ClientMode::Prerender)}),
         )?;
         let mut html = static_html();
         let mut files = BTreeMap::new();
@@ -1695,7 +1710,7 @@ impl Project {
         writeln!(
             js,
             "(() => {{\n{RUNTIME}\nconst preview=createPreview({entry},{},{browser});",
-            serde_json::to_string(&client_environment(ClientMode::Build(url)))?
+            serde_json::to_string(&client_environment(&self.inputs, ClientMode::Build(url)))?
         )?;
         for (name, unit) in frame.view.delta(None) {
             if let Some(patch) = unit {

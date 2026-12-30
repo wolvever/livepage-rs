@@ -373,3 +373,49 @@ test('native transform cache invalidates changes to Vite defines and style proce
   assert.equal(warm(root,entry).compiled,1);
   assert.equal(warm(root,entry,noNode).reused,2);
 });
+
+test('moving a subtree in and out of a sparse checkout keeps inherited siblings', async t=>{
+  const {renameSync,writeFileSync}=await import('node:fs');
+  const {setTimeout:wait}=await import('node:timers/promises');
+  const {dir,root}=await project(t);
+  const entry='src/main.ts',original='src/lib/base.ts',added='src/lib/nested/value.ts';
+  const before="import {base} from './lib/base';export default ()=>base";
+  const after="import {value} from './lib/nested/value';"+before+'+value';
+  await mkdir(join(root,'src/lib'));
+  await writeFile(join(root,original),"export const base='Inherited'");
+  await writeFile(join(root,entry),before);
+  warm(root,entry,noNode);
+  const admin=await pool(t,root,entry,{...noNode,LIVEPAGE_STORE:join(dir,'db'),LIVEPAGE_BROWSER_WARM:'0'});
+  const w=await rpc(admin,'workspaces',{files:[entry]});
+  const staging=join(dir,'staged'),folder=join(w.directory,'src/lib');
+  await mkdir(join(staging,'nested'),{recursive:true});
+  await writeFile(join(staging,'nested/value.ts'),"export const value='NewHelper'");
+  async function saved(present){
+    const end=Date.now()+4000;
+    do{
+      const state=await rpc(w,'GET source');
+      assert.ok(state.files.includes(original));
+      if(state.files.includes(added)===present && state.revision===state.compiledRevision){
+        // A directory move and the entry write can be separate revisions.
+        // Require both changes before asking for a revision-pinned build.
+        const current=await rpc(w,'GET source',{path:entry});
+        const status=await rpc(w,'preview',{});
+        if(current.source===(present?after:before)&&status.revision===state.revision&&
+            status.savedRevision===state.revision&&!status.error){
+          const js=await asset(await rpc(w,'build',{base:state.revision}),'app.js');
+          assert.match(js,/Inherited/);
+          assert.equal(js.includes('NewHelper'),present);
+          return;
+        }
+      }
+      await wait(10);
+    }while(Date.now()<end);
+    assert.fail('The checkout did not converge after a directory move');
+  }
+  renameSync(staging,folder);
+  writeFileSync(join(w.directory,entry),after);
+  await saved(true);
+  renameSync(folder,staging);
+  writeFileSync(join(w.directory,entry),before);
+  await saved(false);
+});

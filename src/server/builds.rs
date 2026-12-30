@@ -17,13 +17,21 @@ fn current(status: &Status, revision: u64) -> bool {
 pub(super) fn schedule(app: &Shared, revision: u64) {
     let Some(worker) = WORKER.get() else { return };
     let mut latest = app.latest.subscribe();
-    if !latest
-        .borrow()
-        .as_ref()
-        .is_some_and(|f| f.vite && !f.incomplete && f.revision == revision && !f.build_ready())
-    {
-        return;
-    }
+    let quiet = {
+        let latest = latest.borrow();
+        let Some(frame) = latest.as_ref() else { return };
+        if !frame.vite || frame.incomplete || frame.revision != revision || frame.build_ready() {
+            return;
+        }
+        // A dev server can acknowledge a write before Vite has finished
+        // reloading the entry. Let that reload and the next write overlap.
+        // An explicit export bypasses both timers.
+        if revision > 0 && frame.dev_port.is_some() {
+            Duration::from_millis(750)
+        } else {
+            Duration::from_millis(250)
+        }
+    };
     {
         let mut status = app.status();
         if !current(&status, revision) || status.scheduled == Some(revision) {
@@ -43,7 +51,7 @@ pub(super) fn schedule(app: &Shared, revision: u64) {
         let permit = tokio::select! {
             _ = latest.changed() => return,
             permit = async {
-                tokio::time::sleep(Duration::from_millis(750)).await;
+                tokio::time::sleep(quiet).await;
                 worker.acquire().await
             } => match permit { Ok(permit) => permit, Err(_) => return },
         };

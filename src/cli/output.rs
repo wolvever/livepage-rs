@@ -70,6 +70,11 @@ pub(super) fn cache(
                 "Installed"
             };
             println!("{action}  {} dependencies", text(&deps["manager"]));
+            if deps["reconciled"] == true {
+                println!(
+                    "Lockfile out of sync. Resolved in the cache. Project lockfile unchanged."
+                );
+            }
         }
         println!("{path}");
         if let Some(bytes) = value["bytes"].as_u64() {

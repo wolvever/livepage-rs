@@ -278,10 +278,10 @@ test('stopping a dev process group removes the private Vite tree',{skip:process.
   const {app}=await fixture(t);
   const tmp=join(app,'..','tmp');
   await mkdir(tmp);
-  const {readdir}=await import('node:fs/promises');
-  const trees=async()=> (await readdir(tmp)).filter(p=>p.startsWith('livepage-build-'));
-  const worker=await launch(app,['--vite'],{TMPDIR:tmp});
-  try{assert.equal((await trees()).length,1)}
+  const trees=async()=>[...(await readdir(tmp)).filter(p=>p.startsWith('livepage-build-')),
+    ...(await readdir(join(app,'.livepage'))).filter(p=>p==='dev-source')];
+  const worker=await launch(app,['--vite'],{TMPDIR:tmp,LIVEPAGE_CACHE_DIR:''});
+  try{assert.deepEqual(await trees(),['dev-source'])}
   finally{await worker.stop()}
   for(let i=0;i<100&&(await trees()).length;i++)await new Promise(resolve=>setTimeout(resolve,20));
   assert.deepEqual(await trees(),[]);
@@ -1367,6 +1367,8 @@ test('a prepared preview can open and receive edits while an image is still load
 
 test('dev --template uses the starter page only while source matches',async t=>{
   const {app,layer,mount}=await fixture(t);
+  await writeFile(join(app,'.env'),'PRIVATE=secret-marker\nVITE_LP_START=starter # comment\n');
+  await writeFile(join(app,'src','.env'),'VITE_NESTED=unused\n');
   run(['cache',app,'--vite']);
   const start=target=>{
     const [info]=run(['dev','--template',app,target,'--vite','-d'],{env:{...env,LIVEPAGE_VITE_WARM:'0'}});
@@ -1374,6 +1376,8 @@ test('dev --template uses the starter page only while source matches',async t=>{
     return info;
   };
   const first=start(layer);
+  assert.equal(await readFile(join(layer,'.env'),'utf8'),'VITE_LP_START=starter\n');
+  await assert.rejects(stat(join(layer,'src','.env')),{code:'ENOENT'});
   assert.equal(first.prepared,true);
   assert.equal((await stat(join(layer,'node_modules/vite'))).ino,(await stat(join(app,'node_modules/vite'))).ino);
   await writeFile(join(app,'src/main.ts'),'document.querySelector("h1").textContent="Updated"');
@@ -1471,6 +1475,7 @@ test('serve --build prepares one default export per displayed, saved Vite revisi
       configResolved(config){base=config.base},
       async generateBundle(){
         if(base!=='./')return;
+        appendFileSync(${JSON.stringify(record+'.workers')},process.pid+'\\n');
         appendFileSync(${JSON.stringify(record)},'x');
         await new Promise(resolve=>setTimeout(resolve,150));
         setInterval(()=>{},5000);
@@ -1497,9 +1502,25 @@ test('serve --build prepares one default export per displayed, saved Vite revisi
     while(await count()!==expected&&Date.now()<deadline)await new Promise(r=>setTimeout(r,50));
     assert.equal(await count(),expected);
   }
+  const heading=page.frameLocator('iframe[data-livepage]').locator('h1');
+  // An agent can start typing as soon as the first page is visible. Wait
+  // for its receipt so the test really exercises the pending first build.
+  const second=await rpc(admin,'workspaces',{files:['src/main.ts']});
+  await page.goto(second.previewUrl);
+  await heading.filter({hasText:'Before'}).waitFor({timeout:8000});
+  const deadline=Date.now()+5000;
+  while(!(await rpc(second,'preview',{})).ready){
+    assert.ok(Date.now()<deadline,'first page receipt');
+    await new Promise(r=>setTimeout(r,5));
+  }
+  await rpc(second,'editor/draft',{base:0,draft:true,changes:{
+    'src/main.ts':"document.querySelector('h1').textContent='Immediate'"
+  }});
+  await heading.filter({hasText:'Immediate'}).waitFor({timeout:8000});
+  await new Promise(r=>setTimeout(r,800));
+  assert.equal(await count(),'','skip the superseded initial release');
   assert.equal(await count(),'');
   await page.goto(w.previewUrl);
-  const heading=page.frameLocator('iframe[data-livepage]').locator('h1');
   assert.equal(await heading.innerText({timeout:8000}),'Before');
   await compiled('x');
   const zip=async base=>{
@@ -1529,6 +1550,23 @@ test('serve --build prepares one default export per displayed, saved Vite revisi
   assert.equal((await rpc(w,'PUT editor/draft',{base:3})).savedRevision,3);
   await compiled('xxx');
   assert.ok((await zip(3)).includes('Draft'));
+  // Export immediately, before the new frame's debounce has elapsed. The
+  // foreground request should use the idle builder and own this revision.
+  const latest=await rpc(w,'editor/draft',{base:3,changes:{
+    'src/main.ts':"import {name} from './nested/label';document.querySelector('h1').textContent=name",
+    'src/nested/label.ts':"export const name:string='SharedWorker'"
+  }});
+  assert.equal(latest.savedRevision,4);
+  const [one,two]=await Promise.all([zip(4),zip(4)]);
+  assert.ok(one.includes('SharedWorker')&&!one.includes('Draft'));
+  assert.deepEqual(one,two);
+  assert.equal((await request(w,'build',{base:3},{accept:'application/zip'})).status,409);
+  await heading.filter({hasText:'SharedWorker'}).waitFor({timeout:10000});
+  await new Promise(resolve=>setTimeout(resolve,200));
+  assert.equal(await count(),'xxxx');
+  const workers=(await readFile(record+'.workers','utf8')).trim().split('\n');
+  assert.equal(workers.length,4);
+  assert.equal(new Set(workers).size,1,'the same production worker should survive successive saves');
 });
 
 test('dev --build waits for a real inspection and respects the compiler budget',async t=>{

@@ -8,9 +8,15 @@ import {resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 
 console.log = console.error;
+// A service may exit with a builder still idle. Project timers must not
+// keep an orphan compiler alive after its owner closes the input pipe.
+if(process.argv[2]==='--worker')
+  process.stdin.once('end',()=>setTimeout(()=>process.exit(0),1500).unref());
 // Enable bytecode reuse before loading any project compiler.
-if(process.argv[2]==='--worker'&&!process.env.NODE_COMPILE_CACHE&&!process.env.NODE_DISABLE_COMPILE_CACHE)
-  modules.enableCompileCache?.();
+if(process.argv[2]==='--worker'&&!process.env.NODE_COMPILE_CACHE&&!process.env.NODE_DISABLE_COMPILE_CACHE){
+  const cache=resolve(process.env.LIVEPAGE_CACHE_DIR||'.livepage','bytecode');
+  modules.enableCompileCache?.(process.env.LIVEPAGE_CACHE_DIR||existsSync(cache)?cache:undefined);
+}
 const project = createRequire(resolve('package.json'));
 
 async function bundle(packages,record) {

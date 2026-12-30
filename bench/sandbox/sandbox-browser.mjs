@@ -56,21 +56,23 @@ export async function openChrome(dir,selector,onEvent){
     if(r.exceptionDetails)throw Error(r.exceptionDetails.text);
     return r.result.value;
   }
-  async function visible(text){
+  async function visible(text,{color,timeout}={}){
     const origin=await evaluate(`new Promise(resolve=>{
       const t=performance.now();
       function check(){
         const doc=document.querySelector('iframe[data-livepage]')?.contentDocument??document;
         const el=doc.querySelector(${JSON.stringify(selector)});
-        if(el&&el.innerText===${JSON.stringify(text)}&&el.checkVisibility()&&el.offsetWidth>0){
+        if(el&&el.innerText===${JSON.stringify(text)}&&el.checkVisibility()&&el.offsetWidth>0&&
+           (!${JSON.stringify(color)}||doc.defaultView.getComputedStyle(el).color===${JSON.stringify(color)})){
           resolve(doc.defaultView.performance.timeOrigin);
           return;
         }
-        if(performance.now()-t>20000){resolve(null);return}
+        if(performance.now()-t>${Number(timeout??20000)}){resolve(null);return}
         requestAnimationFrame(check);
       }
       check();
     })`);
+    if(origin===null&&timeout!=null)return null;
     if(typeof origin!=='number')throw Error('Expected visible text did not appear');
     return origin;
   }

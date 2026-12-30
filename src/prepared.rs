@@ -22,6 +22,7 @@ pub(crate) fn key_with_vite(
     hash.update(&entry.len().to_le_bytes())
         .update(entry.as_bytes());
     hash.update(vite);
+    hash.update(b"production-graph-v1");
     hash.update(include_bytes!("../scripts/site.mjs"));
     hash.update(include_bytes!("../scripts/incremental.mjs"));
     hash.update(include_bytes!("../scripts/bindings.mjs"));

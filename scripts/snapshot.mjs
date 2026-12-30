@@ -5,9 +5,9 @@ import {createHash} from 'node:crypto';
 import {dirname,join,resolve,sep} from 'node:path';
 import {tmpdir} from 'node:os';
 
-export async function snapshot(files,binary,run,mount,overlay,retain){
+export async function snapshot(files,binary,run,mount,overlay,retain,lease){
   const original=process.cwd();
-  const root=overlay?join(overlay.slot,'app'):mount?realpathSync(mount):realpathSync(mkdtempSync(join(tmpdir(),'livepage-build-')));
+  const root=lease?.root??(overlay?join(overlay.slot,'app'):mount?realpathSync(mount):realpathSync(mkdtempSync(join(tmpdir(),'livepage-build-'))));
   const cleanup=()=>{if(!mount)rmSync(root,{recursive:true,force:true})};
   process.once('exit',cleanup);
   function sync(next,binary,fresh=false){
@@ -15,7 +15,8 @@ export async function snapshot(files,binary,run,mount,overlay,retain){
     const directories=new Set([root]);
     for(const [name,data] of Object.entries(next)){
       const dest=resolve(root,name);
-      if(!dest.startsWith(root+sep)||name.split('/').some(s=>s==='node_modules'||s.startsWith('.')))throw Error('invalid build path');
+      const dotenv=/^\.env(?:\.(?:development|production))?(?:\.local)?$/.test(name);
+      if(!dest.startsWith(root+sep)||!dotenv&&name.split('/').some(s=>s==='node_modules'||s.startsWith('.')))throw Error('invalid build path');
       if(!fresh)for(let p=dest;p!==root;p=dirname(p))
         if(lstatSync(p,{throwIfNoEntry:false})?.isSymbolicLink())throw Error('symlink in build path');
       if(data===null){rmSync(dest,{force:true});continue}

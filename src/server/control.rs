@@ -190,14 +190,17 @@ async fn preview_open(app: Shared, input: Value, q: Preview) -> Response {
                     // A watcher can lag or lose events. Route a hash-pinned
                     // hint through the same batch as any pending helpers.
                     if let Some(hash) = reconcile
-                        && w.latest()
-                        && !w.pool
+                        && (w.latest() || w.disk_pending)
                         && !d
                             .sha256(&path)
                             .is_some_and(|h| h.eq_ignore_ascii_case(&hash))
                         && let Some(tx) = handle.flush.get()
                     {
-                        drop(tx.send(files::Notice::After(w.project.root.join(&path), hash)));
+                        let root = w
+                            .checkout
+                            .as_ref()
+                            .map_or(w.project.root.as_path(), |dir| dir.path());
+                        drop(tx.send(files::Notice::After(root.join(&path), hash)));
                     }
                     Some((d.revision, d.sha256(&path)?.to_owned()))
                 });
@@ -683,6 +686,7 @@ async fn source_archive(Extension(app): Extension<Shared>) -> Response {
         anyhow::ensure!(w.saved == w.project.graph.draft.revision, "unsaved draft");
         let mut sources = w.project.checkout();
         drop(w);
+        sources.retain(|name, _| !name.starts_with('.'));
         app.objects.include(&mut sources, "public/")?;
         Release::zip(&sources)
     })
@@ -800,6 +804,20 @@ mod tests {
         let (saved, error) = checkpoint(&app, 1).await;
         assert_eq!(saved, 0);
         assert!(error.is_some_and(|msg| msg.contains("test failure")));
+
+        // An editor can take over a failed disk save. A hash hint for the
+        // previous bytes must not replace or commit the new draft.
+        files::without_notifications(&app);
+        let (request, mode) = edit::Request::parse(json!({
+            "path":"index.html","old":"Updated","new":"Draft","draft":true
+        }))?;
+        app.edit_file(request, mode)?;
+        let response=preview(Extension(Arc::clone(&app)),Json(json!({
+            "after":{"path":"index.html","sha256":crate::project::sha256("<h1>Updated</h1>")},"waitMs":50
+        }))).await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(app.status().revision, 2);
+        assert_eq!(app.status().saved, 0);
         Ok(())
     }
 }

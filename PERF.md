@@ -1,5 +1,565 @@
 # LivePage preview performance
 
+## First production ZIP after changing an import
+
+The earlier 1.6 s was a full production compile. The cache contained the
+unchanged release. Its files could not supply bindings to a new importer.
+We reproduced this by asking for a ZIP immediately after the first edit.
+The earlier three-edit measurement below timed a different request.
+
+### Paired runs
+
+One private Miaoda development sandbox, 4 CPUs, 8 GiB, Node 24 and
+Chrome 158 Headless Shell. We used the same 16 React source archives
+from 14 apps. They have project-local Vite 8.2, 8.3 or 8.4. We ran one
+session per archive per variant in sequence. Numbers show median / p95.
+With 16 samples nearest-rank p95 is the maximum. The runs measure
+differences across archives. They do not estimate tail latency under
+concurrent load. See [all 48 rows](bench/sandbox/production-graph.csv)
+and [commands](bench/sandbox/README.md#build-during-a-preview-session).
+
+| Operation | Stock Vite | Prior LivePage | LivePage |
+| --- | ---: | ---: | ---: |
+| Workspace or Vite URL ready, ms | 445.5 / 726 | 65.5 / 82 | 64 / 91 |
+| First visible text in Chrome, ms | 2534 / 3680 | 251.5 / 444 | 252 / 469 |
+| First visible text to ZIP, ms | 1749 / 3325 | 13.5 / 37 | 11.5 / 34 |
+| First edit visible, ms | 226 / 295 | 58.5 / 246 | 56.5 / 236 |
+| First edit visible and saved, ms | — | 61 / 248 | 59.5 / 238 |
+| First edit confirmed to ZIP, ms | 1543.5 / 3029 | 1556 / 3125 | 10 / 21 |
+| First edit through ZIP, ms | 1771 / 3305 | 1616.5 / 3191 | 70.5 / 250 |
+| Third edit confirmed to ZIP, ms | 1569 / 2919 | 741 / 2330 | 10 / 23 |
+| Repeat ZIP, ms | 1540.5 / 2862 | 6 / 22 | 6.5 / 14 |
+| CPU for first edited ZIP, ms | 2709.5 / 5462 | 2480 / 6651 | 21 / 52 |
+| Flow CPU, ms | 16945 / 29421 | 4670 / 11673 | 765.5 / 2040 |
+| Flow peak anonymous, MiB | 1496.5 / 2009 | 909 / 1371 | 579 / 631 |
+| Flow peak total, MiB | 5194.5 / 5703 | 4573.5 / 5067 | 4540 / 4621 |
+
+* Stock uses the project's Vite dev server. Each export starts a fresh
+  Vite CLI build with relative URLs, then writes an uncompressed ZIP.
+  It has no saved-revision API. All three variants flush both file writes.
+  Both LivePage versions open a new pool and a writable workspace from
+  a cache built with `--vite --build`. Prior is the same checkout before
+  adding transferable production chunks. Chrome is already running on a
+  blank page. Timing starts before the service process starts. Installation,
+  preparing the cache and launching Chrome are separate costs.
+* Each of three edits creates a new nested TypeScript module and changes
+  the React entry to call it. The browser must show the result. LivePage
+  must also confirm the exact saved revision. No sleep or readiness poll
+  precedes an export. ZIP time includes the request, transfer and local
+  file write. Edit through ZIP starts before creating the directory.
+* Flow includes startup, three edits and four downloads. CPU is cgroup
+  CPU time. Peak memory includes Chrome and all other sandbox processes.
+  The 80 ms sampler can miss short peaks. Total includes reclaimable page
+  cache left by earlier runs. Anonymous memory better shows the cost of
+  keeping compiler processes alive. The CSV also gives totals through
+  archive checks and browser interactions.
+
+### What changed and what it costs
+
+[Vite can watch builds](https://vite.dev/guide/build.html#rebuild-on-files-changes).
+[Rolldown's incremental option](https://rolldown.rs/reference/InputOptions.experimental#incrementalbuild)
+requires a watcher. In a small local Vite 8 probe we still saw transforms
+of unchanged modules on an entry edit. A warm worker also has no graph
+to start with when a different process prepared the cache.
+
+For eligible React apps, `cache --vite --build` now keeps the original
+Vite release and runs a second production pass. That pass captures the
+entry's static imports as live bindings and its referenced public environment
+values. Other chunks can import the entry, so the graph keeps Vite's chunk
+paths. Rust compiles the replacement entry and private helpers for preview.
+Export links that code to the production graph and writes a new entry and
+HTML. It does not ship the preview runtime. A separate test with Node absent
+at export checks live bindings, a lazy import, production environment,
+helper-only changes and CSS in Chrome.
+
+* All 32 changed exports took that path. All 48 sessions passed ZIP checks
+  and both browser actions. We opened each changed ZIP on its own origin
+  and clicked the new button to change its computed result from 12 to 15.
+  Repeated LivePage downloads matched byte for byte. The original file
+  trees matched prior LivePage on 16/16. None had identical hashes to
+  stock. In a spot check an entry chunk and its HTML reference differed.
+  HTTPS and WSS were blocked. This does not validate private APIs or every
+  existing feature.
+* First edited ZIP p95 fell from 3125 to 21 ms. Median flow CPU fell 83.6%,
+  peak anonymous memory 36.3% and total memory 0.7%. A ZIP in this test
+  is a full standalone site. Keeping module namespaces can retain more
+  code. The paired median increase in the first edited ZIP was 295,064 bytes.
+* Rebuilding a cache with preview and production outputs took 6797 / 11739
+  ms, 13308.5 / 22646 CPU ms and 1457.5 / 1817 MiB peak anonymous memory.
+  The builder sampled at 40 ms intervals. The paired median increase in
+  cache size was 646,607 bytes. These costs belong on a shared builder.
+  A one-off checkout still pays for compilation. Refresh caches after
+  upgrading. Older formats do not include the production graph.
+* This is incremental for one changed React bootstrap and eligible local
+  functions. Changing a package import, replacing existing dependencies,
+  editing styles, adding new environment keys or changing the public base
+  can require a full Vite build. No app identifiers or source fingerprints
+  select the fast path.
+
+### Remaining time in Chrome
+
+All 16 initial edited ZIP requests took under 100 ms, as did 15/16 saved
+edits and 14/16 complete edit-to-ZIP operations. No first view met the
+target. First-view p95 increased from 444 to 469 ms in these runs.
+The new static preload hints did not establish a first-view improvement.
+A ready URL at 91 ms p95 does not mean a visible page.
+
+The slowest session (slot 1) had a URL at 46 ms. Relative to top-level
+navigation the inner document finished receiving bytes at 17 ms, became
+interactive at 90 ms and completed DOMContentLoaded at 355 ms. It loaded
+nine scripts with 1325 KiB of decoded content. The first edit also took
+238 ms through confirmation. Changing the application bootstrap reloads
+the inner document so mount effects run only once per document. Reducing
+module evaluation and React mount work remains the largest opportunity
+in this case. Navigation timing alone cannot separate these costs.
+
+## Preview, edit and download in the same sandbox
+
+We ran the tests in one private Miaoda development sandbox with 4 CPUs and 8 GiB.
+We used 16 React archives from 14 apps, Linux, Node 24 and Chromium
+158 Headless Shell. Sessions ran in sequence. Numbers are median / p95
+in ms unless marked. A row has one run per archive, so nearest-rank p95
+is the maximum. This measures variation across apps on one pod.
+See the [samples](bench/sandbox/preview-build.csv) and
+[commands](bench/sandbox/README.md#build-during-a-preview-session).
+
+### What the user waits for
+
+| Session | First view | View to ZIP | First edit visible + saved | Last save to ZIP | Repeat ZIP | CPU ms | Peak anon MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Earlier build, wait for ready | 294 / 602 | 2609 / 4327 | 74 / 274 | 2342 / 4382 | 7 / 23 | 6706 / 14524 | 807 / 1067 |
+| Reuse compiler, wait for ready | 298 / 490 | 1850 / 3177 | 72 / 252 | 1086 / 2499 | 5 / 18 | 5246 / 10772 | 910 / 1357 |
+| Download at first view and last save | 292 / 460 | 1689 / 3272 | 82 / 319 | 774 / 2291 | 6 / 29 | 5131 / 10703 | 902 / 1353 |
+| Include production files in the cache, download immediately | 291 / 438 | 13 / 50 | 76 / 272 | 1626 / 3245 | 6 / 28 | 3526 / 6716 | 808 / 1121 |
+| Edit at first view, download only after edits | 295 / 563 | — | 75 / 250 | 1676 / 3078 | 8 / 38 | 3572 / 6662 | 822 / 1112 |
+| Same edits with background builds off | 293 / 437 | — | 78 / 249 | 1758 / 3404 | 8 / 36 | 3720 / 7103 | 816 / 1109 |
+| Installed checkout, download immediately | 2758 / 3770 | 1774 / 3347 | 255 / 319 | 842 / 2417 | 7 / 19 | 12414 / 20593 | 1632 / 2179 |
+
+The first six rows open a new pool and a private editable workspace.
+They start with a compiled preview. Only row four has production files
+in that cache. Preparing a preview took 4399 / 11446 ms. Adding production
+files to it took another 1644 / 3080 ms. The final row starts a fresh
+checkout with dependencies installed. No row includes installation,
+cache preparation, Chrome launch, an upload or a remote job queue.
+
+All 64 pool sessions with the 250 ms delay passed the browser and ZIP
+checks. Each confirmed all three saved edits.
+
+After `buildReady: true`, the user can download in
+**7 / 22 ms** on the first revision and **4 / 27 ms** after edits.
+Those times start at the ZIP request and include the local write.
+Row two includes the earlier wait as well. We polled every 20 ms for up to
+10 seconds. All 32 readiness checks in that row succeeded. A direct
+request skips the quiet period and joins an active build for the same
+revision. The API checks the supplied base revision. A pinned cache
+export always selects the original files.
+
+* Waiting for the release took less time on all 16 archives. Median
+  first export fell 29%, and the export after three edits fell 54%.
+  Total CPU fell 22%. Retaining a worker for up to five idle seconds
+  raised median peak anonymous memory by 103 MiB and p95 by 290 MiB.
+  A separate production worker lets the preview continue to respond.
+* A stored production release saves a compiler start only for that
+  revision. After three edits the first real compile still cost 1626 ms
+  at the median. In row three a compiler had already run. It could
+  reuse the private checkout and Vite config, reducing the median to
+  774 ms. Vite may still link the entire graph. The preview and
+  production file formats differ.
+* If editing starts immediately, there may be no time to prepare a
+  useful release. Starting a production compile on the first receipt
+  and waiting 100 ms after later receipts cost 6394 / 13288 CPU ms and
+  1088 / 1595 MiB. In one trace the initial and final compiles each
+  took over 2100 ms. Three save steps took 0.66, 15.87 and 0.59 ms.
+  Waiting 250 ms before speculative work reduced CPU in every pair.
+  This policy performed close to manual builds on this workload.
+  The first edit appeared in 70 / 247 ms and later edits in 42 / 215 ms.
+  The 100 ms p95 goal remains open.
+
+### First preview without a template
+
+The dev server can acknowledge a change while the browser is still
+reloading its entry. With an immediate first compile and a 100 ms delay
+after edits, last save to ZIP took 1616 / 8264 ms. In a four-archive
+trial, even 250 ms allowed concurrent obsolete builds. On slot 2, three
+compiles ran and the repeated download returned HTTP 503. The trace
+does not establish why the request was refused. The current policy
+keeps 750 ms after edits on a Vite development server. Explicit downloads
+start immediately. In the same slot, two compiles ran, the last export
+fell from 4538 to 2417 ms and the repeat succeeded in 19 ms.
+
+On the final 16 installed checkouts each trace showed two production
+compiles, one per requested revision. The first private source copy took
+6.05 / 19.43 ms and its compile took 1246.84 / 2941.96 ms.
+Applying changed inputs took 2.12 / 5.11 ms. The next compile still
+took 823.86 / 2339.00 ms. Disk writes alone cannot explain the wait.
+All 48 edits were visible and saved. All 16 edited releases passed the
+browser check. These runs include profiling. They use a fresh service and
+cache directory for every run. Dependency files and the OS cache can be
+warm.
+
+### Checks and limits
+
+The clock starts at service launch with a new running browser profile.
+Require visible text in the app root, reject common error screens and
+check runtime exceptions and local HTTP errors. Write a new nested TS
+helper and change its importer without a sleep. Check its computed
+value in the viewport and confirm the saved revision before the next
+write. Repeat three times. Compare repeated ZIPs byte for byte, check
+CRC, extract the edited ZIP and serve it on a separate origin. Click
+the added control and check that the new function changes its result.
+This exercises shipped JS and import resolution. It does not test a
+login or an app's backend. CPU covers the pod including Chrome, the
+service, edits, downloads and the export check. Sample anonymous memory
+every 80 ms. File cache is excluded. Short peaks may be missed.
+
+The CSV uses `old-auto` for the prior checkout, `new-*` for the immediate
+background experiment and `quiet-*` for the 250 ms pool policy.
+`new-manual` is the no-background control. `compiled` adds production
+files. `fresh-instant` and `local-instant` are the initial and intermediate
+local trials. `direct-instant` uses the final Vite dev delay. CPU,
+visible, confirm, wait, wall and ZIP duration fields are ms. The same pod
+ran the groups in sequence, so host load and the filesystem cache can
+vary. Trace fields list event times in ms in execution order, separated
+by a vertical bar. The 16-archive pool runs preceded safeguards for configs
+that enumerate files and explicit exports that borrow an idle compiler.
+After both changes, we repeated the live and ready paths with fresh caches
+on three archives across Vite 8.2, 8.3 and 8.4. All six checks passed
+(`final-live`, `final-auto`). Avoid reusing the builder for project code
+that depends on mutable state outside the source graph. Set
+`LIVEPAGE_BUILD_REUSE=0` for such projects.
+
+## Downloaded builds and first visible React pages
+
+This run compares 16 private React archives from 14 apps on one Miaoda
+development sandbox with 4 CPUs, 8 GiB, Linux, Node 24 and Chrome 158.
+The projects use React 18.3.1 and Vite 8.2 to 8.4. See the anonymous
+[preview samples](bench/sandbox/react-preview.csv),
+[build jobs](bench/sandbox/react-jobs.csv) and
+[cache samples](bench/sandbox/react-cache.csv).
+Each cell gives median / nearest-rank p95. With 8 or 16 single samples,
+p95 is the slowest archive. These samples do not measure throughput.
+
+### A build request with no prepared source
+
+Eight successful Job Manager records matched the downloaded archives by
+digest. The recorded time from creation to completion was 10,930 / 13,804 ms.
+The interval to observed start was 4,854 / 6,296 ms. Polling affects both
+timestamps. Treat them as service observations, not a precise queue timer.
+
+In the sandbox, rotate the real build worker, project Vite and LivePage.
+Each replay downloads and verifies the source again, extracts to a new
+directory, applies the same manifest and lock migration and runs pnpm in a
+fresh checkout. The pnpm package store is warm. No installed tree, preview,
+production result or LivePage cache is supplied. Use a relative base, skip
+install scripts and publish nothing. Use identical ZIP compression for
+all three. The worker applies its own web settings. The two CLI runs use
+the app's Vite configuration. Only their compiler comparison is like for like.
+
+| Replay, ms | Download | Extract | Prepare | Install | Compile | ZIP | Wall |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Worker | 114 / 157 | 89 / 114 | 266 / 318 | 2591 / 4600 | 1778 / 2035 | 35 / 56 | 5218 / 6730 |
+| Project Vite | 100 / 158 | 114 / 114 | 281 / 290 | 2443 / 4427 | 1645 / 2157 | 41 / 73 | 5096 / 6555 |
+| LivePage | 112 / 160 | 114 / 114 | 286 / 297 | 2614 / 4509 | 1544 / 1836 | 38 / 63 | 5086 / 6595 |
+
+Wall time includes process launch and verification. Extraction includes
+subprocess polling in intervals of up to 50 ms. Do not add column medians.
+Compile plus ZIP took 1580 / 1895 ms for LivePage and 1680 / 2216 ms for
+project Vite. The compiler saved time on five of eight archives. The
+10 ms difference in total medians is too small to establish a service
+speedup. Total p95 was 40 ms higher. Dependency setup is the largest cost.
+This run did not create production jobs or include queue, upload or delivery.
+
+All 24 ZIPs passed CRC and independent Chrome checks at 1280×720 and
+390×844. The two archives with a safe input accepted text on all three
+paths. Six had no safe offline control. No account or backend was tested.
+
+### Preview, edit and export in a sandbox
+
+| Mode | Visible ms | First import ms | Later imports ms | Edited ZIP ms | CPU ms | Peak anonymous MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Project Vite | 2818 / 4390 | 246 / 360 | 137 / 237 | 1935 / 3923 | 10356 / 16386 | 1148 / 1347 |
+| LivePage without template | 2660 / 3866 | 194 / 243 | 141 / 176 | 1672 / 3164 | 10624 / 16019 | 1494 / 2122 |
+| LivePage prepared pool | 274 / 480 | 62 / 232 | 34 / 201 | 1644 / 3014 | 3712 / 6802 | 817 / 1098 |
+
+Use a fresh process and a running Chrome with a new profile. Start at
+process spawn and wait for the real app root in the viewport. Exclude
+dependency installation, cache preparation and Chrome launch. For the
+prepared row, include creation of a pool and a private workspace from an
+exact cache. Each edit creates a nested directory, writes a TS helper and
+immediately imports it from the entry. Wait for its computed value. Check
+the saved revision separately. The export timer includes production
+compilation and a stored ZIP after edit three. Each export runs on a new
+origin. Test the changed function again after extraction. CPU includes
+Chrome, all three edits, export and both viewport checks. Sample pod
+anonymous memory every 60 ms. This excludes file cache and can miss peaks.
+
+All 96 LivePage edits reached a saved revision. Visible plus saved for
+the first edit took 234 / 287 ms without a template and 65 / 235 ms in the pool.
+The prepared first edit transferred 4 / 14 KiB. All 48 edited ZIPs
+showed the changed function on both screens. In the Vite run for slot 2,
+Chrome reported three exceptions after the build timer started. The
+measurement cannot locate the errors in the old page or the exported
+page. Count that run as a failure. The table keeps it. Three independent
+reruns had no exceptions. Six of 16 apps in each mode showed a control
+change in an offline interaction.
+The other ten had no eligible control. A passing load does not establish
+backend correctness.
+
+The template-free median improved by 5.6% against project Vite, with
+higher median CPU time and peak anonymous memory. The dev graph stays
+active while the production compiler runs. Preparing the exact page saves more CPU. Neither
+path meets 100 ms p95 for visible startup or the first saved edit.
+
+### What changed
+
+- In a cold trace, discovery took 4 ms and the private tree took 7 ms.
+  Vite import took 109 ms, server creation 317 ms including 282 ms of
+  configuration, and the initial module walk took 1056 ms. Browser,
+  transforms and dependency optimization overlap. Faster copying alone
+  cannot remove that delay.
+- Keep large optimized dependency maps available to debuggers without
+  sending them inline. First-view transfer fell from 16866 to 5884 KiB.
+  On sufficiently large pods, overlap the standard Tailwind 3 and
+  Autoprefixer pipeline with Vite 8 development. A three-project trial
+  saved about 240 ms per first view and used more CPU. Production
+  CSS was identical across eight trials, but a second worker usually
+  increased build time. Production keeps the normal pipeline.
+- Keep one stable Vite root per checkout or compatible shared installation.
+  Serialize use by exclusive directory creation. Fall back to a private
+  directory on conflict. Reuse compiler bytecode between preview and build.
+  Configuration, environment and optimizer compatibility still matter.
+  In three repeat checkouts with managed packages and optimized
+  dependencies, first view took 1532–1727 ms without a prepared page.
+  This is a small warm sample. It excludes production export.
+- A self-accepting React entry without exports ran twice during refresh.
+  A second save landed during navigation and the browser kept stale code.
+  The trace reproduced this on three of three runs. A single reload for
+  that entry passed three more runs with nine edits and three exports.
+  Explicit HMR and component exports keep their normal update path.
+- Prepared entries preserve immutable module URLs. Changes can reuse
+  compiled code and styles while remounting the entry. Keep live import
+  bindings. A compatible Vite 8.4 production graph can accept a small set
+  of new JS or TS helpers. Changes with possible file discovery, shadowed
+  imports or custom transforms can still require a clean build. Reuse
+  unchanged public ZIP entries when their order and the memory budget
+  allow it. None of these steps makes a development bundle deployable.
+
+### What the cache costs
+
+With dependencies installed, preparing the preview and production
+release together took 5584 / 9653 ms. In a separate two-step run, preview
+preparation took 3890 / 6354 ms and adding production output took
+1524 / 3131 ms. A matching release exported to a new path in
+15 / 32 ms. A second process and another new path took 13 / 30 ms.
+The eight job archives alone took 15 / 16 ms on a hit. These values
+exclude preparation, installation and download. The ZIP uses stored
+entries. After a code change, the production output must reflect that
+revision. Without speculative builds the edited pool export took
+1644 / 3014 ms. All 16 unchanged ZIPs passed both viewport checks.
+
+Nine stale lockfiles needed private resolution. Eight archives reused a
+managed install. The original locks stayed unchanged. Use
+[the cache commands](docs/cli.md#reuse-dependencies-across-separate-checkouts)
+to prepare a frequently reused starter. Reserve the production step for
+revisions likely to be exported. For jobs with little source reuse, measure
+the install policy before attributing wall time to the compiler.
+
+## Real React source archives in a Miaoda sandbox
+
+This run used 16 private source archives from 14 apps, React 18.3.1 and
+project Vite 8.2–8.4. It used one sandbox with 4 CPUs, 8 GiB of RAM, Node 24
+and Chrome 158. The [per-archive measurements](bench/sandbox/react-sources.csv)
+use numeric slots. They contain no source, project identifiers or URLs.
+
+Each cell shows median / nearest-rank p95. With one run per archive per
+mode, p95 is the slowest archive for startup, first edit and ZIP. Later edits
+have 32 samples per mode. These are differences between apps, not a load test.
+
+| Mode | Visible ms | First import ms | Later imports ms | Edited ZIP ms | CPU seconds | Peak anonymous MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Project Vite | 2695 / 3969 | 241 / 341 | 137 / 243 | 1684 / 3386 | 9.44 / 14.75 | 1169 / 1345 |
+| LivePage without a template | 3012 / 4189 | 180 / 270 | 130 / 183 | 1633 / 3333 | 10.49 / 15.42 | 1505 / 2029 |
+| LivePage with 8 of 16 prepared, modeled | 1310 / 4189 | 121 / 270 | 86 / 183 | 1648 / 3333 | 6.58 / 15.42 | 1083 / 2029 |
+| LivePage with all 16 prepared | 266 / 447 | 117 / 232 | 47 / 209 | 1677 / 3125 | 4.17 / 7.37 | 867 / 1190 |
+
+- Start the clock with the service process. Stop when the app root has
+  visible content in a fresh Chrome profile. Chrome is already running.
+  The prepared case includes a new pool and workspace from the exact source
+  cache. Sharing the React framework alone does not give a page cache hit.
+  The mixed row uses prepared timings for the eight archives that reused
+  dependency installations and cold timings for the rest. It combines
+  measured samples. A dependency hit alone does not prepare an app.
+- Exclude installation and cache preparation. The initial install plus
+  preparation took 5.38 s median. Nine locks needed a private resolution.
+  All original locks stayed byte-identical. With dependencies ready, a full
+  cache refresh took 4.27 s median. Prepare once when reuse is likely.
+- For each edit create a new nested directory, write a TypeScript helper
+  and import it from the React entry without a delay. Verify the computed
+  result in the viewport. All 96 LivePage edits also reached their saved
+  revision. First visible **and** saved took 224 / 312 ms cold and 120 / 234 ms
+  prepared. A prepared entry can reuse Vite's static imports and remount
+  the preview frame. Custom transforms or changes in import order can still
+  require Vite. The first prepared edit is still 2.5 times the later median.
+- Build after the third edit. Project Vite uses its own CLI and a stored
+  ZIP. LivePage requests a production ZIP for the saved revision. Check CRC,
+  extract to a new directory, serve on an independent origin, and check the
+  root and a button that calls the helper at 1280×720 and 390×844.
+  All 48 edited exports passed both sizes in the reported run. One initial
+  Vite run raised three DOM exceptions during editing. The table uses a
+  successful separate rerun of that archive.
+- CPU covers the pod from service launch through the two export checks.
+  Peak memory samples the pod's anonymous memory every 60 ms including
+  Chrome. This excludes file cache and can miss short peaks. The extra
+  app-control checks run after the resource samples.
+- Without a prepared page, median service readiness took 580 ms vs 425 ms
+  for Vite. Navigation to visible content took 2408 ms vs 2267 ms. The
+  private checkout, proxy and Vite module graph still cost time. The
+  prepared case took 69 ms to be ready and 197 ms for navigation. Adding
+  startup, three visible edits and one ZIP per archive gives medians of
+  4.90 s for Vite, 5.08 s cold and 2.19 s prepared. This sum excludes waits.
+  The first production build still costs about the same as Vite.
+
+### Exporting unchanged source
+
+[Production checks by archive](bench/sandbox/react-exports.csv) use the
+original entry files without the benchmark button. The cache was stored
+outside each project. Two independent CLI invocations wrote different ZIP
+paths for the same source.
+
+| Unmodified source | First ZIP ms, median / p95 | Repeat ZIP ms, median / p95 |
+| --- | ---: | ---: |
+| `build DIR --vite --zip FILE` without a local cache reference | 1630 / 3154 | 1642 / 3187 |
+| `build DIR --cache PACK --zip FILE` with a matching immutable pack | 1664 / 3133 | 14 / 38 |
+
+Use the pack only to export that exact snapshot. For subsequent edits,
+build the live revision or the current directory. A preview cache alone
+does not contain production JS. Reuse pays off after the first production
+build for the same inputs.
+
+Both sets of 16 original exports passed the desktop and phone viewport
+checks, including PNG dimensions, local images, runtime exceptions and
+common error screens. Across the original exports, every archive showed at
+least one response to typing, navigation, expansion, a tab or another
+button. The CSV keeps failed and unavailable control attempts. Three
+archives needed an extra offline button check, one needed a second choice.
+These checks can detect a blank page, a broken module and common config
+errors. A text input accepting characters cannot prove business behavior.
+External HTTPS and secure WebSockets were blocked. No remote login, write
+or live backend workflow was tested.
+
+The sandbox edits used direct file writes. A subsequent local regression test
+also covered a CLI `preview --after` request arriving before helper events.
+For prepared React files this request now checks missing static local imports
+in the same batch. It does not scan the whole tree. A stale read can retry
+once with the same file hash and remaining time. Browser actions never replay.
+
+## Direct writes in a Miaoda Linux sandbox
+
+The old import benchmark referenced a helper already present in the cache.
+It did not test directory discovery. In a new test of immediate directory
+creation, file write and import, **43 of 50 React workspaces** on
+`e95ce0b` never displayed the label within 3 seconds. All 43 reported a
+saved revision and then returned HTTP 409 for an unresolved import. A
+separate exploratory run failed 36 of 50 times. This race has no fixed rate.
+
+The previous [CLI test helper](tests/cli.test.mjs#L28) fetched the preview
+revision between creating the folder and writing its first file. That extra
+process gave the OS time to install the watch. The export checks below
+exercise built files. They never execute the source watcher. A saved
+revision alone proves only that LivePage saved the changes it observed.
+
+The two fixed runs each passed **85 of 85** fresh workspaces, including
+165 visible changes and 85 production builds with the expected JavaScript.
+The old binary completed 35 of 85 workflows. All runs used the same
+4 CPU, 8 GiB development sandbox, Vite 8.4.6, React 18.3.1, Vue 3.5.48,
+Node 24.23.0 and Chrome 158. These are small generated apps. This comparison
+does not measure the original production app, package installation, ZIP
+download, or another server.
+
+[Reproduction](bench/sandbox/README.md#direct-edits-in-new-directories) ·
+[All timed samples](bench/sandbox/direct.csv)
+
+The table compares `before` to `confirm`, the final build. The earlier
+`after` run preceded a change to batch rename events and report channel
+errors. Its React new-file p95 was 17.6 ms, compared with 34.9 ms in the
+final run. The two medians were 16.7 and 16.6 ms. The variation in the
+tail makes a single timing unreliable.
+
+Each scenario uses one service and browser. Each round starts from an open,
+cached page in a new sparse checkout. The timer starts before the first
+filesystem write. It ends when Chrome sees the expected text and, where
+applicable, computed color. We then check the saved revision. Builds run
+after the last step or on failure. The table gives nearest-rank p95 in ms.
+A timeout stays in the denominator. A dash means the p95 exceeded the
+3,000 ms deadline. Only rounds that reached a step are counted for it.
+
+| Scenario | Passed before → after | Visible p95 before → after | Reloads before → after |
+| --- | ---: | ---: | ---: |
+| React, create folder, helper and import | 7/50 → 50/50 | — → 34.9 | 0 → 0 |
+| React, edit the new helper again | 7/7 → 50/50 | 15.3 → 15.5 | 0 → 0 |
+| React, move in a populated tree and import | 0/5 → 5/5 | — → 16.8 | 0 → 0 |
+| React, change component output | 10/10 → 10/10 | 19.9 → 61.9 | 0 → 0 |
+| Then change plain linked CSS | 10/10 → 10/10 | 568.7 → 31.1 | 10 → 0 |
+| Then import a prepared package | 10/10 → 10/10 | 208.3 → 48.8 | 10 → 0 |
+| React, prepared package as first edit | 5/5 → 5/5 | 22.8 → 24.0 | 0 → 0 |
+| React, installed package outside the catalog | 5/5 → 5/5 | 800.6 → 665.9 | 5 → 5 |
+| Vue, create folder, helper and import | 8/10 → 10/10 | — → 703.1 | 8 → 10 |
+| Vue, edit the new helper again | 8/8 → 10/10 | 64.8 → 76.6 | 8 → 10 |
+
+A reload counts a changed document time origin on a successful visibility
+check. A timeout cannot report that field. For 5 or 10 samples p95 is the
+maximum. Compare these small sets as diagnostics only. The mixed React
+sequence regressed on the first component change. Its median was nearly
+unchanged at 16.4 → 16.6 ms. One 61.9 ms sample raised p95. The cause
+is unknown. The final React directory test took 65.5 ms p95 from workspace
+request to visible text before editing. This excludes pool and Chrome launch,
+cache creation, and the external editor proxy.
+
+- Linux could send a directory event before installing descendant watches.
+  LivePage discarded that event. The old React run saw both changed files
+  in only 7 first batches. The revised run saw both in all 50. The consumer
+  now subscribes before scanning the affected subtree. A separate test
+  published a broken import first. Adding only the missing source restored
+  preview and build in 5 React and 5 Vue workspaces without a restart.
+- In the mixed React sequence, the old CSS step started a Vite server 10
+  times. The new step retained the component and started none. Median server
+  render time fell from 296.35 to 0.03 ms. Median journal sync was 0.29 and
+  0.21 ms. Mean cgroup CPU per CSS step fell from 889 to 9.8 ms. Sampled
+  peak anonymous memory fell from 652 to 563 MiB and total memory from
+  2,134 to 2,095 MiB. These include Chrome and the runner. Total memory
+  includes file cache.
+- The 100 ms target still fails on a new dependency outside the prepared
+  graph and on this Vue import. Vue started Vite and replaced the document
+  in every round. Median server render was 413.4 ms, including 121.9 ms
+  importing Vite and 175.5 ms creating the server. Journal sync was 0.26 ms.
+  Profile phases overlap. They do not add up to end-to-end time.
+
+### Moving work to startup
+
+The `mode` rows repeat five workspaces per setting on the fixed binary.
+Use `EDITING=1` for an eager Vite server. Open starts immediately before
+the workspace request with the pool and Chrome already running. Each
+total is the median of per-workspace sums. The edit includes the same
+visible check as above.
+
+| Median ms | Cached open | First edit | Combined | Eager open | First edit | Combined |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Vue, new helper | 35.7 | 635.7 | 671.7 | 628.6 | 66.2 | 695.9 |
+| React, uncached import | 36.1 | 66.2 | 102.4 | 53.6 | 95.3 | 146.2 |
+
+The first React import outside the catalog took 667 ms on the cached path.
+Later workspaces could reuse the server. Reporting only the median hides
+the first transition. Measure graph changes separately from repeated edits
+and report the first transition, errors and reloads for each group.
+
+For a production comparison, start both tools with the same cache state
+and dependency tree. Include source retrieval and preparation on both
+sides of a cold run. Keep first builds, builds after a change and repeated
+downloads separate. Measure from the editor through the real preview
+proxy. Correlate observed paths, save and render revisions, server startup,
+dependency processing, reloads and browser assertions. Check the artifact
+from that same revision. Keep failed rounds and their error codes.
+
 ## First visible text and user actions in 40 exported apps
 
 **Cold startup still misses 100 ms.** All 40 revised ZIPs passed a

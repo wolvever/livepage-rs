@@ -1,0 +1,17 @@
+slot,prepare_ms,refresh_ms,cli_zip_ms,cli_repeat_ms,cache_zip_ms,cache_repeat_ms,cli_desktop,cli_mobile,cache_desktop,cache_mobile,cli_action,cache_action,offline_action,second_choice
+0,11844,4938,2014,2012,2040,16,ok,ok,ok,ok,no-control,menu-ok,,
+1,8059,2655,1637,1584,1684,14,ok,ok,ok,ok,navigate-ok,navigate-ok,,
+2,10891,7294,3154,3187,3133,38,ok,ok,ok,ok,input-ok,input-ok,,
+3,6515,4612,1896,1696,1657,13,ok,ok,ok,ok,no-control,input-ok,,
+4,4216,4161,1490,1422,1459,13,ok,ok,ok,ok,expand-ok,input-ok,,
+5,4482,4433,1557,1611,1569,14,ok,ok,ok,ok,tab-ok,input-ok,,
+6,4379,4498,1755,1692,1670,14,ok,ok,ok,ok,no-control,no-control,choice-ok,
+7,4062,4116,1495,1549,1500,17,ok,ok,ok,ok,expand-ok,input-ok,,
+8,6612,4253,1505,1487,1533,15,ok,ok,ok,ok,input-ok,input-ok,,
+9,7587,4052,1474,1534,1431,12,ok,ok,ok,ok,input-ok,input-ok,,
+10,4349,4000,1443,1386,1485,12,ok,ok,ok,ok,input-ok,input-ok,,
+11,4286,4189,1399,1446,1418,12,ok,ok,ok,ok,menu-nochange,menu-nochange,choice-nochange,choice-ok
+12,6278,4247,1839,1706,1787,14,ok,ok,ok,ok,input-ok,input-ok,,
+13,4335,4284,1740,1673,1809,14,ok,ok,ok,ok,no-control,input-ok,,
+14,4106,4335,1623,1752,1680,13,ok,ok,ok,ok,no-control,no-control,choice-ok,
+15,6685,4602,1890,1884,1847,20,ok,ok,ok,ok,input-ok,input-ok,,

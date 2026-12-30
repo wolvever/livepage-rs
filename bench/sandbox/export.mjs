@@ -6,23 +6,7 @@ import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {setTimeout as wait} from 'node:timers/promises';
 import {openChrome} from './sandbox-browser.mjs';
-
-function visibleText(origin,previous,expected){
-  const body=document.body;
-  if(location.origin!==origin||performance.timeOrigin===previous||!body)return false;
-  const text=body.innerText.trim();
-  if(!text||!text.includes(expected))return false;
-  const walker=document.createTreeWalker(body,NodeFilter.SHOW_TEXT);
-  const range=document.createRange();
-  while(walker.nextNode()){
-    const node=walker.currentNode;
-    if(!node.data.trim()||!node.parentElement.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}))continue;
-    range.selectNodeContents(node);
-    const {top,bottom,left,right}=range.getBoundingClientRect();
-    if(bottom>0&&top<innerHeight&&right>0&&left<innerWidth&&bottom>top&&right>left)return true;
-  }
-  return false;
-}
+import {pageProbe} from './page-check.mjs';
 
 export async function inspectExport(bin,dist,expected='',interact){
   const root=mkdtempSync(join(tmpdir(),'lp-export-'));
@@ -71,22 +55,22 @@ export async function inspectExport(bin,dist,expected='',interact){
       const begin=elapsed();
       if(mobile)await cdp('Page.reload');
       else await browser.navigate(url);
-      const probe='('+visibleText+')(...'+JSON.stringify([origin,previous,expected])+')';
+      const probe=pageProbe({origin,previous,expected});
       const deadline=performance.now()+16000;
       // Wait inside the renderer rather than polling the document from Node.
       // A reload can discard the execution context while this is pending.
-      const ready='new Promise(resolve=>{const end=performance.now()+1000;function check(){if('+probe+')resolve(true);else if(performance.now()>=end)resolve(false);else requestAnimationFrame(check)}check()})';
+      const ready='new Promise(resolve=>{const end=performance.now()+1000;function check(){const p='+probe+';if(p.ok||p.reason==="error-screen"||p.reason==="overlay")resolve(true);else if(performance.now()>=end)resolve(false);else requestAnimationFrame(check)}check()})';
       while(performance.now()<deadline&&!await evaluate(ready).catch(()=>false))await wait(5);
       const ms=elapsed()-(mobile?begin:0);
       await wait(1200);
-      const visible=await evaluate(probe);
+      const {ok:visible,reason}=await evaluate(probe);
       const paint=await evaluate('Math.round(performance.getEntriesByName("first-contentful-paint")[0]?.startTime)||null');
       const text=await evaluate('document.body.innerText');
       const broken=await evaluate('Array.from(document.images).filter(i=>i.src&&i.complete&&!i.naturalWidth&&i.src.startsWith(location.origin+"/")).length');
       const {data}=await cdp('Page.captureScreenshot',{format:'png',optimizeForSpeed:true});
       const b=Buffer.from(data,'base64');
       const png=b.subarray(0,8).toString('hex')==='89504e470d0a1a0a'&&b.readUInt32BE(16)===width&&b.readUInt32BE(20)===height;
-      return {visible,ms,png,text,broken,begin,paint};
+      return {visible,reason,ms,png,text,broken,begin,paint};
     }
     const desktop=await view(1280,720,false);
     // Never submit a form or follow an arbitrary link in a supplied app.
@@ -107,8 +91,8 @@ export async function inspectExport(bin,dist,expected='',interact){
     const brokenImages=desktop.broken+mobile.broken;
     const ok=desktop.visible&&desktop.png&&mobile.visible&&mobile.png&&!exceptions&&!failed.size&&!brokenImages&&(!action||action.passed);
     return {text:[desktop.text,mobile.text],result:{ok,serverMs,chromeMs,firstMs:desktop.ms,
-      navigationMs:desktop.ms-desktop.begin,paintMs:desktop.paint,desktop:desktop.visible,desktopPng:desktop.png,action,
-      focused,scrolled,mobile:mobile.visible,reloadMs:mobile.ms,mobilePng:mobile.png,brokenImages,
+      navigationMs:desktop.ms-desktop.begin,paintMs:desktop.paint,desktop:desktop.visible,desktopReason:desktop.reason,desktopPng:desktop.png,action,
+      focused,scrolled,mobile:mobile.visible,mobileReason:mobile.reason,reloadMs:mobile.ms,mobilePng:mobile.png,brokenImages,
       exceptions,errors,localFailures:failed.size,externalFailures:external.size,externalTypes:[...externalTypes]}};
   }finally{
     if(child.exitCode===null)child.kill();

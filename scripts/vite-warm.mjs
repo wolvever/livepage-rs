@@ -12,6 +12,19 @@ export function entries(root){
   return [...urls];
 }
 
+// A refresh adapter may mark the application entry as self-accepting
+// even though it exports no component. Re-running the entry mounts twice,
+// then invalidates the browser while the next save is already arriving.
+export function bootstrapReload(client,starts,modules,timestamp,source){
+  if(!source||/\bexport\b|\bimport\s*\.\s*meta\s*\.\s*hot/.test(source)||
+    !modules.some(m=>m.isSelfAccepting&&starts.includes(m.url))||
+    !client.config.plugins.some(p=>p.name?.startsWith('vite:react-refresh')))return false;
+  const invalidated=new Set();
+  for(const mod of modules)client.moduleGraph.invalidateModule(mod,invalidated,timestamp,true);
+  client.hot.send({type:'full-reload',path:'*'});
+  return true;
+}
+
 // Follow resolved static imports. Limit both outstanding work and total
 // transforms so a large project or a cycle cannot monopolize the pod.
 export async function warmGraph(server,urls,limit=32){
@@ -103,11 +116,28 @@ export function profileHooks(config){
   }
 }
 
+const optimizedJs=/\/deps\/([a-z0-9_@.-]+\.js)(\?v=[\da-f]+)$/i;
+
+// Vite 8 writes a separate map for each optimized dependency. Refer to
+// it before the client graph retains the map and send() base64-encodes it.
+// Let Vite keep its resolver, version checks and import analysis.
+export const dependencyMap={
+  order:'post',
+  filter:{id:optimizedJs},
+  handler(code,id){
+    if(code.length<65536||this.environment?.name!=='client'||
+       !this.environment.depsOptimizer?.isOptimizedDepFile?.(id))return;
+    const match=optimizedJs.exec(id);
+    if(!match||code.includes('sourceMappingURL='))return;
+    return {code:code+'\n//# sourceMappingURL='+match[1]+'.map'+match[2],map:{mappings:''}};
+  }
+};
+
 // Vite serves optimizer maps next to the dependency. Do not send the same
 // map inline to each browser on top of the executable code.
 export function externalMap(url,body){
   if(typeof body!=='string'||body.length<65536)return body;
-  const match=/\/deps\/([a-z0-9_@.-]+\.js)(\?v=[\da-f]+)$/i.exec(url);
+  const match=optimizedJs.exec(url);
   if(!match)return body;
   const start=body.lastIndexOf('\n//# sourceMappingURL=data:application/json;base64,');
   if(start<0||body.indexOf('\n',start+1)>=0)return body;

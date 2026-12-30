@@ -575,6 +575,40 @@ echo '{"diagnostics":[]}'
   assert.equal(result.savedRevision,1);
 });
 
+test('preview --after retries a stale read with the same file hash and remaining wait',async t=>{
+  const {app}=await setup(t);
+  const {createServer}=await import('node:http');
+  const {promisify}=await import('node:util');
+  const {execFile}=await import('node:child_process');
+  const file=join(app,'index.html');
+  await writeFile(file,'<h1>Ready</h1>');
+  const requests=[];
+  const server=createServer(async(req,res)=>{
+    let data='';
+    for await(const chunk of req)data+=chunk;
+    requests.push(JSON.parse(data));
+    if(requests.length===2){
+      res.end(JSON.stringify({text:'Ready',revision:3,savedRevision:3}));
+      return;
+    }
+    await writeFile(file,'<h1>Newer</h1>');
+    await new Promise(resolve=>setTimeout(resolve,15));
+    res.writeHead(409).end(JSON.stringify({code:'stale_revision',error:'stale',started:false,completed:0}));
+  });
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  t.after(()=>server.close());
+  const env={...process.env,LIVEPAGE_URL:'http://127.0.0.1:'+server.address().port+'/',LIVEPAGE_TOKEN:'test'};
+  const read=(...flags)=>promisify(execFile)(bin,['preview','--after','index.html','--sandbox','--json',...flags],{cwd:app,env,timeout:5000});
+  const {stdout}=await read('h1','--expect','Ready','--wait','4000');
+  assert.equal(JSON.parse(stdout).revision,3);
+  assert.deepEqual(requests[1].after,requests[0].after);
+  assert.ok(requests[1].waitMs>0 && requests[1].waitMs<4000);
+  await assert.rejects(read('--steps','[{"click":"button"}]'));
+  await assert.rejects(read('--reload'));
+  await assert.rejects(read('--wait','0'));
+  assert.equal(requests.length,5);
+});
+
 test('a covered control is rejected before click and a mid-click edit reports completion once',async t=>{
   const {app}=await setup(t);
   const {createServer}=await import('node:http');

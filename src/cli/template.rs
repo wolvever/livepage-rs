@@ -1,17 +1,26 @@
 // Trusted starters only. Keep all writable source and Vite caches private.
+use crate::inputs::dotenv;
 use anyhow::{Context, Result, ensure};
 use std::{env, fs, path::Path};
 
-fn sources(root: &Path, dest: &Path) -> Result<()> {
+fn sources(root: &Path, dest: &Path, top: &Path) -> Result<()> {
     for entry in fs::read_dir(root)? {
         let entry = entry?;
         let name = entry.file_name();
         let key = name.to_string_lossy();
+        if key.starts_with(".env") {
+            if root == top
+                && dotenv::FILES.contains(&key.as_ref())
+                && let Some(public) = dotenv::read(&entry.path(), &key)?
+            {
+                fs::write(dest.join(&name), public)?;
+            }
+            continue;
+        }
         if matches!(
             key.as_ref(),
             ".git" | "node_modules" | "dist" | ".livepage" | ".livepage-cache"
-        ) || key.starts_with(".env")
-            || key == ".npmrc"
+        ) || key == ".npmrc"
         {
             continue;
         }
@@ -19,7 +28,7 @@ fn sources(root: &Path, dest: &Path) -> Result<()> {
         let kind = entry.file_type()?;
         if kind.is_dir() {
             fs::create_dir(&target)?;
-            sources(&entry.path(), &target)?;
+            sources(&entry.path(), &target, top)?;
         } else {
             ensure!(kind.is_file(), "unsupported template entry {key}");
             fs::copy(entry.path(), target)?;
@@ -85,12 +94,18 @@ pub(super) fn create(name: &str, dest: &str) -> Result<()> {
     result
 }
 fn populate(root: &Path, path: &Path) -> Result<()> {
-    sources(root, path)?;
+    sources(root, path, root)?;
     #[cfg(unix)]
     {
         let deps = root.join("node_modules");
         if deps.is_dir() {
-            packages(&deps, &path.join("node_modules"))?;
+            let target = path.join("node_modules");
+            packages(&deps, &target)?;
+            // Keep the managed install identity without sharing writable metadata.
+            let marker = deps.join(".livepage-deps");
+            if marker.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                fs::copy(marker, target.join(".livepage-deps"))?;
+            }
         }
         if root.join(".livepage/cache").is_dir() {
             fs::create_dir(path.join(".livepage"))?;

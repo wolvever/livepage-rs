@@ -1,4 +1,5 @@
 // Non-editable inputs belong to the template. Keep them out of the public site.
+pub mod dotenv;
 use crate::volume as fs;
 use crate::{assets, project::Site};
 use anyhow::{Result, ensure};
@@ -67,6 +68,9 @@ pub fn capture(
             let path = dir.join(&name);
             let Some(name) = name.to_str() else { continue };
             if name.starts_with('.') {
+                if dir == root && kind.is_file() && dotenv::FILES.contains(&name) {
+                    dotenv::capture(files, &path, name)?;
+                }
                 continue;
             }
             if kind.is_dir()
@@ -133,6 +137,9 @@ pub fn capture(
     let mut files = Site::new();
     // Keep a graph-only build independent of the checkout's file count.
     if matches!(scope, Scope::Graph) {
+        for name in dotenv::FILES {
+            dotenv::capture(&mut files, &root.join(name), name)?;
+        }
         for name in ["tsconfig.json", "tsconfig.app.json", "jsconfig.json"] {
             let path = root.join(name);
             if let Ok(meta) = fs::symlink_metadata(&path)

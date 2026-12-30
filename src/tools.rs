@@ -28,6 +28,7 @@ pub static ROOT: std::sync::LazyLock<std::path::PathBuf> = std::sync::LazyLock::
 });
 
 struct Job {
+    idle_only: bool,
     input: Value,
     files: Option<Site>,
     reply: SyncSender<Result<Reply>>,
@@ -46,6 +47,7 @@ struct Worker {
     sender: std::sync::OnceLock<SyncSender<Job>>,
     vue: std::sync::OnceLock<SyncSender<Job>>,
     graph: AtomicBool,
+    background: std::sync::OnceLock<Tools>,
 }
 
 #[derive(Default, Deserialize)]
@@ -103,7 +105,16 @@ impl Tools {
         Self::configured(root, script, None, None)
     }
 
-    pub(crate) fn temporary(root: &Path) -> Self {
+    // All workspace clones of a starter share this separate production
+    // queue. No preview transform waits for a background build.
+    pub(crate) fn background(&self) -> Self {
+        self.0
+            .background
+            .get_or_init(|| Self::temporary(&self.0.dir))
+            .clone()
+    }
+
+    fn temporary(root: &Path) -> Self {
         Self::configured(root, "tools.mjs", None, Some(Duration::from_secs(30)))
     }
 
@@ -121,6 +132,7 @@ impl Tools {
             sender: Default::default(),
             vue: Default::default(),
             graph: AtomicBool::new(false),
+            background: Default::default(),
         }))
     }
 
@@ -189,6 +201,29 @@ impl Tools {
     }
 
     pub fn site(&self, input: Value, files: Site) -> Result<Site> {
+        // An export just after an edit can beat the preview receipt. Offer
+        // that delta to the idle production builder, never queue behind an
+        // older revision or require spare capacity for a foreground build.
+        if input["base"] == "./"
+            && input["owner"].is_string()
+            && input["preview"] == false
+            && input["preset"] == false
+            && let Some(sender) = self.0.background.get().and_then(|b| b.0.sender.get())
+        {
+            let (reply, result) = mpsc::sync_channel(1);
+            let job = Job {
+                idle_only: true,
+                input: input.clone(),
+                files: Some(files.clone()),
+                reply,
+            };
+            if sender.try_send(job).is_ok() {
+                let answer = result.recv().context("production worker stopped")??;
+                if !answer.restart {
+                    return answer.site.context("missing site");
+                }
+            }
+        }
         let reply = self.request(input, Some(files))?;
         self.0.graph.store(reply.graph, Ordering::Release);
         reply.site.context("missing site")
@@ -197,7 +232,8 @@ impl Tools {
     // At most one speculative delta per explicit export. The rendezvous
     // channel never waits for a busy worker or queues edits behind a build.
     pub fn advance(&self, owner: &str, changes: &crate::store::Files) {
-        if !self.0.graph.swap(false, Ordering::AcqRel)
+        if self.0.background.get().is_some()
+            || !self.0.graph.swap(false, Ordering::AcqRel)
             || crate::limits::pressure()
             || changes.is_empty()
             || changes.values().flatten().map(|s| s.len()).sum::<usize>() > 256 * 1024
@@ -211,6 +247,7 @@ impl Tools {
         let input = serde_json::json!({"owner":owner,"preview":false,"advance":changes});
         if sender
             .try_send(Job {
+                idle_only: false,
                 input,
                 files: None,
                 reply,
@@ -231,6 +268,7 @@ impl Tools {
         };
         sender
             .send(Job {
+                idle_only: false,
                 input,
                 files,
                 reply,
@@ -248,6 +286,15 @@ fn batch(
     layers: Option<&Layers>,
     deadline: Option<Duration>,
 ) -> Result<Option<Job>> {
+    if job.idle_only {
+        job.reply
+            .send(Ok(Reply {
+                restart: true,
+                ..Reply::default()
+            }))
+            .map_err(|_| anyhow!("caller left"))?;
+        return Ok(None);
+    }
     // An idle eviction invalidates the graph. Never spawn a new process
     // to handle a speculative edit or load a new project configuration.
     if job.input.get("advance").is_some() {
@@ -293,6 +340,16 @@ fn batch(
             return Ok(None);
         }
     };
+    // A separate stylesheet worker can overlap PostCSS with dependency
+    // optimization. Reserve it only on an unconstrained local preview.
+    if script == "vite-dev.mjs"
+        && layers.is_none()
+        && crate::limits::workers() >= 4
+        && !crate::limits::pressure()
+        && crate::limits::available_mib() >= 1536
+    {
+        job.input["parallelStyles"] = true.into();
+    }
     let mut command = Command::new("node");
     // A retained development graph can outlive many browser origins.
     // Favor smaller V8 heaps for the standard sandbox reservation.
@@ -311,7 +368,21 @@ fn batch(
     {
         // Limit the young generation for Vite. Do not cap the old heap
         // needed to finish larger builds.
-        command.arg("--max-semi-space-size=2");
+        // One-shot builds churn through thousands of short-lived module
+        // objects. Keep the small sandbox limit for low-memory pods.
+        crate::limits::monitor();
+        if job.files.is_some()
+            && job.input["preview"] == false
+            && !crate::limits::pressure()
+            && crate::limits::available_mib() >= 2048
+        {
+            command.arg("--max-semi-space-size=8");
+        } else {
+            command.arg("--max-semi-space-size=2");
+        }
+    }
+    if let Some(cache) = std::env::var_os("LIVEPAGE_CACHE_DIR").filter(|dir| !dir.is_empty()) {
+        command.env("LIVEPAGE_CACHE_DIR", std::path::absolute(cache)?);
     }
     let mut child = match command
         .env("RAYON_NUM_THREADS", &workers)
@@ -350,27 +421,23 @@ fn batch(
             input.write_all(&line)?;
             Reply::read(reader)
         };
-        if let Some(timeout) = deadline {
-            // A private build sends exactly one job. Reap the child before
-            // releasing the compiler slot, even if the config left timers.
-            let result = build::bounded(child, timeout, move || {
-                let reply = request(&mut input, &mut reader);
-                drop(input);
-                drop(reader);
-                reply
-            });
-            job.reply
-                .send(result.and_then(Reply::checked))
-                .map_err(|_| anyhow!("caller left"))?;
-            return Ok(None);
-        }
-        let reply = request(&mut input, &mut reader);
+        // A foreground export that borrowed an idle worker has the same
+        // deadline as a foreground export that started its own worker.
+        let reply = if let Some(timeout) = deadline.filter(|_| !job.idle_only) {
+            build::bounded(&mut child, timeout, || request(&mut input, &mut reader))
+        } else {
+            request(&mut input, &mut reader)
+        };
         // The worker can decline a new build before loading its config. Send
         // that job to a fresh process before accepting the next request.
         if !first && script == "tools.mjs" && reply.as_ref().is_ok_and(|r| r.restart) {
             break Some(job);
         }
         let stopped = reply.is_err()
+            || (deadline.is_some()
+                && reply
+                    .as_ref()
+                    .is_ok_and(|r| r.error.is_some() || !r.retained))
             || (script == "vite-dev.mjs" && reply.as_ref().is_ok_and(|r| r.error.is_some()));
         let result = reply.and_then(Reply::checked);
         let idle_ms = match script {
@@ -401,7 +468,9 @@ fn batch(
     drop(input);
     // A rejected frame can leave the writer blocked on a full pipe.
     drop(reader);
-    if child.wait()?.success()
+    if deadline.is_some() {
+        build::retire(&mut child)?;
+    } else if child.wait()?.success()
         && let Some(slot) = slot
     {
         slot.recycle();

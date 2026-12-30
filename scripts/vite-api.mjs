@@ -20,6 +20,22 @@ function usesIcons(vite,files){
   });
 }
 
+// Config loading and barrel traversal are independent. Let Vite resolve
+// TypeScript, local imports and config functions before applying defaults.
+export function barrelDefaults(vite,files){
+  if(!/^8\.[234]\./.test(vite.version)||!/^1\.(?:2\.(?:[4-9]|[1-9]\d+)|3\.\d+)$/.test(vite.rolldownVersion))return;
+  try{if(!usesIcons(vite,files))return}catch{return}
+  return {
+    name:'livepage:barrels',
+    config:{order:'post',handler({build={},environments}){
+      // The React adapter sets onwarn on both aliases, even without user options.
+      if(environments||build.lib||build.ssr||[build.rolldownOptions,build.rollupOptions]
+        .some(opts=>opts&&Object.keys(opts).some(key=>key!=='onwarn')))return;
+      return {build:{rolldownOptions:{experimental:{lazyBarrel:true}}}};
+    }}
+  };
+}
+
 // Bundling the config tracks local dependencies and rewrites Node globals.
 // Only a self-contained ESM object with standard adapters needs neither.
 export function buildOptions(vite,files){

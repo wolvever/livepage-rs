@@ -132,3 +132,13 @@ test('a slow sibling cannot block the next static import during warmup',async()=
   assert.equal(await work,4);
   assert(beforeRelease.includes('/child'));
 });
+
+test('explicit HMR and exported React components keep their update path',async()=>{
+  const {bootstrapReload}=await import('../scripts/vite-warm.mjs');
+  const client={config:{plugins:[{name:'vite:react-refresh'}]}};
+  const url='/main.tsx',mod={url,isSelfAccepting:true};
+  for(const source of ['export const App = () => null','if (import.meta.hot) import.meta.hot.accept()'])
+    assert.equal(bootstrapReload(client,[url],[mod],1,source),false);
+  assert.equal(bootstrapReload(client,['/other.js'],[mod],1,'render()'),false);
+  assert.equal(bootstrapReload({config:{plugins:[]}},[url],[mod],1,'render()'),false);
+});

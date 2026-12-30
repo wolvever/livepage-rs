@@ -28,7 +28,9 @@ fn vite_manifest(root: &Path) -> Result<Vec<u8>> {
 fn context_with_vite(vite: &[u8]) -> Result<String> {
     let mut hash = blake3::Hasher::new();
     hash.update(b"livepage-vite-pack-v1");
+    hash.update(b"production-graph-v1");
     hash.update(include_bytes!("../../scripts/site.mjs"));
+    hash.update(include_bytes!("../../scripts/incremental.mjs"));
     hash.update(include_bytes!("../../scripts/bindings.mjs"));
     hash.update(include_bytes!("../../scripts/precompile.mjs"));
     hash.update(include_bytes!("../../scripts/vite-api.mjs"));
@@ -69,6 +71,12 @@ fn read_sized(
 // Local dev only needs the first. A new pool also needs the source graph.
 // LP5 adds an optional production build to LP4. The preview and production
 // output share a digest and checkout, never the same executable bytes.
+// LP6 adds a separately compressed production dependency graph. Revision
+// zero still decodes only the original, unmodified Vite output.
+const LINKED: &[u8] = b"LP6\0";
+fn built(bytes: &[u8]) -> bool {
+    bytes.starts_with(BUILT) || bytes.starts_with(LINKED)
+}
 const BUILT: &[u8] = b"LP5\0";
 const INDEXED: &[u8] = b"LP4\0";
 const FORMAT: &[u8] = b"LP3\0";
@@ -119,11 +127,26 @@ fn compressed(page: &[u8]) -> Vec<Vec<u8>> {
 }
 
 // Store compressed chunks once per pool. A preview never expands the release.
-pub(super) struct Production(Vec<Vec<u8>>);
+pub(super) struct Production {
+    original: Vec<Vec<u8>>,
+    graph: Option<Vec<u8>>,
+}
 
 impl Production {
+    pub(super) fn link(&self, project: &Project) -> Option<Site> {
+        let bytes = self.graph.as_ref()?;
+        let (entry, module) = project.pending.as_ref()?.entry_module()?;
+        let graph = decode_block::<link::Graph>(bytes).ok()?;
+        let site = graph.link(project, entry, module)?;
+        super::validate_output(&site).ok()?;
+        if env::var_os("LIVEPAGE_PROFILE").is_some_and(|v| v == "1") {
+            eprintln!("livepage production graph reused");
+        }
+        Some(site)
+    }
+
     pub(super) fn site(&self) -> Result<Site> {
-        let chunks = self.0.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        let chunks = self.original.iter().map(Vec::as_slice).collect::<Vec<_>>();
         production_site(&chunks)
     }
 }
@@ -145,13 +168,21 @@ struct Index<'a> {
     page: Vec<&'a [u8]>,
     files: &'a [u8],
     production: Vec<&'a [u8]>,
+    graph: Option<&'a [u8]>,
 }
 
 impl<'a> Index<'a> {
     fn read(data: &'a [u8]) -> Result<Self> {
-        let built = data.starts_with(BUILT);
+        let built = built(data);
+        let linked = data.starts_with(LINKED);
         let data = data
-            .strip_prefix(if built { BUILT } else { INDEXED })
+            .strip_prefix(if linked {
+                LINKED
+            } else if built {
+                BUILT
+            } else {
+                INDEXED
+            })
             .context("invalid cache index")?;
         type Parts<'a> = (&'a str, Vec<&'a [u8]>, &'a [u8]);
         let ((context, page, files), tail): (Parts<'_>, _) = postcard::take_from_bytes(data)?;
@@ -160,6 +191,12 @@ impl<'a> Index<'a> {
         } else {
             (Vec::new(), tail)
         };
+        let (graph, tail) = if linked {
+            let (bytes, tail): (&[u8], _) = postcard::take_from_bytes(tail)?;
+            (Some(bytes), tail)
+        } else {
+            (None, tail)
+        };
         ensure!(
             tail.is_empty()
                 && (1..=4).contains(&page.len())
@@ -167,7 +204,13 @@ impl<'a> Index<'a> {
             "invalid cache index"
         );
         let mut total = 0u64;
-        for part in page.iter().chain(&production).copied().chain([files]) {
+        for part in page
+            .iter()
+            .chain(&production)
+            .copied()
+            .chain(graph)
+            .chain([files])
+        {
             total += u64::try_from(lz4_flex::block::uncompressed_size(part)?.0)?;
         }
         ensure!(total <= LIMIT, "cache exceeds 192 MiB");
@@ -176,6 +219,7 @@ impl<'a> Index<'a> {
             page,
             files,
             production,
+            graph,
         })
     }
 
@@ -195,9 +239,10 @@ impl<'a> Index<'a> {
 
     fn production(&self) -> Option<Arc<Production>> {
         (!self.production.is_empty()).then(|| {
-            Arc::new(Production(
-                self.production.iter().map(|b| b.to_vec()).collect(),
-            ))
+            Arc::new(Production {
+                original: self.production.iter().map(|b| b.to_vec()).collect(),
+                graph: self.graph.map(|s| s.to_vec()),
+            })
         })
     }
 
@@ -318,7 +363,7 @@ fn decode_block<T: serde::de::DeserializeOwned>(block: &[u8]) -> Result<T> {
 }
 
 fn parse(bytes: &[u8]) -> Result<Pack> {
-    if bytes.starts_with(INDEXED) || bytes.starts_with(BUILT) {
+    if bytes.starts_with(INDEXED) || built(bytes) {
         return Index::read(bytes)?.preview();
     }
     if let Some(block) = bytes.strip_prefix(b"LP2\0") {
@@ -626,7 +671,7 @@ impl Project {
         let digest = reference(&dir.join(format!(".{id}.ref")))?;
         let data = cached(dir, digest)?;
         let mut production = None;
-        let (key, page): Page = if data.starts_with(INDEXED) || data.starts_with(BUILT) {
+        let (key, page): Page = if data.starts_with(INDEXED) || built(&data) {
             let index = Index::read(&data).ok()?;
             if !index.production.is_empty() {
                 index.verify(entry, files, &vite).ok()?;
@@ -682,7 +727,7 @@ impl Project {
             && env::var_os("LIVEPAGE_OBJECTS").is_none()
             && let Some(digest) = reference(&index)
             && let Some(bytes) = cached(dir, digest)
-            && (contents == CacheContents::Preview && !bytes.starts_with(BUILT)
+            && (contents == CacheContents::Preview && !built(&bytes)
                 || Index::read(&bytes)
                     .and_then(|header| header.verify(&self.graph.entry, &files, &vite))
                     .is_ok())
@@ -690,10 +735,10 @@ impl Project {
             if contents == CacheContents::WithBuild && bytes.starts_with(INDEXED) {
                 return self.publish_cache(dir, &index, bytes, contents, 0);
             }
-            if contents == CacheContents::Preview || bytes.starts_with(BUILT) {
+            if contents == CacheContents::Preview || built(&bytes) {
                 let mut result = CacheResult::Reused.report(dir, digest, bytes.len());
                 result["vendor"] = json!("vite");
-                if bytes.starts_with(BUILT) {
+                if built(&bytes) {
                     result["build"] = json!(true);
                 }
                 return Ok(result);
@@ -736,8 +781,17 @@ impl Project {
             ensure!(u64::try_from(raw.len())? <= LIMIT, "cache exceeds 192 MiB");
             bytes[..4].copy_from_slice(BUILT);
             bytes = postcard::to_extend(&compressed(&raw), bytes)?;
-            // Validate the combined expansion budget before publishing.
+            // An optional graph must never prevent a normal cache export.
             Index::read(&bytes)?;
+            if let Some(graph) = link::prepare(self, &site) {
+                let length = bytes.len();
+                bytes[..4].copy_from_slice(LINKED);
+                bytes = postcard::to_extend(&graph, bytes)?;
+                if bytes.len() as u64 > LIMIT || Index::read(&bytes).is_err() {
+                    bytes.truncate(length);
+                    bytes[..4].copy_from_slice(BUILT);
+                }
+            }
         }
         ensure!(
             u64::try_from(bytes.len())? <= LIMIT,
@@ -784,7 +838,7 @@ impl Project {
 
     pub fn unpack_build(root: PathBuf, path: &str) -> Result<Self> {
         let (expected, bytes) = load(path)?;
-        let pack = if bytes.starts_with(INDEXED) || bytes.starts_with(BUILT) {
+        let pack = if bytes.starts_with(INDEXED) || built(&bytes) {
             Index::read(&bytes)?.checkout()?
         } else {
             parse(&bytes)?
@@ -829,6 +883,7 @@ impl Project {
                 && pack
                     .inputs
                     .keys()
+                    .filter(|name| !crate::inputs::dotenv::FILES.contains(&name.as_str()))
                     .chain(pack.assets.keys())
                     .all(|k| !k.contains(['\\', '\0', ':'])
                         && k.split('/')

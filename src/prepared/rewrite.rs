@@ -8,6 +8,7 @@ use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) const INDEX: &str = "__lp_edit.json";
+pub(crate) const ENTRY_TAG: &str = r#"<script src="/site/__lp_entry.js"></script>"#;
 
 #[derive(Deserialize)]
 struct Catalog {
@@ -48,7 +49,7 @@ pub(crate) fn unreferenced(draft: &Draft, site: &Site, base: &Site) -> bool {
     true
 }
 
-fn resolve(from: &str, id: &str, index: &Catalog, draft: &Draft) -> Option<String> {
+fn local_path(from: &str, id: &str, index: &Catalog) -> Option<String> {
     let path = if let Some(rest) = id.strip_prefix("@/").filter(|_| index.alias) {
         format!("src/{rest}")
     } else if id.starts_with("./") || id.starts_with("../") {
@@ -67,10 +68,80 @@ fn resolve(from: &str, id: &str, index: &Catalog, draft: &Draft) -> Option<Strin
     } else {
         return None;
     };
+    Some(path)
+}
+
+const EXTENSIONS: [&str; 4] = ["ts", "js", "tsx", "jsx"];
+
+// A hash-pinned preview can reach us before the OS sends any of the
+// preceding helper writes. Probe only unresolved static local imports.
+pub(crate) fn missing_imports(name: &str, source: &str, site: &Site, draft: &Draft) -> Vec<String> {
+    use swc_core::ecma::{
+        ast::{ModuleDecl, ModuleItem},
+        parser::TsSyntax,
+    };
+    let mut paths = Vec::new();
+    if !name.ends_with(".tsx") && !name.ends_with(".jsx") || source.len() > 512 * 1024 {
+        return paths;
+    }
+    let Some(index) = site
+        .get(INDEX)
+        .and_then(|s| serde_json::from_str::<Catalog>(s).ok())
+    else {
+        return paths;
+    };
+    let Some(module) = super::component::parse_module(
+        source,
+        TsSyntax {
+            tsx: true,
+            ..Default::default()
+        },
+    ) else {
+        return paths;
+    };
+    for item in module.body {
+        let ModuleItem::ModuleDecl(ModuleDecl::Import(import)) = item else {
+            continue;
+        };
+        if import.type_only {
+            continue;
+        }
+        let Some(path) = import
+            .src
+            .value
+            .as_str()
+            .and_then(|id| local_path(name, id, &index))
+        else {
+            continue;
+        };
+        if !path.starts_with("src/") || !livepage_rs::valid_path(&path) || draft.contains(&path) {
+            continue;
+        }
+        let leaf = path.rsplit('/').next().unwrap_or_default();
+        if !leaf.contains('.') {
+            let candidates = EXTENSIONS.map(|ext| format!("{path}.{ext}"));
+            if !candidates.iter().any(|p| draft.contains(p)) {
+                paths.extend(candidates);
+            }
+        } else if matches!(
+            leaf.rsplit_once('.'),
+            Some((_, "ts" | "tsx" | "js" | "jsx" | "css"))
+        ) {
+            paths.push(path);
+        }
+        if paths.len() >= 32 {
+            break;
+        }
+    }
+    paths
+}
+
+fn resolve(from: &str, id: &str, index: &Catalog, draft: &Draft) -> Option<String> {
+    let path = local_path(from, id, index)?;
     if draft.contains(&path) {
         return Some(path);
     }
-    let mut matches = ["ts", "js", "tsx", "jsx"]
+    let mut matches = EXTENSIONS
         .into_iter()
         .map(|ext| format!("{path}.{ext}"))
         .filter(|f| draft.contains(f));
@@ -99,19 +170,48 @@ fn plain(css: &str) -> bool {
         .any(|p| lower.contains(p))
 }
 
+// A prepared page has one script for both reload and live updates. Keep
+// the stylesheet command on its own line, followed by the React factory.
+pub(super) fn parts(site: &Site) -> Option<(&str, &str)> {
+    let Some(script) = site.get(binding::SCRIPT) else {
+        return Some(("", ""));
+    };
+    let body = script.strip_suffix(binding::SIGNAL)?;
+    if body.starts_with("/*lp-css*/") {
+        return Some(body.split_once('\n').unwrap_or((body, "")));
+    }
+    Some(("", body))
+}
+
+pub(super) fn combined(site: &Site, style: &str, component: String) -> Option<Site> {
+    if style.is_empty() {
+        return binding::apply(site, component);
+    }
+    if component.is_empty() {
+        return binding::apply(site, style.to_owned());
+    }
+    // The viewer installs its stylesheet handler only for inline changes.
+    if style.len() + component.len() + binding::SIGNAL.len() + 1 > 128 * 1024 {
+        return None;
+    }
+    binding::apply(site, format!("{style}\n{component}"))
+}
+
 // Only replace a unique, untransformed source region in a linked asset.
 // A stylesheet swap keeps the original cascade position and component state.
 pub(super) fn stylesheet(site: &Site, name: &str, old: &str, new: &str) -> Option<Site> {
     let html = site.get("index.html")?;
+    let (style, component) = parts(site)?;
     if !plain(old)
         || !plain(new)
         || html.contains("integrity=")
         || html
             .to_ascii_lowercase()
             .contains("content-security-policy")
-        || site
-            .get(binding::SCRIPT)
-            .is_some_and(|s| !s.starts_with("/*lp-css*/"))
+        || !component.is_empty()
+            && !component.starts_with("globalThis.__lpComponents=")
+            && !component.starts_with("globalThis.__lpEdit=")
+            && binding::literal_body(component).is_none()
     {
         return None;
     }
@@ -141,17 +241,15 @@ pub(super) fn stylesheet(site: &Site, name: &str, old: &str, new: &str) -> Optio
         return None;
     };
     let path_js = serde_json::to_string(path).ok()?;
-    let mut next = binding::apply(
-        site,
-        format!(
-            r#"/*lp-css*/globalThis.__lpReady=globalThis.__lpStyle?.({path_js},"{}");"#,
-            &sha256(new)[..16]
-        ),
-    )?;
-    next.insert(
-        path.clone(),
-        std::sync::Arc::new(format!("{start}{marker}\n{replacement}\n{marker}{end}")),
-    );
+    let prefix = format!("/*lp-css*/globalThis.__lpStyle?.({path_js},");
+    if !style.is_empty() && !style.starts_with(&prefix) {
+        return None;
+    }
+    let sheet = format!("{start}{marker}\n{replacement}\n{marker}{end}");
+    let version = &sha256(&sheet)[..16];
+    let command = format!(r#"{prefix}"{version}");"#);
+    let mut next = combined(site, &command, component.to_owned())?;
+    next.insert(path.clone(), std::sync::Arc::new(sheet));
     Some(next)
 }
 
@@ -166,7 +264,15 @@ fn safe_source(text: &str) -> bool {
 // Unknown utility candidates must go through Tailwind. Plain local class
 // names and utilities already present in the compiled styles need no scan.
 fn covered(site: &Site, css: &str, unit: &Unit) -> bool {
+    covered_changes(site, css, unit, "")
+}
+
+fn covered_changes(site: &Site, css: &str, unit: &Unit, existing: &str) -> bool {
+    let known: BTreeSet<_> = existing.split_whitespace().collect();
     for word in unit.tokens.split_whitespace() {
+        if known.contains(word) {
+            continue;
+        }
         let atom = word
             .rsplit(':')
             .next()
@@ -204,6 +310,7 @@ fn covered(site: &Site, css: &str, unit: &Unit) -> bool {
 pub(super) struct Replacement<'a> {
     pub name: &'a str,
     pub key: &'a str,
+    pub entry_tokens: Option<&'a str>,
     pub added: &'a BTreeSet<String>,
     pub rules: &'a Rules,
     pub before: &'a Imports,
@@ -212,6 +319,16 @@ pub(super) struct Replacement<'a> {
 
 impl Replacement<'_> {
     pub fn patch(&self, site: &Site, draft: &Draft) -> Option<Site> {
+        self.patch_entry(site, draft, &mut None)
+    }
+
+    pub(super) fn patch_entry(
+        &self,
+        site: &Site,
+        draft: &Draft,
+        module: &mut Option<std::sync::Arc<String>>,
+    ) -> Option<Site> {
+        let (style, script) = parts(site)?;
         let index: Catalog = serde_json::from_str(site.get(INDEX)?).ok()?;
         let mut css = String::new();
         let mut imports = BTreeMap::new();
@@ -234,7 +351,12 @@ impl Replacement<'_> {
             {
                 let text = draft.text(path)?;
                 if let Some(added) = self.added.get(path) {
-                    if !used.insert(added) {
+                    let stem = added.rsplit_once('.')?.0;
+                    // A nearer file could replace another module's dependency.
+                    if draft.under(stem).any(|p| {
+                        p != added && (p == stem || p[stem.len()..].starts_with(['.', '/']))
+                    }) || !used.insert(added)
+                    {
                         return None;
                     }
                 } else if self.before.contains_key(id)
@@ -278,6 +400,9 @@ impl Replacement<'_> {
                     }
                     let unit = self.rules.compile(path, &text).ok()?;
                     if unit.vite
+                        || unit.code.contains("await ")
+                        || unit.code.contains("import(")
+                        || unit.code.contains("import.meta")
                         || index.tailwind && !covered(site, &css, &unit)
                         || unit
                             .imports
@@ -297,11 +422,73 @@ impl Replacement<'_> {
                 mapped.insert(id, spec.to_owned());
             }
         }
+        if let Some(tokens) = self.entry_tokens {
+            if !imports.is_empty() || !css.is_empty() {
+                return None;
+            }
+            if index.tailwind && !covered_changes(site, "", self.after, tokens) {
+                return None;
+            }
+            // A later edit can stop importing a private helper. Keep unused
+            // files on disk, but never silently suppress a dependency change.
+            if self.added.len() > 32
+                || !self
+                    .added
+                    .iter()
+                    .filter(|path| !used.contains(path))
+                    .all(|path| {
+                        let Some((stem, "js" | "ts" | "jsx" | "tsx")) = path.rsplit_once('.')
+                        else {
+                            return false;
+                        };
+                        let Some(leaf) = stem.rsplit('/').next() else {
+                            return false;
+                        };
+                        let suffix = format!("/{leaf}");
+                        leaf != "index"
+                            && !leaf.contains('.')
+                            && !draft.names().any(|name| {
+                                draft
+                                    .template_text(name)
+                                    .is_some_and(|text| text.contains(&suffix))
+                            })
+                    })
+            {
+                return None;
+            }
+            // The browser reloads only the preview frame. Each mount owns
+            // fresh state and all static imports retain Vite's module identity.
+            // Compile once. The caller supplies either the preview's live
+            // bindings or the independent production graph at link time.
+            let run = format!(
+                "(lookup,__env)=>{{\"use strict\";const exports={{}};const require=id=>{{{locals}return lookup(id)}};(function(){{{}\n}})()}}",
+                self.after.code
+            );
+            let body = format!("globalThis.__lpEntry={{key:\"{}\",run:{run}}};", self.key);
+            *module = Some(std::sync::Arc::new(run));
+            if body.len() > 128 * 1024 {
+                return None;
+            }
+            let html = site.get("index.html")?;
+            let mut next = site.clone();
+            if !html.contains(ENTRY_TAG) {
+                let lower = html.to_ascii_lowercase();
+                if site.contains_key("__lp_entry.js") || lower.contains("content-security-policy") {
+                    return None;
+                }
+                let at = lower.find("<script")?;
+                let mut doc = html.as_ref().clone();
+                doc.insert_str(at, ENTRY_TAG);
+                next.insert("index.html".into(), std::sync::Arc::new(doc));
+            }
+            next.insert("__lp_entry.js".into(), std::sync::Arc::new(body));
+            return Some(next);
+        }
         if self.added.len() != used.len()
             // Keep using the same runtime when the last helper goes away.
             // It also resets the previous CSS and version before a redo.
             || !index.tailwind && imports.is_empty() && locals.is_empty()
-                && !site.get(binding::SCRIPT).is_some_and(|s| s.starts_with("globalThis.__lpEdit="))
+                && !script.starts_with("globalThis.__lpEdit=")
             || index.tailwind && !covered(site, &css, self.after)
         {
             return None;
@@ -316,8 +503,9 @@ impl Replacement<'_> {
         );
         let version = sha256(&factory);
         let css = serde_json::to_string(&css).ok()?;
-        binding::apply(
+        combined(
             site,
+            style,
             format!(
                 r#"globalThis.__lpEdit={{key:"{}",version:"{version}",imports:{imports},css:{css},factory:{factory}}};globalThis.__lpApply?.();"#,
                 self.key
@@ -330,6 +518,31 @@ impl Replacement<'_> {
 mod tests {
     use super::*;
     use livepage_rs::compile;
+    #[test]
+    fn hint_only_checks_missing_local_imports() {
+        let site = Site::from([(
+            INDEX.into(),
+            r#"{"alias":true,"tailwind":false,"modules":[]}"#.to_owned().into(),
+        )]);
+        let draft = Draft::from_sources(Site::from([(
+            "src/known.ts".into(),
+            "export const x=1".to_owned().into(),
+        )]))
+        .unwrap();
+        let source = r#"import './known';import 'react';import '@/nested/card.css';import './new';
+            import '../../outside';import type {Type} from './type';"#;
+        assert_eq!(
+            missing_imports("src/Page.tsx", source, &site, &draft),
+            [
+                "src/nested/card.css",
+                "src/new.ts",
+                "src/new.js",
+                "src/new.tsx",
+                "src/new.jsx"
+            ]
+        );
+    }
+
     #[test]
     fn an_existing_namespace_cannot_be_extended_by_inlining_a_second_copy() {
         let site = Site::from([
@@ -360,6 +573,7 @@ mod tests {
         let change = Replacement {
             name,
             key: "app",
+            entry_tokens: None,
             added: &BTreeSet::new(),
             rules: &Rules::default(),
             before: &before.imports,
@@ -381,6 +595,7 @@ mod tests {
         let change = Replacement {
             name: "src/App.tsx",
             key: "app",
+            entry_tokens: None,
             added: &BTreeSet::from([name.to_owned()]),
             rules: &Rules::default(),
             before: &Imports::new(),

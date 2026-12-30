@@ -14,9 +14,7 @@ pub use pool::{Start, pool};
 pub mod site;
 mod viewer;
 mod vite;
-use crate::project::{
-    CLIENT, ClientMode, Frame, HTML, Project, RUNTIME, client_environment, source_root,
-};
+use crate::project::{CLIENT, Frame, HTML, Project, RUNTIME, source_root};
 use crate::release::Release;
 use crate::store::{self, Database, Workspace};
 use anyhow::{Result, anyhow};
@@ -90,7 +88,7 @@ fn bootstrap(frame: &Frame) -> Result<Bytes> {
     use std::fmt::Write;
     let mut js = format!("{RUNTIME}\n{CLIENT}\n");
     let metadata = json!({"entry":frame.entry,"revision":frame.revision,"incomplete":frame.incomplete,
-            "env":client_environment(ClientMode::Preview),"css":frame.css});
+            "env":frame.env,"css":frame.css});
     writeln!(js, "let first={metadata}; first.changes={{}};")?;
     for (path, patch) in frame.view.delta(None) {
         if let Some(unit) = patch {
@@ -284,7 +282,17 @@ impl App {
                 timing.mark("edit-save");
             }
             self.idle.awake();
-            self.latest.send_replace(Some(Arc::clone(frame)));
+            // Publish status before a fast browser can acknowledge the new
+            // frame. Otherwise its only receipt can see the prior revision.
+            let response = {
+                let mut status = self.status();
+                status.waiting = w.project.waiting;
+                status.saved = w.saved;
+                status.revision = frame.revision;
+                status.error = None;
+                self.latest.send_replace(Some(Arc::clone(frame)));
+                json!(*status)
+            };
             #[cfg(unix)]
             if w.pool
                 && save.is_some()
@@ -302,6 +310,8 @@ impl App {
             if w.pool && frame.dev_port.is_some() {
                 vite::Idle::monitor(self);
             }
+            self.changed.notify_waiters();
+            return Ok(response);
         }
         let mut status = self.status();
         status.waiting = w.project.waiting;
@@ -544,6 +554,8 @@ impl App {
             status["applied"] = json!(false);
             return Ok(status);
         }
+        // A later disk hint must not commit an explicit editor draft.
+        candidate.disk_pending = false;
         let result = self.publish(&mut candidate, mode)?;
         *w = candidate;
         Ok(result)
@@ -591,7 +603,13 @@ impl App {
         let mut outputs = crate::volume::Checkout::default();
         let mut sources = BTreeSet::new();
         let mut timing = crate::profile::Startup::start();
-        for path in &batch.paths {
+        let mut paths = batch.paths.iter().map(std::borrow::Cow::Borrowed);
+        let mut missing = BTreeSet::new();
+        while let Some(path) = paths
+            .next()
+            .or_else(|| missing.pop_first().map(std::borrow::Cow::Owned))
+        {
+            let path = &*path;
             let Some(name) = path.strip_prefix(root).ok().and_then(|p| p.to_str()) else {
                 continue;
             };
@@ -610,14 +628,14 @@ impl App {
                         if outputs.is_output(root, dir) {
                             return true;
                         }
-                        sources.insert(dir);
+                        sources.insert(dir.to_owned());
                         false
                     })
             {
                 continue;
             }
             let expected = batch.expected.get(path);
-            if expected.is_some() && (workspace.pool || !workspace.latest()) {
+            if expected.is_some() && !workspace.latest() && !workspace.disk_pending {
                 continue;
             }
             let source = files::read(path)?;
@@ -655,6 +673,20 @@ impl App {
                 if !workspace.watch_echo(name, Some(&text))
                     && draft.text(name).as_deref() != Some(&text)
                 {
+                    if expected.is_some()
+                        && project.prepared_page()
+                        && let Some(site) = project.frame.as_ref().and_then(|f| f.site.as_deref())
+                    {
+                        // Reuse all normal checkout, file type and symlink checks.
+                        for dep in
+                            crate::prepared::rewrite::missing_imports(name, &text, site, draft)
+                        {
+                            let path = root.join(dep);
+                            if !batch.paths.contains(&path) && missing.len() < 32 {
+                                missing.insert(path);
+                            }
+                        }
+                    }
                     changes.insert(name.to_owned(), Some(Change::Set(text)));
                 }
             } else if draft.contains(name)
@@ -769,7 +801,7 @@ pub(crate) fn update(
     let css = prev
         .is_none_or(|last| !Arc::ptr_eq(&frame.css, &last.css))
         .then_some(frame.css.as_str());
-    json!({"revision":frame.revision,"incomplete":frame.incomplete,"entry":entry,"env":prev.is_none().then(||client_environment(ClientMode::Preview)),
+    json!({"revision":frame.revision,"incomplete":frame.incomplete,"entry":entry,"env":prev.is_none().then_some(&frame.env),
         "changes":frame.view.delta(prev.map(|f|&f.view)), "css":css,"runtime":runtime})
     .to_string()
 }
@@ -1022,26 +1054,63 @@ fn entry_preload(site: &crate::project::Site, digest: Option<&[u8; 32]>) -> Opti
     let mut links = format!(
         r#"<link rel="preload" as="script" crossorigin href="/site/{path}{version}" fetchpriority="high">"#
     );
-    // Start the critical Vite styles with the entry. Keep lazy route CSS
-    // and links with media or integrity conditions in the application.
-    for tail in html
-        .split(r#"<link rel="stylesheet" crossorigin href="/site/"#)
-        .skip(1)
-        .take(3)
-    {
-        if let Some((css, _)) = tail.split_once(r#"">"#)
-            && css.starts_with("assets/")
-            && css.ends_with(".css")
-            && livepage_rs::valid_path(css)
-            && site.contains_key(css)
-        {
-            let version = query(css);
-            links.push_str(&format!(
-                r#"<link rel="preload" as="style" crossorigin href="/site/{css}{version}">"#
-            ));
+    // Mirror only Vite's static dependencies. Unversioned scripts could
+    // require a second transfer when the iframe revalidates them.
+    for (prefix, suffix, kind) in [
+        (
+            r#"<link rel="stylesheet" crossorigin href="/site/"#,
+            ".css",
+            "style",
+        ),
+        (
+            r#"<link rel="modulepreload" crossorigin href="/site/"#,
+            ".js",
+            "script",
+        ),
+    ] {
+        if kind == "script" && digest.is_none() {
+            continue;
+        }
+        for tail in html.split(prefix).skip(1).take(3) {
+            if let Some((asset, _)) = tail.split_once(r#"">"#)
+                && asset != path
+                && asset.starts_with("assets/")
+                && asset.ends_with(suffix)
+                && livepage_rs::valid_path(asset)
+                && site.contains_key(asset)
+            {
+                let version = query(asset);
+                links.push_str(&format!(
+                    r#"<link rel="preload" as="{kind}" crossorigin href="/site/{asset}{version}">"#
+                ));
+            }
         }
     }
     Some(links)
+}
+
+#[test]
+fn preload_only_versioned_static_chunks() -> Result<()> {
+    let mut site = crate::project::Site::new();
+    let mut html =
+        r#"<script type="module" crossorigin src="/site/assets/main.js"></script>"#.to_owned();
+    for name in ["main", "a", "b", "c", "d", "lazy"] {
+        site.insert(format!("assets/{name}.js"), Arc::default());
+    }
+    for name in ["a", "b", "c", "d"] {
+        html.push_str(&format!(
+            r#"<link rel="modulepreload" crossorigin href="/site/assets/{name}.js">"#
+        ));
+    }
+    site.insert("index.html".into(), Arc::new(html));
+    let key = [1; 32];
+    let hints = entry_preload(&site, Some(&key)).ok_or_else(|| anyhow!("missing hints"))?;
+    assert_eq!(hints.matches(r#"as="script""#).count(), 4);
+    let version = downloads::version(&key, "assets/a.js");
+    assert!(hints.contains(&format!("assets/a.js{version}")));
+    assert!(!hints.contains("lazy.js") && !hints.contains("d.js"));
+    assert!(entry_preload(&site, None).is_some_and(|s| !s.contains("assets/a.js")));
+    Ok(())
 }
 
 // A literal closing tag ends an HTML script even inside a JS string.
