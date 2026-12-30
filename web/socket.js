@@ -521,15 +521,17 @@ async function checkPage(q,patch){
   if(actions)Object.assign(result,actions);
   if(q.screenshot&&!result.error){
     const root=doc();
-    // A slow font must not hold the shared browser until its pipe times out.
+    // Allow one frame for an imminent font swap. A remote font can take seconds.
     // Recheck the live bounds after a font swap, without replaying actions.
     if(root.fonts.status==='loading'){
-      await Promise.race([root.fonts.ready,pause(50)]);
+      await Promise.race([root.fonts.ready,pause(16)]);
       result=livepageInspect(q);
       if(actions)Object.assign(result,actions);
       if(result.error)return result;
-      if(root.fonts.status==='loading')result.fontsPending=true;
     }
+    // A deferred stylesheet can still be in flight before FontFaceSet
+    // knows about it. Capture the current text without polling the network.
+    if(root.fonts.status==='loading'||root.querySelector('link[data-lp-font][media="print"]'))result.fontsPending=true;
     const win=root.defaultView;
     if(q.selector){
       const box=result.bounds;

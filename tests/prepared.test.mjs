@@ -1611,4 +1611,46 @@ test('a saved text binding reaches the inspected page before its next check',asy
   assert.equal(req.url,'/seen/0','plain text should not inject a script');
   const check=await rpc(w,'preview',{sandbox:true,selector:'h2',base:1});
   assert.equal(check.text,'After');
+  // A later receipt must never combine the newest revision with older text.
+  for(const [base,label] of [[1,'Second'],[2,'Third']]){
+    const saved=await rpc(w,'editor/draft',{base,changes:{'src/main.jsx':source.replace('Before',label)}});
+    assert.equal(saved.savedRevision,base+1);
+  }
+  const last=await rpc(w,'preview',{sandbox:true,selector:'h2',expect:'Third',base:3});
+  assert.equal(last.savedRevision,3);
+  assert.equal(last.text,'Third');
+});
+
+test('a slow swap stylesheet leaves the pool usable and the exported site unchanged',async t=>{
+  const {app}=await fixture(t);
+  const url='https://fonts.googleapis.com/css2?family=Noto+Sans&display=swap';
+  await writeFile(join(app,'index.html'),`<html><head>
+    <link href="${url}" rel="stylesheet" />
+    </head><body><h1></h1><script type="module" src="/src/main.ts"></script></body></html>`);
+  const {path}=run(['cache',app,'--vite']);
+  const child=spawn(bin,['serve',app,'--pool','--cache',path],{
+    env:{...env,LIVEPAGE_STORE:join(app,'.livepage-store')},stdio:['ignore','pipe','inherit']});
+  t.after(()=>child.kill());
+  const admin=JSON.parse((await once(child.stdout,'data',{signal:AbortSignal.timeout(10000)}))[0]);
+  const {rpc}=await import('./http.mjs');
+  const w=await rpc(admin,'workspaces',{});
+  const browser=await chromium.launch({channel:'chrome'});
+  t.after(()=>browser.close());
+  const page=await browser.newPage();
+  const {promise,resolve:release}=Promise.withResolvers();
+  await page.route('https://fonts.googleapis.com/**',async route=>{
+    await promise;
+    await route.fulfill({contentType:'text/css',body:'h1{color:rgb(1,2,3)}'});
+  });
+  await page.goto(w.url+'site/',{waitUntil:'commit'});
+  try{
+    await page.waitForFunction(()=>document.querySelector('h1')?.innerText==='Before',null,{timeout:5000});
+    assert.equal(await page.locator('link[data-lp-font]').getAttribute('media'),'print');
+  }finally{release()}
+  await page.waitForFunction(()=>getComputedStyle(document.querySelector('h1')).color==='rgb(1, 2, 3)');
+  const zip=join(app,'out.zip');
+  run(['build',app,'--cache',path,'--zip',zip]);
+  const output=await readFile(zip);
+  assert(output.includes('fonts.googleapis.com'));
+  assert(!output.includes('data-lp-font'));
 });

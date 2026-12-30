@@ -6,6 +6,7 @@ pub mod dev;
 mod downloads;
 mod edit;
 mod files;
+mod fonts;
 mod pages;
 mod pool;
 use downloads::{asset, download, review, site_file};
@@ -64,7 +65,7 @@ struct Status {
 
 type Probe = (Value, tokio::sync::oneshot::Sender<Value>);
 struct Template {
-    index: Option<Arc<String>>,
+    preview: crate::project::Site,
     digest: Option<[u8; 32]>,
     document: Bytes,
     wire: std::sync::OnceLock<Bytes>,
@@ -169,6 +170,11 @@ enum EditorOp {
     Apply,
     Save,
     Restore,
+}
+
+enum PreviewFields {
+    Status,
+    Inspection,
 }
 
 impl App {
@@ -364,7 +370,8 @@ impl App {
         format!("http://{}/?preview={}", self.host, self.viewer)
     }
 
-    async fn preview(&self, wait: Duration) -> Value {
+    async fn preview(&self, wait: Duration, fields: PreviewFields) -> Value {
+        let inspect = matches!(fields, PreviewFields::Inspection);
         let deadline = tokio::time::Instant::now() + wait;
         loop {
             let changed = self.changed.notified();
@@ -380,17 +387,24 @@ impl App {
                     if let Ok(tabs) = self.viewers.lock() {
                         for (id, tab) in tabs.iter() {
                             viewers.push(id.clone());
-                            if let Some(report) = &tab.report {
+                            if !inspect && let Some(report) = &tab.report {
                                 diagnostics.insert(id.clone(), report.clone());
                             }
                         }
                     }
                     let frame = self.latest.borrow();
-                    let entry = frame.as_ref().map_or(&self.entry, |f| &f.entry);
+                    // Inspection merges only the live session fields into the
+                    // browser receipt. Do not clone page lists or diagnostics.
                     let mut result = json!({"url":self.preview_url(),"viewers":viewers,
-                        "savedRevision":status.saved,"waiting":status.waiting,"entry":entry,"pid":std::process::id(),
-                        "ready":ready,"revision":status.revision,"displayed":status.displayed,
-                        "clients":status.clients,"heading":status.heading,"error":status.error});
+                        "ready":ready,"revision":status.revision,"clients":status.clients,"heading":status.heading});
+                    if !inspect {
+                        result["savedRevision"] = json!(status.saved);
+                        result["waiting"] = json!(status.waiting);
+                        result["entry"] = json!(frame.as_ref().map_or(&self.entry, |f| &f.entry));
+                        result["pid"] = json!(std::process::id());
+                        result["displayed"] = json!(status.displayed);
+                        result["error"] = json!(status.error);
+                    }
                     if let Some(f) = frame.as_ref() {
                         if f.vite
                             && f.revision == status.saved
@@ -409,16 +423,15 @@ impl App {
                         } else {
                             "rust"
                         });
-                        let pages = f.pages();
-                        if !pages.is_empty() {
-                            result["pages"] = json!(pages)
+                        if !inspect && !f.pages().is_empty() {
+                            result["pages"] = json!(f.pages())
                         }
                     }
                     if !diagnostics.is_empty() {
                         result["diagnostics"] = Value::Object(diagnostics)
                     }
                     #[cfg(unix)]
-                    if crate::inspector::ready(&self.viewer) {
+                    if !inspect && crate::inspector::ready(&self.viewer, status.revision) {
                         result["inspectorReady"] = Value::Bool(true);
                     }
                     return result;
