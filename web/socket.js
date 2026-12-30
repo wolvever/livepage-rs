@@ -521,10 +521,18 @@ async function checkPage(q,patch){
   if(actions)Object.assign(result,actions);
   if(q.screenshot&&!result.error){
     const root=doc();
-    await root.fonts.ready;
+    // A slow font must not hold the shared browser until its pipe times out.
+    // Recheck the live bounds after a font swap, without replaying actions.
+    if(root.fonts.status==='loading'){
+      await Promise.race([root.fonts.ready,pause(50)]);
+      result=livepageInspect(q);
+      if(actions)Object.assign(result,actions);
+      if(result.error)return result;
+      if(root.fonts.status==='loading')result.fontsPending=true;
+    }
     const win=root.defaultView;
     if(q.selector){
-      const box=appMatches(root,q.selector)[0].getBoundingClientRect();
+      const box=result.bounds;
       const frame=win.frameElement?.getBoundingClientRect();
       result.clip={x:box.x+(frame?.x??win.scrollX),y:box.y+(frame?.y??win.scrollY),width:box.width,height:box.height};
     }else{

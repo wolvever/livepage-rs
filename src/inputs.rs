@@ -4,6 +4,16 @@ use crate::{assets, project::Site};
 use anyhow::{Result, ensure};
 use std::path::Path;
 
+// Only the project root owns the public asset directory. A nested
+// folder such as src/pages/public can contain ordinary source modules.
+pub fn source_dir(name: &str) -> bool {
+    !matches!(name, "node_modules" | "dist" | "target")
+}
+
+pub fn source_tree(path: &str) -> bool {
+    !path.starts_with("public/") && path.split('/').all(source_dir)
+}
+
 pub fn project_file(name: &str) -> bool {
     matches!(
         name,
@@ -61,7 +71,7 @@ pub fn capture(
             }
             if kind.is_dir()
                 && (root != dir || matches!(name, "src" | "vite" | "locales"))
-                && !matches!(name, "node_modules" | "dist" | "target" | "public")
+                && source_dir(name)
             {
                 read(root, &path, entry, files, size, index)?;
                 continue;

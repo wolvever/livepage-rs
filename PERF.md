@@ -1,5 +1,127 @@
 # LivePage preview performance
 
+## Chrome warmup and 40 real Miaoda projects
+
+**Fresh startup still missed 100 ms.** With Field Notes and 1,000 workspaces,
+process start to verified text fell from **401.41 to 344.97 ms p95** on
+the same pod. Launch CPU fell 32%. With the app already mounted in shared
+Chrome, the request took **74.95 ms p95**. Across the supplied Vite projects,
+median startup improved slightly and p95 got worse. External requests from
+CSS delayed some pages by seconds.
+
+### Field Notes control
+
+| Operation | Samples per version | Main `ef032e8` p95, ms | Revised p95, ms |
+| --- | ---: | ---: | ---: |
+| Process start to listening | 40 | 34.81 | 49.23 |
+| Process start to 1,000 URLs | 40 | 118.77 | 120.42 |
+| Process start to verified text in fresh Chrome | 40 | 401.41 | **344.97** |
+| First live check after readiness | 40 | 5.16 | 3.40 |
+| Prewarmed batch request to verified text | 20 | 84.25 | **74.95** |
+| Immediate replacement to verified text | 200 | 55.96 | 59.48 |
+| Live read during rapid replacements | 20,000 | 1.61 | 1.67 |
+| PNG crop during rapid replacements | 200 | 37.10 | 35.69 |
+| FULL save response during rapid replacements | 200 | 3.64 | 3.23 |
+| FULL save through verified text during rapid replacements | 200 | 6.49 | **5.83** |
+| Replacement after a one-second pause | 80 | 15.75 | 36.11 |
+| PNG crop after a pause | 80 | 31.82 | 52.54 |
+| FULL save through verified text after a pause | 80 | 5.99 | 6.61 |
+
+**Where the previous 211 ms went.** This was a median from the outer
+document to app readiness. It included overlapping work on a second page.
+In ten profiled launches per version here, this interval took 221.06 →
+205.25 ms. Starting Chrome itself took 48.01 → 46.46 ms, creating the
+context took 28.91 → 24.93 ms and opening the outer document took
+14.62 → 13.84 ms. LivePage reads the cache and opens listeners concurrently.
+
+Ten additional browser traces of the revised page put the last local
+response at 10.10 ms, `DOMContentLoaded` completion at 69.85 ms and the
+mount and paint check at 218.50 ms, all medians from iframe navigation.
+Chrome still processes five JavaScript files with 1,217,187 decoded
+bytes. The interval after module evaluation includes React work,
+layout and waiting for a paint opportunity. A cached build cannot
+supply a running app. The fastest fresh launch took 287.78 ms.
+The prewarmed control waits one second after listening before sending
+the batch. Including this delay, the revised p95 was 1,135.06 ms.
+
+**Work avoided and tradeoffs.** LivePage sends viewport, network and page
+setup together and waits for each reply. It prepares a spare browser page
+only after a replacement starts. This removes a second mount at startup
+but the very first immediate replacement rose from 38 and 42 ms to
+174 and 191 ms. Sustained replacements still use up to two spares.
+Removing Chrome's frame limit reduced small crop latency but drove a
+continuous animation from 31 to 2,569 callbacks in about 0.57 s. We
+kept the frame limit.
+
+| Workload | Mean CPU ms, main → revised | Peak anonymous MiB | Peak total MiB |
+| --- | ---: | ---: | ---: |
+| Launch to verified text | 1,021.27 → 694.53 | 568.50 → 539.80 | 2,812.31 → 2,773.57 |
+| Prewarmed control including preparation | 977.04 → 655.60 | 558.14 → 523.64 | 2,800.32 → 2,759.95 |
+| Rapid replacement cycle | 424.75 → 429.17 | 754.27 → 755.11 | 3,009.11 → 3,007.28 |
+| Cycle with a pause | 482.88 → 515.98 | 595.86 → 607.63 | 2,833.66 → 2,846.13 |
+
+CPU rose 1% during rapid cycles and 7% during paused cycles. The original
+40 paused cycles had a 99.39 ms revised crop p95 and one 216.52 ms edit.
+Another 40 in shorter alternating runs measured 32.92 ms crop p95 and
+5.71 ms edit p95. The table includes both sets. All 200 revised rapid
+edits completed within 73 ms. SQLite still uses FULL sync.
+
+### Supplied project results
+
+We used a second Miaoda pod for all 40 archives. Each version had two
+passes in opposite order. Each of the 20 React/Vite apps opened 1,000
+workspaces with one shared Chrome. The 10 Expo Web and 10 Taro H5 apps
+ran as web exports through `preview --dist` in fresh Chrome. These are
+single static sites. They do not test native devices or source edits.
+
+| Matched operation | Pairs | p50 ms, main → revised | p95 ms, main → revised | Mean CPU ms, main → revised |
+| --- | ---: | ---: | ---: | ---: |
+| Vite pool to visible text | 38 | 302.25 → 291.65 | 1,746.65 → 3,049.06 | 840.67 → 613.91 |
+| Vite viewport PNG | 35 | 143.41 → 88.31 | 6,462.75 → 240.90 | 470.55 → 96.77 |
+| Vite source save through verified text | 28 | 7.46 → 7.27 | 197.68 → 171.59 | 90.52 → 62.67 |
+| Static export to visible text | 38 | 394.12 → 341.38 | 963.63 → 967.44 | 555.18 → 561.68 |
+| Static viewport PNG | 40 | 74.76 → 74.52 | 138.59 → 106.32 | 102.84 → 104.63 |
+
+- **Compatibility.** Vite previews with visible text rose from 38/40 to
+  40/40. Stock Vite built `web03`. LivePage had skipped React pages in
+  a nested `public` directory. Only the root `public` directory is reserved
+  for static files now. Static exports showed text in 39/40 → 38/40 runs.
+  `expo-web07` had no visible text during both revised checks. A follow-up
+  found fonts still loading. A valid PNG alone does not count as visible text.
+- **Startup.** The cache reader now decodes larger source blocks alongside
+  the page within the worker limit. Matched cache decode p95 fell from
+  104.56 to 98.41 ms. The slowest revised launch still spent 5,669 ms
+  in the browser check. In separate traces, `web03` finished local requests
+  in 18 ms but a request from CSS took 4,412 ms. That request took
+  192 ms on a repeat. These runs include live network variability.
+- **Screenshots.** The Vite runs returned 35/40 → 40/40 PNGs. Three
+  previous captures timed out and two had no cache. The inspector now
+  waits up to 50 ms for pending fonts, rechecks bounds and returns
+  `fontsPending: true` if fonts are still loading. This occurred on 18/40
+  revised captures. A later capture can show different type. The revised
+  p95 across all 40 captures was 163.40 ms.
+- **Edits.** We verified visible changes and the saved revision in
+  28/30 → 32/34 attempted TSX or JSX edits. The first candidate on
+  `web04` saved but did not change the visible text on either version.
+  Two other literals verified in 8.31 and 8.12 ms on a separate revised
+  run. On matched edits the save response p95 rose from 15.00 to 42.56 ms.
+  `freestyle03` accounted for both revised verified edits over 100 ms.
+- **Memory.** Vite launches peaked at 708.09 → 695.49 MiB anonymous
+  and 5,914.28 → 5,894.28 MiB total. Static launches peaked at
+  616.28 → 612.02 MiB anonymous and 5,844.21 → 5,841.21 MiB total.
+  These totals include the pod's filesystem cache after dependency
+  installation. Compare versions within the same pod.
+
+Both pods had four CPUs, 8 GiB, Node 24.23.0 and Chrome Headless Shell
+158.0.8127.18. Cgroup CPU includes Chrome, the driver and other processes.
+We sampled memory every 25 ms and at phase boundaries. Short peaks can
+fall between samples. We used nearest-rank p95 and matched projects by
+app and pass for each successful operation. Failures are counted separately.
+
+[Control samples and traces](bench/sandbox/warmup.jsonl) ·
+[Project samples](bench/sandbox/real-apps.jsonl) ·
+[Method](bench/sandbox/README.md#chrome-warmup-and-private-projects)
+
 ## Linux cold startup, first check and edits after a pause
 
 **Cold startup missed 100 ms.** On the same Miaoda sandbox, launch to

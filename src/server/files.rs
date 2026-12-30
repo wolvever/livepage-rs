@@ -153,7 +153,7 @@ fn collect_pages(root: &Path, paths: &mut Paths) {
         }
         let name = file.file_name();
         let Some(name) = name.to_str() else { continue };
-        if name.starts_with('.') || matches!(name, "node_modules" | "dist" | "target" | "public") {
+        if name.starts_with('.') || !crate::inputs::source_dir(name) {
             continue;
         }
         let Ok(kind) = file.file_type() else { continue };

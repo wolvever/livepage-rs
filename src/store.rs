@@ -324,11 +324,7 @@ fn edit(base: u64, files: Files) -> Edit {
 }
 
 fn source_path(name: &str) -> bool {
-    valid_name(name)
-        && !name.ends_with(".d.ts")
-        && !name
-            .split('/')
-            .any(|p| matches!(p, "node_modules" | "dist" | "public" | "target"))
+    valid_name(name) && !name.ends_with(".d.ts") && crate::inputs::source_tree(name)
 }
 
 fn read(root: &Path, name: &str) -> Result<Option<Arc<String>>> {

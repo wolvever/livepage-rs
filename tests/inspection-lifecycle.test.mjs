@@ -2,6 +2,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
+import {createServer} from 'node:http';
 import {mkdtemp,readdir,rm,writeFile} from 'node:fs/promises';
 import {join,resolve} from 'node:path';
 import {tmpdir} from 'node:os';
@@ -11,11 +12,12 @@ import {rpc,request} from './http.mjs';
 
 const bin=resolve(process.env.CARGO_TARGET_DIR??'target','release/livepage');
 
-async function service(t){
+async function service(t,extra=''){
   const dir=await mkdtemp(join(tmpdir(),'lp-inspect-'));
   await writeFile(join(dir,'main.ts'),`export default root=>{
     root.innerHTML='<h1>Ready</h1><button>Advance</button><div id="empty" hidden></div>';
     root.querySelector('button').onclick=()=>root.querySelector('h1').textContent='Changed';
+    ${extra}
   }`);
   const child=spawn(bin,['serve',dir,'--pool','--entry','main.ts'],{
     stdio:['ignore','pipe','inherit'],
@@ -137,4 +139,20 @@ test('a canceled inspection leaves the connected viewer available for the next q
   await page.locator('h1').evaluate(el=>el.textContent='Late');
   const result=await rpc(w,'preview',{selector:'h1',viewer:id});
   assert.equal(result.text,'Late');
+});
+
+test('a pending web font does not block a fresh screenshot or the next action',async t=>{
+  const server=createServer(()=>{});
+  server.listen(0,'127.0.0.1');
+  await once(server,'listening');
+  t.after(()=>{server.closeAllConnections();server.close()});
+  const {workspace:w}=await service(t,`
+    const font=new FontFace('Pending','url(http://127.0.0.1:${server.address().port}/pending.woff2)');
+    document.fonts.add(font);
+    font.load().catch(()=>{});
+  `);
+  const shot=await rpc(w,'preview',{sandbox:true,selector:'h1',screenshot:true});
+  assert.equal(shot.fontsPending,true);
+  assert.equal(Buffer.from(shot.png,'base64').subarray(1,4).toString(),'PNG');
+  assert.equal((await rpc(w,'preview',advance)).text,'Changed');
 });
