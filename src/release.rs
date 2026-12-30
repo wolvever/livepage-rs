@@ -168,12 +168,17 @@ impl Release {
             let std::collections::btree_map::Entry::Vacant(slot) = files.entry(name.clone()) else {
                 continue;
             };
-            let (bytes, hash) = match crate::assets::bytes(name, data)? {
-                std::borrow::Cow::Borrowed(text) => (text.len(), OnceLock::new()),
-                std::borrow::Cow::Owned(raw) => (
-                    raw.len(),
-                    OnceLock::from(blake3::hash(&raw).to_hex().to_string()),
-                ),
+            let (bytes, hash) = if crate::assets::mime(name).is_some() {
+                // Keep memory bounded when hashing video and other large downloads.
+                let mut raw = base64::read::DecoderReader::new(data.as_bytes(), &STANDARD);
+                let mut hasher = blake3::Hasher::new();
+                let bytes = std::io::copy(&mut raw, &mut hasher)?;
+                (
+                    usize::try_from(bytes)?,
+                    OnceLock::from(hasher.finalize().to_hex().to_string()),
+                )
+            } else {
+                (data.len(), OnceLock::new())
             };
             slot.insert(Asset {
                 data: Arc::clone(data),
@@ -580,6 +585,12 @@ mod tests {
     fn zip_streams_large_binary_with_padding() -> Result<()> {
         let data = vec![0xab; (2 << 20) + 2];
         let files = BTreeMap::from([("media.png".into(), Arc::new(STANDARD.encode(&data)))]);
+        let release = Release::site(&files)?;
+        assert_eq!(release.files["media.png"].bytes, data.len());
+        assert_eq!(
+            release.files["media.png"].hash(),
+            blake3::hash(&data).to_hex().as_str()
+        );
         let mut zip = zip::ZipArchive::new(Cursor::new(Release::zip(&files)?))?;
         let mut decoded = Vec::new();
         std::io::Read::read_to_end(&mut zip.by_name("media.png")?, &mut decoded)?;

@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,mkdir,symlink,writeFile,readFile,rm,cp,stat} from 'node:fs/promises';
+import {mkdtemp,mkdir,symlink,writeFile,readFile,rm,cp,stat,readdir} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join,resolve} from 'node:path';
 import {execFileSync,spawn} from 'node:child_process';
@@ -1653,4 +1653,64 @@ test('a slow swap stylesheet leaves the pool usable and the exported site unchan
   const output=await readFile(zip);
   assert(output.includes('fonts.googleapis.com'));
   assert(!output.includes('data-lp-font'));
+});
+
+test('Vite exports keep large assets cacheable and respect explicit inlining',async t=>{
+  const {app,file}=await fixture(t);
+  const image=Buffer.alloc(32768,0xe2);
+  await writeFile(join(app,'src/cover.png'),image);
+  await writeFile(file,`import cover from './cover.png';
+    document.querySelector("h1").textContent=cover;`);
+  const emitted=async dir=>{
+    const assets=join(app,dir,'assets');
+    const names=await readdir(assets);
+    const script=await readFile(join(assets,names.find(name=>name.endsWith('.js'))),'utf8');
+    return {assets,script,png:names.filter(name=>name.endsWith('.png'))};
+  };
+  run(['build',app,'--vite']);
+  const normal=await emitted('dist');
+  assert.equal(normal.png.length,1);
+  assert.deepEqual(await readFile(join(normal.assets,normal.png[0])),image);
+  assert(normal.script.includes(normal.png[0]));
+  assert(!normal.script.includes('data:image/png'));
+  await writeFile(join(app,'vite.config.mjs'),'export default {build:{assetsInlineLimit:65536}}');
+  run(['build',app,'--vite','--outDir','inline']);
+  const inline=await emitted('inline');
+  assert.equal(inline.png.length,0);
+  assert(inline.script.includes('data:image/png;base64,'+image.toString('base64')));
+});
+
+test('an unpacked Vite release can load a lazy module and its image on a clean origin',async t=>{
+  const {app,file,mount}=await fixture(t);
+  await writeFile(join(app,'src/cover.svg'),'<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12"><rect width="12" height="12" fill="blue"/>'+ ' '.repeat(8192)+'</svg>');
+  await writeFile(join(app,'src/album.ts'),`import cover from './cover.svg';
+    const image=new Image();
+    image.onload=()=>document.querySelector('h1').textContent='Album ready';
+    image.src=cover;
+    document.body.append(image);`);
+  await writeFile(file,`const button=document.createElement('button');
+    button.textContent='Open';
+    button.onclick=()=>import('./album');
+    document.body.append(button);`);
+  const zip=join(app,'release.zip');
+  run(['build',app,'--vite','--zip',zip]);
+  execFileSync('unzip',['-q',zip,'-d',mount]);
+  const server=spawn(bin,['preview','--dist',mount,'--json']);
+  t.after(()=>server.kill());
+  const {url}=JSON.parse((await once(server.stdout,'data',{signal:AbortSignal.timeout(5000)}))[0]);
+  const browser=await chromium.launch({channel:'chrome'});
+  t.after(()=>browser.close());
+  const page=await browser.newPage();
+  const errors=[];
+  page.on('pageerror',error=>errors.push(error.message));
+  page.on('response',r=>{if(r.status()>=400)errors.push(r.url())});
+  await page.goto(url);
+  for(let i=0;i<2;i++){
+    if(i)await page.reload();
+    await page.getByRole('button',{name:'Open'}).click({timeout:5000});
+    await page.getByText('Album ready').waitFor({timeout:5000});
+    assert.equal(await page.locator('img').evaluate(el=>el.naturalWidth),12);
+    assert.match(await page.locator('img').getAttribute('src'),/assets\/cover-.*\.svg/);
+  }
+  assert.deepEqual(errors,[]);
 });

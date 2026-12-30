@@ -5,7 +5,7 @@ import {mkdtempSync, rmSync, openSync, closeSync} from 'node:fs';
 import {join} from 'node:path';
 import {setTimeout as wait} from 'node:timers/promises';
 
-export async function openChrome(dir,selector){
+export async function openChrome(dir,selector,onEvent){
   const profile=mkdtempSync(join(dir,'chrome-'));
   const log=openSync(join(dir,'chrome.log'),'a');
   const chrome=spawn(process.env.CHROME||'chromium',[
@@ -33,6 +33,7 @@ export async function openChrome(dir,selector){
     while((end=recv.indexOf('\0'))>=0){
       const msg=JSON.parse(recv.slice(0,end));
       recv=recv.slice(end+1);
+      if(msg.method&&msg.sessionId===sessionId)onEvent?.(msg.method,msg.params);
       pending.get(msg.id)?.(msg);
       pending.delete(msg.id);
     }

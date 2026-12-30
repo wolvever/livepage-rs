@@ -1,5 +1,108 @@
 # LivePage preview performance
 
+## Production ZIPs from 40 Miaoda apps
+
+All **40 extracted ZIPs** showed text and produced a desktop screenshot,
+then did so again after a mobile reload. The previous Taro H5 output
+had four missing tab icons on one landing page. The new output had
+**zero failed local requests, broken local images or uncaught exceptions**
+across the 80 screens. This checks the web exports. It does not establish
+that every user flow, external service or native app works.
+
+| Export | Projects | Files checked | Chrome checks | What changed |
+| --- | ---: | ---: | ---: | --- |
+| React and Vite | 20 | 443 | 40/40 | Four media-heavy apps now use separate assets. The other 16 had identical file names and bytes. |
+| Expo Web | 10 | 447 | 20/20 | Every ZIP entry matched the Expo output. A later check found an external HTTP 403 on one app. |
+| Taro H5 | 10 | 504 | 20/20 | Eight projects gained 72 missing icon paths. The original files stayed byte-identical. |
+
+### Vite release cost
+
+The previous adapter forced imported images and video into JavaScript
+and CSS as Base64. Production now follows the installed Vite defaults
+and explicit project settings. The browser can request media separately.
+Across the 20 projects, JavaScript plus CSS fell from **84.86 to 24.26 MB**
+and the combined ZIPs fell from **136.62 to 121.49 MB**. These totals
+use decimal MB. Recreate prepared Vite caches with the new binary.
+
+| Vite metric | Previous | Revised |
+| --- | ---: | ---: |
+| Build through ZIP, median / p95 ms | 1,623 / 3,966 | 1,505 / 3,344 |
+| Mean build CPU ms | 3,182 | 3,048 |
+| Peak build memory, anonymous / total MiB | 1,529 / 7,413 | 1,181 / 6,998 |
+| Fresh Chrome to text, median / p95 ms | 391 / 7,852 | 301 / 636 |
+| Mobile reload to text, median / p95 ms | 66 / 191 | 47 / 94 |
+| Mean CPU for both screens, including Chrome, ms | 2,220 | 2,010 |
+| Peak memory for both screens, anonymous / total MiB | 761 / 6,866 | 608 / 6,618 |
+
+**External stylesheets made fresh starts highly variable.** On the
+largest changed app `freestyle04`, the online time actually rose from
+1,568 to 4,423 ms. The table has one pair per app. Its p95 describes the
+mix of projects and network conditions. It cannot predict repeatability
+for one project.
+Fresh startup still exceeds 100 ms.
+
+To separate those effects, we blocked HTTPS in Chrome for both versions
+of the four changed apps and ran each pair twice in opposite order.
+The blocked requests were stylesheets. All eight pairs still matched
+the reference text on both screens. Median first text fell from **382
+to 271 ms**, median reload from **162 to 36 ms**, and mean CPU for the
+two checks from **1,779 to 1,021 ms**. Peak anonymous memory fell from
+761 to 508 MiB and total memory from 6,865 to 6,553 MiB. On `freestyle04`
+the script and style payload fell from 45,254 to 701 KiB. Its two starts
+took 1,561 and 1,667 ms before, 279 and 329 ms after. This control omits
+external styling and measures local processing only.
+
+**Seeking.** We made 40 HTTP range requests per binary against the same
+6,061,775-byte MP4. The previous static server sent the entire file on
+every seek. The new server returned exactly the requested 65,536 bytes
+with HTTP 206 on all 40 requests. Read p95 fell from **10.42 to 0.32 ms**.
+Peak server RSS fell from 19,800 to 8,060 KiB. This test used a local
+HTTP client. It excludes video decoding and Chrome. The server streams
+large responses and the release builder now hashes decoded media in
+chunks.
+
+### What the checks covered
+
+- Two Miaoda development pods had four CPUs, 8 GiB, Node 24 and Chrome
+  Headless Shell 158 each. We compared `f1a4678` with this change. The
+  Vite pod ran builds sequentially, revised then previous, after setup.
+  Build time includes CLI startup and ZIP output. Browser order alternated
+  by project. Cgroup samples every 25 ms and at boundaries include other
+  pod processes. Total memory includes filesystem cache. Mobile packaging
+  overlapped SDK work, so we report correctness only for those projects.
+- We ran `build --vite --zip` for Vite and `build --target taro-h5`
+  for Taro. We used the installed Expo Web exporter with two workers.
+  Four Expo installs needed the matching esbuild 0.12.29 Linux executable
+  after lifecycle scripts were skipped. We packaged both SDK outputs with
+  `build --dist`, checked archive paths and CRCs, and compared every file
+  to its deployment directory. Taro restored URLs only from images
+  already in the SDK output.
+- Each unpacked ZIP ran on its own static origin with a fresh profile
+  and no source directory fallback. First text includes starting the
+  server and Chrome. We checked text in the viewport and PNG dimensions
+  at 1280×720 and 390×844. We compared unique trimmed body lines after
+  replacing runs of digits with a marker. References were the previous
+  Vite exports or direct SDK output. At 1.2 s after first text, **37/40**
+  matched all lines on both views. At 4 s `miniapp08` and `expo-web03`
+  matched too. One desktop line varied on `web03` even with identical
+  files. Additional four-second probes also showed changing content on
+  `miniapp04` and `expo-web06`.
+- Tab reached a control on 39 apps. Six documents scrolled. Separate
+  clicks changed a tab in `web01`, followed a navigation link in `web09`
+  and changed the tab route in `miniapp03`. A regression test loads
+  a lazy module and checks the rendered image after a click and reload.
+  We did not submit forms, make purchases or test authenticated operations.
+- **Remaining dependencies.** A later fetch on `expo-web03` returned
+  HTTP 403 on both the unpacked ZIP and the direct Expo output.
+  Blocking external requests
+  from the start triggered five exceptions in `miniapp03`. The normal
+  connected run passed. These apps still require working services.
+
+[Chrome check](bench/sandbox/README.md#check-an-unpacked-release) ·
+[Anonymized measurements](bench/sandbox/export-results.jsonl).
+Paired arrays list previous then revised values. Text counts list
+desktop then mobile. The data contains no source, URLs, page text or images.
+
 ## Preview resources and edit timing
 
 **Fresh Chrome still misses 100 ms.** With Field Notes and 1,000

@@ -134,9 +134,9 @@ export async function buildSite(files,base='./',preset=false,binary=[],preview=f
       build:{
         ...options.build,
         ...(preset?{target:'es2022',...(input.length>1?{rollupOptions:{input}}:{})}:{}),
-        // Let the project and Vite decide which preview assets to inline.
+        // Use the same asset policy for previews and releases.
         // A large optional image should not delay parsing the entry script.
-        watch:false,write:false,copyPublicDir:false,reportCompressedSize:false,...(preview?{}:{assetsInlineLimit:()=>true})
+        watch:false,write:false,copyPublicDir:false,reportCompressedSize:false
       },
       plugins:preset?webPreset(project,files):previewTools?[previewTools.bindings(root,files,project),previewTools.vueComponents(root,files)]:graph?.hooks??[],
     };

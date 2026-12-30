@@ -328,3 +328,20 @@ of the warmup check, before any retries for visible text. Each network
 entry gives the initiator and response end relative to navigation.
 The `export-trace` row records the Expo export and adds the request
 start before each response end. These traces exclude network addresses.
+
+## Check an unpacked release
+
+Use Node 24 and a Chrome executable. Run the check in a sandbox that can reach the app's usual services. In this example the app should display “Inbox” on both screens. Use a new output directory and a ZIP you built.
+
+```sh
+bin="$CARGO_TARGET_DIR/release/livepage"
+"$bin" build ./shop --vite --zip "$PWD/shop.zip"
+unzip -q shop.zip -d unpacked
+CHROME=/usr/bin/chromium node bench/sandbox/export.mjs "$bin" unpacked Inbox
+```
+
+The command starts a static server and a new Chrome profile. It checks for text in the viewport, waits 1.2 seconds, and checks again. The optional last argument requires a matching string in the rendered body. The check tries Tab and a wheel scroll, then reloads at mobile width. It verifies both PNG sizes. It prints counts and timings without page text, screenshots or URLs.
+
+A missing screen, bad PNG, uncaught exception, failed local request or broken local image fails the run. Inspect `errors` and `externalFailures` separately. A console message or an external request failure can be significant even when the page renders. `focused` and `scrolled` describe what happened. Pages need not have a focusable control or scrollable document. This checks the landing page. Add a test for each required user action and authenticated route.
+
+For a paired run, import `inspectExport(binary, directory, expectedText)`. The returned `result` is the same report. Keep the two strings in `text` private when comparing the desktop and mobile output across builds. Use the same Chrome version and alternate run order.

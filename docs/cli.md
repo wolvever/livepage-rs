@@ -286,9 +286,9 @@ dist  891878 B  0 changed  memory
 
 `--base` sets generated asset URLs. Root-relative URLs written inside app code still point at the root. Configure the host for client routes as needed. The preview's **Download ZIP** link remains tied to the displayed revision. The CLI adds deployment filenames and base options.
 
-Use `--vite` for the installed project's Vite configuration. The first compile reads the current source snapshot and asks Vite for in-memory output. Repeating the same build reuses the last result for that revision and base. A changed revision requires a new Vite build. Restart after changing configuration, dependencies, environment or binary assets. The adapter inlines imported assets and omits source maps. It does not reproduce every custom build script.
+Use `--vite` for the installed project's Vite configuration. The first compile reads the current source snapshot and asks Vite for in-memory output. Repeating the same build reuses the last result for that revision and base. A changed revision requires a new Vite build. Restart after changing configuration, dependencies, environment or binary assets. Vite uses the project’s `build.assetsInlineLimit` or its own default. Large imports can become separate hashed files. Deploy the whole directory or ZIP. LivePage omits source maps. It does not reproduce every custom build script.
 
-Inspecting a page with `preview` requires a live session. Use `preview --dist DIR` to serve files, including output from `vite build`. The Rust server supports local static files and extensionless SPA routes. Use the project's Vite server when it needs custom middleware or proxies. Livepage does not install a `vite` alias, change npm scripts or reserve Vite's ports.
+Inspecting a page with `preview` requires a live session. Use `preview --dist DIR` to serve files, including output from `vite build`. The Rust server supports local static files, extensionless SPA routes and single byte ranges for media seeking. It streams responses larger than 128 KiB. Use the project's Vite server when it needs custom middleware or proxies. Livepage does not install a `vite` alias, change npm scripts or reserve Vite's ports.
 
 For a coding assistant, add this instruction to the project workflow if desired.
 
@@ -321,6 +321,8 @@ Use these local commands on a saved project with its SDK installed. Choose a new
 | expo, expo-web, expo-android, expo-ios | Run installed `expo export` for all platforms or the selected platform. These are JS bundles and assets. |
 | taro, taro-h5, taro-weapp | Run installed `taro build` for H5 or WeChat using the default dist directory. |
 | web, game, cocos, native, android, ios | Require a project script to select the installed SDK, export settings and artifacts. |
+
+Taro H5 sometimes writes tab icons under `static/images/` and keeps the original `assets/` URL in JavaScript. The H5 target restores missing literal `iconPath` and `selectedIconPath` URLs from images that Taro emitted with the same file name. It leaves existing files intact. Use `build --dist dist --zip site.zip` after this step to package the result. The packaging command alone preserves its input exactly.
 
 Use `--target web` for a project’s `build:web` script and `--target game` for `build:game`. Use `--web` for the built-in Vite preset. Expo exports use the LivePage worker limit. A simple `echo` placeholder in a `--project` script reports an error.
 
