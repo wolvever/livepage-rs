@@ -15,6 +15,7 @@ use swc_core::{
 };
 
 pub(crate) const SCRIPT: &str = "__lp_value.js";
+const SIGNAL: &str = "dispatchEvent(new Event('lp:value'));";
 const TAG: &str = r#"<script src="/site/__lp_value.js"></script>"#;
 
 // Only the immutable starter frame shares hits between workspaces. Cache
@@ -211,6 +212,20 @@ pub(super) fn value(site: &Site, key: &str, code: &str) -> Option<Site> {
     )
 }
 
+// Keep the standalone script for a full reload. A mounted preview can
+// receive a literal as data. Never interpret a computed expression here.
+pub fn literal(script: &str) -> Option<(&str, String)> {
+    let body = script
+        .strip_prefix("globalThis.__lpValues={\"")?
+        .strip_suffix(SIGNAL)?
+        .strip_suffix(")};")?;
+    let (key, code) = body.split_once("\":(")?;
+    if !key.starts_with("lp-") || !code.starts_with('"') {
+        return None;
+    }
+    Some((key, serde_json::from_str(code).ok()?))
+}
+
 pub(super) fn apply(site: &Site, mut script: String) -> Option<Site> {
     let html = site.get("index.html")?;
     let mut next = site.clone();
@@ -222,7 +237,7 @@ pub(super) fn apply(site: &Site, mut script: String) -> Option<Site> {
         index.insert_str(at, TAG);
         next.insert("index.html".into(), Arc::new(index));
     }
-    script.push_str("dispatchEvent(new Event('lp:value'));");
+    script.push_str(SIGNAL);
     next.insert(SCRIPT.into(), Arc::new(script));
     Some(next)
 }
@@ -259,6 +274,20 @@ mod tests {
             .is_none()
         );
         assert!(next.lock().expect("hits").is_empty());
+    }
+
+    #[test]
+    fn only_json_text_can_skip_script_execution() {
+        let mut site = Site::new();
+        site.insert("index.html".into(), Arc::new("<head></head>".into()));
+        let text = "A \"quote\" )}; 📝";
+        let code = serde_json::to_string(text).expect("encode");
+        let updated = value(&site, "lp-id", &code).expect("binding");
+        assert_eq!(literal(&updated[SCRIPT]), Some(("lp-id", text.to_owned())));
+        for code in [r#""a" + 2"#, "3", "(() => 5)()"] {
+            let updated = value(&site, "lp-id", code).expect("binding");
+            assert!(literal(&updated[SCRIPT]).is_none());
+        }
     }
 
     #[test]

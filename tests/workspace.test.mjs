@@ -633,3 +633,17 @@ test('a large batch returns capacity one workspace at a time',async t=>{
   assert.equal((await request(pool,'workspaces',{})).status,503);
   assert.equal((await rpc(all[63],'preview',{})).revision,0);
 });
+
+test('Linux pools reserve descriptor table space without holding extra sockets',{skip:process.platform!=='linux'},async t=>{
+  const {start}=await fixture(t);
+  const pool=await start('pool',{LIVEPAGE_BROWSER_WARM:'0',LIVEPAGE_MAX_WORKSPACES:'128'});
+  const w=await rpc(pool,'workspaces',{});
+  const {pid}=await rpc(w,'preview',{});
+  const limits=await readFile('/proc/'+pid+'/limits','utf8');
+  if(Number(/Max open files\s+(\d+)/.exec(limits)?.[1])<256)return t.skip('small descriptor limit');
+  const table=async()=>Number(/^FDSize:\s+(\d+)/m.exec(await readFile('/proc/'+pid+'/status','utf8'))[1]);
+  const initial=await table();
+  assert.ok(initial>=160,'allow room for listeners and active clients');
+  assert.equal((await rpc(pool,'workspaces',{count:127})).length,127);
+  assert.equal(await table(),initial);
+});

@@ -89,6 +89,31 @@ verifying the new text and saved revision. Every round keeps 999 other
 workspaces open. Include preparation in CPU totals. Memory samples include
 the entire sandbox, including Chrome, the driver and filesystem cache.
 
+### Linux admission and first browser check
+
+For [the admission samples](admission.jsonl) run the same commands as
+[the previous comparison](#cold-startup-and-durable-edit-comparison) with
+both binaries and the same Vite cache. Keep `BATCH=1 LIVEPAGE_BROWSER=auto`.
+Use two runs of 20 cold launches (`SAMPLES=0`), 100 replacements
+(`GAP_MS=0 SAMPLES=100`) and 20 paused replacements
+(`GAP_MS=1000 SAMPLES=20`) per binary. Reverse the order of versions and
+workloads for the second pair. Use `LIVEPAGE_PROFILE=1` only for ten
+separate cold launches per binary. Keep the server stage times separate
+from the HTTP clocks.
+
+The `primed` control runs the same launch loop with `PREWARM_MS=1000`.
+Run it twice per version with ten launches per run. The delay starts when
+the server prints the connection details. For the request to verified
+text, subtract `startup.requestAtMs` from `startup.ms + initial.ms` within
+each launch. The unadjusted time includes the full delay. The normal
+cold workload has no delay and uses the full sum.
+
+To diagnose a slow first check on Linux, trace `accept4` duration on
+the service's HTTP thread in a separate run. Use `strace -T -e accept4`
+and check for a long `EAGAIN` after accepting a connection at the end of
+the file descriptor table. Read `FDSize` in `/proc/PID/status` to check
+table capacity. The process still needs a sufficient open-file limit.
+
 ### Cold startup and durable edit comparison
 
 For [the startup samples](startup.jsonl), build one fresh Vite cache per

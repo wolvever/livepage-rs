@@ -1583,8 +1583,12 @@ test('a saved text binding reaches the inspected page before its next check',asy
   t.after(()=>signal.close());
   const source=`import {createRoot} from 'react-dom/client';
     const root=document.querySelector('#root');
+    let scripts=0;
+    new MutationObserver(list=>{
+      for(const record of list)for(const node of record.addedNodes)if(node.localName==='script')scripts++;
+    }).observe(document.head,{childList:true});
     new MutationObserver(()=>{
-      if(root.querySelector('h2')?.textContent==='After')fetch('http://127.0.0.1:${signal.address().port}/seen',{mode:'no-cors'});
+      if(root.querySelector('h2')?.textContent==='After')fetch('http://127.0.0.1:${signal.address().port}/seen/'+scripts,{mode:'no-cors'});
     }).observe(root,{subtree:true,childList:true,characterData:true});
     createRoot(root).render(<h2>Before</h2>);`;
   await writeFile(join(app,'index.html'),'<div id="root"></div><script type="module" src="/src/main.jsx"></script>');
@@ -1604,7 +1608,7 @@ test('a saved text binding reaches the inspected page before its next check',asy
   assert.equal(result.savedRevision,1);
   // The page must observe the update without an intervening sandbox call.
   const [req]=await observed;
-  assert.equal(req.url,'/seen');
+  assert.equal(req.url,'/seen/0','plain text should not inject a script');
   const check=await rpc(w,'preview',{sandbox:true,selector:'h2',base:1});
   assert.equal(check.text,'After');
 });

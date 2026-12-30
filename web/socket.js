@@ -66,7 +66,7 @@ async function display(frame){
     error = String(err);
     console.error(err);
   }
-  const heading = (site?.contentDocument??document).querySelector('h1')?.textContent.trim().slice(0,240) ?? '';
+  const heading = sandbox?'':(site?.contentDocument??document).querySelector('h1')?.textContent.trim().slice(0,240) ?? '';
   if (bar) {
     bar.textContent = error ? 'Render failed' : (frame.incomplete ? 'Draft' : 'Live') + ' · revision ' + frame.revision;
     download.hidden = Boolean(error || frame.incomplete);
@@ -79,7 +79,7 @@ async function display(frame){
   if(!error&&frame.vite&&!frame.hmr&&parent!==window&&frame.revision===0)
     parent.postMessage('livepage:ready','*');
   publish();
-  return JSON.stringify({revision:frame.revision, error, heading});
+  if(!sandbox)return JSON.stringify({revision:frame.revision, error, heading});
 }
 
 // The write credential stays outside the page. Only an explicit preview opens this channel.
@@ -350,6 +350,13 @@ async function showSite(frame){
   const url=frame.root&&!path?(current?location.href:'/'):current&&location.pathname.startsWith('/site/')?location.href:'/site/'+path;
   if(lastHTML==='compiled'&&frame.binding){
     const document=site.contentDocument;
+    if(frame.text){
+      const [key,value]=frame.text, win=site.contentWindow;
+      win.__lpValues={[key]:value};
+      win.dispatchEvent(new win.Event('lp:value'));
+      await win.__lpReady;
+      return;
+    }
     // A plain entry may import CSS without mounting a React component.
     // Install the stylesheet handler only for a live update in this frame.
     if(frame.patch?.startsWith('/*lp-css*/'))site.contentWindow.__lpStyle=(path,version)=>new Promise((resolve,reject)=>{

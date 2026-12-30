@@ -42,6 +42,23 @@ pub fn workspaces() -> usize {
         .min(tokio::sync::Semaphore::MAX_PERMITS)
 }
 
+// Linux can wait for a grace period when accept4 grows a shared file
+// table, even on a nonblocking listener. Size it for one batch and the
+// browser before starting any threads. Never change the process limit.
+#[cfg(target_os = "linux")]
+pub fn reserve_listeners() {
+    use rustix::process::{Resource, getrlimit};
+    let limit = getrlimit(Resource::Nofile).current.unwrap_or(u64::MAX);
+    let desired = workspaces().min(1024) + 32;
+    if let Ok(fd) = i32::try_from(limit.saturating_sub(1).min(desired as u64))
+        && fd >= 64
+    {
+        // A temporary duplicate grows the table without occupying a port.
+        // If unavailable, normal listener admission still checks capacity.
+        drop(rustix::io::fcntl_dupfd_cloexec(std::io::stdout(), fd));
+    }
+}
+
 static PRESSURE: AtomicBool = AtomicBool::new(false);
 
 static CAPACITY: AtomicU64 = AtomicU64::new(u64::MAX);
