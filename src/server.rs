@@ -219,7 +219,9 @@ impl App {
             eprintln!("shutdown: {err}");
         }
         #[cfg(unix)]
-        crate::inspector::closed(&self.viewer);
+        if self.template.is_none() {
+            crate::inspector::closed(&self.viewer);
+        }
     }
 
     fn status(&self) -> std::sync::MutexGuard<'_, Status> {

@@ -9,9 +9,9 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {rpc,request} from './http.mjs';
 
 const bin=resolve(process.env.CARGO_TARGET_DIR??'target','release/livepage');
-async function service(t,env={}){
+async function service(t,env={},source){
   const dir=await mkdtemp(join(tmpdir(),'lp-sandbox-'));
-  await writeFile(join(dir,'main.ts'),`export default (root:HTMLElement)=>{
+  await writeFile(join(dir,'main.ts'),source??`export default (root:HTMLElement)=>{
     root.innerHTML='<h1>'+(localStorage.seen?'leak':'clean')+'</h1>';
     localStorage.seen='yes';
     setTimeout(()=>{root.querySelector('h1').textContent='live'},500);
@@ -78,8 +78,31 @@ test('on-demand mode skips startup and releases the browser after use',async t=>
   assert.equal((await rpc(a,'preview',{})).inspectorReady,undefined);
 });
 
+test('prewarming waits for a deferred first render and settled reads see later changes',async t=>{
+  const admin=await service(t,{},`export default root=>{
+    setTimeout(()=>{root.innerHTML='<h1>Mounted</h1><button>Change</button>';
+      root.querySelector('button').onclick=()=>setTimeout(()=>{root.querySelector('h1').textContent='Updated'},100);
+    },120);
+  }`);
+  const w=await rpc(admin,'workspaces',{});
+  for(let i=0;!(await rpc(w,'preview',{})).inspectorReady;i++){
+    assert(i<600,'inspector did not prewarm');
+    await delay(25);
+  }
+  const query={sandbox:true,selector:'h1'};
+  assert.equal((await rpc(w,'preview',query)).text,'Mounted');
+  const other=await rpc(admin,'workspaces',{});
+  assert.equal((await request(admin,'DELETE workspaces/'+other.id)).status,204);
+  assert.equal((await rpc(w,'preview',{})).inspectorReady,true);
+  await rpc(w,'preview',{...query,steps:[{click:'button'}]});
+  assert.equal((await rpc(w,'preview',{...query,expect:'Updated',waitMs:2000})).text,'Updated');
+  assert.equal((await rpc(w,'preview',query)).text,'Updated');
+});
+
 test('the next sandbox gets a clean preloaded origin after an inspected lease',async t=>{
   const admin=await service(t);
+  // The inspector follows its owner even when other workspaces stay open.
+  await rpc(admin,'workspaces',{id:'resident'});
   for(let i=0;i<2;i++){
     const a=await rpc(admin,'workspaces',{});
     for(let j=0;!(await rpc(a,'preview',{})).inspectorReady;j++){

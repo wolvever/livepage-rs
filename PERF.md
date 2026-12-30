@@ -1,5 +1,76 @@
 # LivePage preview performance
 
+## First visible preview in a shared Miaoda sandbox
+
+**35.22 ms p95** from requesting a new workspace to reading its visible
+app text with one shared, prewarmed Chromium and **1,000 open workspaces**.
+All 40 prepared handoffs took under 50 ms. An immediate replacement still
+takes **504.47 ms p95**. Use the warm numbers only when the service can
+prepare a page before the next request.
+
+The previous pool waited for *every* workspace to close before preparing
+another page. LivePage now tracks the owner of the inspector independently
+of its ready flag. When that workspace closes, the pool prepares a clean
+origin and browser context. Closing any of the other 999 leaves Chrome
+alone. Warmup allows time for the first render and a paint opportunity.
+Settled reads query the live DOM synchronously. They never reuse prior text.
+
+| Operation | Samples per version | Main `1579dd6` p95, ms | Revised p95, ms |
+| --- | ---: | ---: | ---: |
+| Process launch through 1,000 admissions and inspector readiness | 40 | 724.03 | 953.72 |
+| First visible text check after readiness | 40 | 212.31 | 5.84 |
+| Process launch through that first visible text | 40 | 897.78 | 962.39 |
+| New workspace through visible text after 1 s for preparation | 40 | 446.49 | **35.22** |
+| New workspace through visible text and PNG crop on the first call, same preparation | 40 | 741.56 | **42.97** |
+| New workspace through visible text with no preparation interval | 40 | 491.52 | 504.47 |
+| Repeated live inspection of the prepared workspace | 4,000 | 2.56 | **1.75** |
+| Separate PNG crop after inspections | 40 | 64.95 | 42.56 |
+| Save TSX text edit through matching visible text and saved revision | 40 | 47.72 | 9.40 |
+| Original on-demand test, repeated inspection after write load | 400 | 2.23 | 1.56 |
+| Original on-demand test, save through visible text | 400 | 7.11 | 6.51 |
+
+**CPU and memory.** The warm text run used 2.46 → 1.32 CPU ms per repeated
+inspection. Preparing and handing off a fresh page used 1,368 → 1,530 CPU ms.
+A complete cycle including the interval, admission, first check, 100 live
+reads, a PNG and the edit used 1,638 → 1,682 CPU ms on average. Peak sampled
+sandbox memory rose from 3,175 to 3,196 MiB, including filesystem cache.
+Anonymous memory peaked at 776 → 816 MiB. These cgroup v2 totals include
+Chromium, LivePage, the Node driver and resident sandbox services. We sampled
+memory at phase boundaries and every 25 ms. The faster first response moves
+work ahead of the request. Cold launch and total CPU both increased.
+
+**Method.** We used a real Miaoda development sandbox with a four-CPU quota,
+8 GiB limit, Chromium 156 and the Field Notes React 18 app with Vite 8 and
+Tailwind 3. Both releases read the same local 6.68 MB Vite cache. Each
+comparison ran twice in opposite orders with 20 samples per run. Times
+include loopback HTTP. Each handoff replaces the inspected workspace while
+999 distinct workspaces stay open. The one-second interval starts after
+deletion and precedes the timed request. The burst run sets the interval to
+zero. The text check requires an exact match, visibility, positive dimensions
+and the correct revision. The crop run also requires a PNG of that element.
+These checks cover the sandbox inspector. They do not measure display scanout,
+a user's browser over the network or 1,000 simultaneous tabs.
+
+The last two rows repeat the [original scale test](#longer-chrome-check) in
+the same sandbox with prewarming disabled, the 12.68 MB build cache and four
+alternating pairs of 100 checks. Median read time was 0.84 → 0.85 ms.
+Individual runs varied. The p95 improvement applies to the pooled samples.
+All p95s use nearest rank. The end-to-end launch time sums each matched pair
+of observations before calculating the percentile.
+
+**Final verification.** After the paired runs we changed Chrome shutdown
+and temporary file handling. The final Linux binary left the dedicated
+temporary directory empty after 20 launches. A separate run of 20 samples
+per scenario measured **8.15 ms** p95 for prepared text, **43.17 ms** with a
+PNG crop, **1.22 ms** for 2,000 repeated reads and **9.96 ms** for a durable
+text edit. Cold launch through visible text was **813.11 ms** p95. The text
+run used 1,530 CPU ms per cycle and peaked at 3,255 MiB across the sandbox.
+These samples use `version: "verification"` and are excluded from the paired
+table.
+
+[Run the benchmark](bench/sandbox/README.md#check-a-prewarmed-browser-with-1000-workspaces)
+or inspect the [numeric samples](bench/sandbox/warm.jsonl).
+
 ## How far can a shared pool scale?
 
 On one eight-core M1 with **1,000 open workspaces**, the revised pool completed
