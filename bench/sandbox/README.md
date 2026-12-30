@@ -57,6 +57,40 @@ Except for `pool`, each sample starts a new service with an empty journal and re
 - The browser and server stay up for production exports. Each of the 20 first LivePage exports uses the same immutable preview input, a fresh CLI process, empty release directory and new ZIP path. The next 20 processes reuse the last release and destination. The `prebuilt` run requires a separately prepared input containing production output. Record its preparation time separately. It measures first export only. All production tests start from the original application. The comparison uses 20 stock Vite builds followed by an uncompressed ZIP in Python. The driver also records time to the Vite directory alone. Every archive gets an entry and CRC check outside the timed interval.
 - Times are milliseconds. Compute p95 by sorting and taking sample `ceil(n*0.95)`, counting from one. Use a range for three starts. `cpuMs` is the change in cgroup CPU time for the operation. `totalMiB` samples cgroup memory including file cache. `anonMiB` samples anonymous memory. Both include the browser, service, runner and other activity in the same cgroup. Samples are taken before, after and every 25 ms during the operation. Short peaks can be missed and concurrent work can distort the results.
 
+## Check a prewarmed browser with 1,000 workspaces
+
+Run from the repository root in a dedicated cgroup v2 sandbox. Use the
+[fixture](#supply-a-fixture) and an installed app. Use the same cached Vite
+page and separate release binaries for each comparison. The service runs
+with one shared Chromium process tree and a fresh store per launch.
+
+```sh
+node bench/sandbox/warm.mjs fixture.mjs app ./livepage preview.lp > handoff.jsonl
+FIRST_SHOT=1 node bench/sandbox/warm.mjs fixture.mjs app ./livepage preview.lp > crop.jsonl
+GAP_MS=0 node bench/sandbox/warm.mjs fixture.mjs app ./livepage preview.lp > burst.jsonl
+for i in $(seq 1 20); do
+  SAMPLES=0 node bench/sandbox/warm.mjs fixture.mjs app ./livepage preview.lp || exit
+done > launch.jsonl
+```
+
+`startup` runs from process spawn through 1,000 successful admissions and
+`inspectorReady` for the first workspace. `initial` then checks its visible
+text and bounds. Each of 20 rounds closes that workspace and waits 1,000 ms
+by default (`prepare`). `first` includes the replacement workspace request and
+the first successful check. Set `FIRST_SHOT=1` to request a PNG crop on that
+same call. `inspect.times` contains 100 more live reads per round. `capture`
+checks a separate PNG crop. `edit` includes saving the full source file and
+verifying the new text and saved revision. Every round keeps 999 other
+workspaces open. Include preparation in CPU totals. Memory samples include
+the entire sandbox, including Chrome, the driver and filesystem cache.
+
+In [the recorded data](warm.jsonl), group by `scenario`, `version` and `kind`.
+The paired results use `before` and `after`. Keep `verification` separate.
+Pool both values of `pair` and use nearest rank on `ms` or on all entries of
+`times` for a phase with individual observations. For total launch time,
+add `startup.ms` and `initial.ms` for the same pair and sample number first.
+The `on-demand` rows come from `scale.mjs` with `SAMPLES=100` at size 1000.
+
 ## Scale a shared pool
 
 Use an installed, disposable React or Vue checkout with a deterministic fixture as above.

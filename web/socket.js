@@ -457,7 +457,17 @@ let initialReceipt=!sandbox&&first&&display(first);
 
 // Called only in an isolated sandbox context. Wait for the application instead
 // of polling the full DOM while the browser is still parsing its scripts.
-if(sandbox)globalThis.livepageCheck=async (q,patch)=>{
+if(sandbox)globalThis.livepageCheck=(q,patch)=>{
+  // Keep settled reads synchronous. The DOM can change between two reads
+  // of the same revision, so never cache a selector result.
+  if(q&&!patch&&initialReceipt&&!q.steps&&!q.screenshot&&(!q.waitMs||q.expect!=null)&&
+      performance.now()>=settleUntil&&attempted!=null&&attempted===mounted){
+    const result=livepageInspect(q);
+    if(!result.error||q.expect==null||!q.waitMs)return result;
+  }
+  return checkPage(q,patch);
+};
+async function checkPage(q,patch){
   const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
   if(!initialReceipt&&first){
     // An edit may arrive after the scripts loaded and before the first check.
@@ -473,8 +483,16 @@ if(sandbox)globalThis.livepageCheck=async (q,patch)=>{
   }
   await initialReceipt;
   if(patch)await display(patch);
-  // Prewarm mounts the template. Each inspection still reads the live DOM.
-  if(q==null)return {revision:attempted};
+  if(q==null){
+    // Module evaluation can finish before React or Vue commits its first
+    // render. Only a speculative mount waits for the next paint opportunity.
+    // Bound the wait for empty apps and throttled animation frames.
+    const root=doc().querySelector('#root,#app');
+    const stop=performance.now()+400;
+    while(root?.isConnected&&!root.hasChildNodes()&&performance.now()<stop)await waitForChange(stop);
+    await Promise.race([new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))),pause(100)]);
+    return {revision:attempted};
+  }
   const deadline=performance.now()+10000;
   while(attempted==null&&performance.now()<deadline)await pause(10);
   if(q.steps&&q.base!==attempted)return {...livepageInspect(),started:false,completed:0,ok:false,error:'Revision changed before actions'};
@@ -503,4 +521,4 @@ if(sandbox)globalThis.livepageCheck=async (q,patch)=>{
     }
   }
   return result;
-};
+}

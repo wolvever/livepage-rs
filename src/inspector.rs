@@ -9,11 +9,7 @@ use std::{
     os::{fd::OwnedFd, unix::net::UnixStream},
     path::PathBuf,
     process::{Child, Command, Stdio},
-    sync::{
-        Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    },
+    sync::{Arc, Mutex, OnceLock, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -87,14 +83,21 @@ struct Job {
     reply: Option<tokio::sync::oneshot::Sender<Result<Value>>>,
 }
 
-static READY: Mutex<Option<String>> = Mutex::new(None);
-static PRIMED: AtomicBool = AtomicBool::new(false);
+// Keep ownership through startup, inspections and idle context eviction.
+// Only the owner's close should schedule another template in a busy pool.
+struct Slot {
+    owner: Option<String>,
+    ready: bool,
+}
+static SLOT: Mutex<Slot> = Mutex::new(Slot {
+    owner: None,
+    ready: false,
+});
 static WORKER: OnceLock<Option<mpsc::SyncSender<Option<Job>>>> = OnceLock::new();
 
 pub fn ready(id: &str) -> bool {
-    READY
-        .lock()
-        .is_ok_and(|target| target.as_deref() == Some(id))
+    SLOT.lock()
+        .is_ok_and(|s| s.ready && s.owner.as_deref() == Some(id))
 }
 
 pub fn enabled() -> bool {
@@ -110,40 +113,40 @@ pub fn warm() {
 // Use one renderer for the service. Only a shared template may mount
 // during warmup. Ordinary checkouts wait for an explicit inspection.
 pub fn prime(load: impl FnOnce() -> Option<Page>) {
-    if PRIMED.load(Ordering::Relaxed) || !enabled() {
+    let Ok(mut slot) = SLOT.lock() else { return };
+    if slot.owner.is_some() || !enabled() || crate::limits::pressure() {
         return;
     }
     let Some(page) = load() else { return };
-    if PRIMED.swap(true, Ordering::Relaxed) {
-        return;
-    }
-    if let Some(tx) = worker()
-        && tx
-            .try_send(Some(Job {
-                page,
-                query: Value::Null,
-                reply: None,
-            }))
-            .is_err()
+    let Some(tx) = worker() else { return };
+    let id = page.id.clone();
+    if tx
+        .try_send(Some(Job {
+            page,
+            query: Value::Null,
+            reply: None,
+        }))
+        .is_ok()
     {
-        PRIMED.store(false, Ordering::Relaxed);
+        slot.owner = Some(id);
+        slot.ready = false;
     }
 }
 
-// A rejected reservation or the last closed workspace can free the warmup slot.
-pub fn rearm() {
-    PRIMED.store(false, Ordering::Relaxed);
-}
-
-// Wake the worker only for the displayed workspace. The closing signal on
-// the page also covers workspaces closed while a request is in progress.
-pub fn closed(id: &str) {
-    if let Ok(mut ready) = READY.lock()
-        && ready.as_deref() == Some(id)
+pub fn closed(id: &str) -> bool {
+    if let Ok(mut slot) = SLOT.lock()
+        && slot.owner.as_deref() == Some(id)
     {
-        *ready = None;
-        release();
+        slot.owner = None;
+        // A queued or running load will check the closed flag itself.
+        // Leave the other queue entry free for the next reservation.
+        if slot.ready {
+            slot.ready = false;
+            release();
+        }
+        return true;
     }
+    false
 }
 
 // A wakeup is a hint. A different page may already own the browser by the
@@ -155,8 +158,8 @@ pub fn release() {
 }
 
 fn retire(browser: &mut Option<Tab>) {
-    if let Ok(mut ready) = READY.lock() {
-        *ready = None;
+    if let Ok(mut slot) = SLOT.lock() {
+        slot.ready = false;
     }
     if !enabled()
         || crate::limits::pressure()
@@ -182,9 +185,6 @@ fn worker() -> Option<&'static mpsc::SyncSender<Option<Job>>> {
                 };
                 loop {
                     let current = browser.as_ref().and_then(|b| b.page.as_ref());
-                    if let Ok(mut ready) = READY.lock() {
-                        *ready = current.map(|p| p.id.clone());
-                    }
                     if current.is_some_and(|page| *page.closed.borrow()) {
                         retire(&mut browser);
                         continue;
@@ -225,18 +225,7 @@ fn worker() -> Option<&'static mpsc::SyncSender<Option<Job>>> {
                             continue;
                         }
                     };
-                    if let Ok(mut ready) = READY.lock() {
-                        *ready = None
-                    }
                     let Job { page, query, reply } = job;
-                    // A checkout can fail while Chrome is starting. Never
-                    // navigate to an origin after its listener was released.
-                    if *page.closed.borrow() {
-                        if let Some(reply) = reply {
-                            drop(reply.send(Err(anyhow::anyhow!("workspace closed"))));
-                        }
-                        continue;
-                    }
                     if reply.as_ref().is_some_and(|tx| tx.is_closed()) {
                         continue;
                     }
@@ -247,6 +236,24 @@ fn worker() -> Option<&'static mpsc::SyncSender<Option<Job>>> {
                             drop(reply.send(Err(anyhow::anyhow!(message))));
                         }
                         continue;
+                    }
+                    if let Ok(mut slot) = SLOT.lock() {
+                        // A checkout can fail while Chrome is starting. Never
+                        // navigate to an origin after its listener was released.
+                        if *page.closed.borrow() {
+                            if let Some(reply) = reply {
+                                drop(reply.send(Err(anyhow::anyhow!("workspace closed"))));
+                            }
+                            continue;
+                        }
+                        if slot.owner.as_deref() != Some(&page.id) {
+                            // A real inspection supersedes a queued warmup.
+                            if reply.is_none() {
+                                continue;
+                            }
+                            slot.owner = Some(page.id.clone());
+                        }
+                        slot.ready = false;
                     }
                     let result = (|| {
                         ensure!(
@@ -263,6 +270,14 @@ fn worker() -> Option<&'static mpsc::SyncSender<Option<Job>>> {
                     // Keep the tab available when the clip itself is invalid.
                     if result.as_ref().is_err_and(|err| !err.is::<InvalidCrop>()) {
                         browser = None
+                    }
+                    // Publish readiness before answering. Never resurrect a
+                    // closed workspace or overwrite a newer reservation.
+                    if let Some(page) = browser.as_ref().and_then(|tab| tab.page.as_ref())
+                        && let Ok(mut slot) = SLOT.lock()
+                        && slot.owner.as_deref() == Some(&page.id)
+                    {
+                        slot.ready = !*page.closed.borrow();
                     }
                     if let Some(reply) = reply {
                         // A disconnected caller must not stop the shared worker.
@@ -356,7 +371,17 @@ impl Tab {
         // Chrome can survive DevTools EOF during startup. The shell watches a
         // separate stdin for service exit (including SIGKILL). The full-duplex
         // socket on stdout supplies Chrome's control descriptors 3 and 4.
-        let process = Command::new("/bin/sh")
+        let mut supervisor = Command::new("/bin/sh");
+        // Chromium also leaves socket and fetch directories in TMPDIR on
+        // service exit. Keep them inside the disposable profile when the
+        // resulting socket name fits Linux's 108-byte sun_path.
+        #[cfg(target_os = "linux")]
+        if dir.path().as_os_str().len() + "/org.chromium.Chromium.XXXXXX/SingletonSocket".len()
+            < 108
+        {
+            supervisor.env("TMPDIR", dir.path());
+        }
+        let process = supervisor
             .args([
                 "-c",
                 r#"
@@ -368,6 +393,9 @@ impl Tab {
                 read -r _
                 kill "$browser" 2>/dev/null
                 wait "$browser"
+                # The network service can flush files just after Chrome exits.
+                # Allow it to finish before unlinking the private directory.
+                /bin/sleep 0.1
                 /bin/rm -rf -- "$profile"
                 "#,
                 "livepage",

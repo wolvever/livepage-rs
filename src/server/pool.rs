@@ -150,17 +150,7 @@ struct Opening<'a>(Option<(&'a App, &'a Pool)>);
 impl Drop for Opening<'_> {
     fn drop(&mut self) {
         if let Some((app, pool)) = self.0 {
-            app.closed.send_replace(true);
-            // Allow the next origin to warm, without displacing another
-            // workspace's active inspection on a failed file request.
-            if pool
-                .sessions
-                .lock()
-                .is_ok_and(|sessions| sessions.active.is_empty())
-            {
-                #[cfg(unix)]
-                crate::inspector::rearm();
-            }
+            pool.close(app);
         }
     }
 }
@@ -254,6 +244,16 @@ impl Pool {
         Ok(Json(credentials))
     }
 
+    fn close(&self, app: &App) {
+        app.closed.send_replace(true);
+        #[cfg(unix)]
+        if crate::inspector::closed(&app.viewer)
+            && let Err(error) = self.reserve()
+        {
+            eprintln!("inspector reservation: {error}");
+        }
+    }
+
     // Mount one unclaimed template at its final origin. Hand it off exactly
     // once. Never hand a used DOM, storage or credentials to another editor.
     #[cfg(unix)]
@@ -262,10 +262,11 @@ impl Pool {
             return Ok(());
         }
         let mut next = self.next.lock().map_err(|_| anyhow!("pool unavailable"))?;
-        if next.is_some() {
-            return Ok(());
+        if let Some(spare) = next.as_ref() {
+            spare.app.prime();
+        } else {
+            *next = Some(self.anonymous()?);
         }
-        *next = Some(self.anonymous()?);
         Ok(())
     }
 
@@ -285,10 +286,6 @@ impl Pool {
             Some(Arc::clone(&self.payload)),
             None,
         )?;
-        #[cfg(unix)]
-        if crate::inspector::enabled() {
-            crate::inspector::rearm();
-        }
         self.serve(Arc::clone(&app), listener);
         Ok(Reservation { id, secret, app })
     }
@@ -336,13 +333,7 @@ async fn remove(
         };
         session
     };
-    app.closed.send_replace(true);
-    #[cfg(unix)]
-    if pool.sessions.lock().is_ok_and(|s| s.active.is_empty())
-        && let Err(error) = pool.reserve()
-    {
-        eprintln!("inspector reservation: {error}");
-    }
+    pool.close(&app);
     if app
         .latest
         .send_replace(None)
