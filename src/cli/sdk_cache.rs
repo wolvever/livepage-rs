@@ -19,6 +19,9 @@ impl Cache {
         let dir = crate::cache::directory(root).ok()?;
         let mut hash = blake3::Hasher::new();
         hash.update(&serde_json::to_vec(&(pin, target, out, crate::project::environment())).ok()?);
+        if target == "taro-h5" {
+            hash.update(b"taro-h5-tab-icons-v1");
+        }
         let dest = root.join(out);
         let mut stack = vec![root.to_owned()];
         let mut remaining = 64_u64 << 20;

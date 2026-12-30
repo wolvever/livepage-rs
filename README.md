@@ -129,6 +129,8 @@ Open `previewUrl` from `serve` or the workspace creation response. The same page
 
 The default component ZIP contains `index.html`, `app.js`, `vendor.js`, `style.css` and supported public assets. Extract it and open `index.html`, or serve the directory at the site root. Apps with client routes or network services may require an HTTP host. The download link targets one revision. A build or download pins the bytes for that revision. Links remain usable during the session after later edits. An invalid or incomplete draft cannot produce a release. A compile error keeps the last working page on screen.
 
+For a Vite release, deploy every file in the ZIP. Vite may emit large images, fonts and video separately. To check the release, unpack it in an empty directory and run `livepage preview --dist DIR`. The [Chrome export check](bench/sandbox/README.md#check-an-unpacked-release) tests the files at desktop and mobile sizes.
+
 ## Agents and browsers
 
 See [Claude Code and Codex setup](docs/agents.md#claude-code-and-codex). Run `livepage mcp` in a project with an active dev session. For a private service, set `LIVEPAGE_URL` to the workspace `url` and `LIVEPAGE_TOKEN` to `agentToken`. Keep these values on the control process. Use `sourceToken` and `mcp --source` only when the client needs remote `read` and `edit`. Those tools support exact replacements in existing files. Use your normal file tools to create files.

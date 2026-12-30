@@ -931,7 +931,8 @@ impl Project {
         preset: ViteConfig,
         intent: BuildIntent,
     ) -> Result<Arc<Release>> {
-        let assemble = |files| -> Result<Arc<Release>> {
+        let assemble = |mut files: Site| -> Result<Arc<Release>> {
+            crate::fonts::release(&mut files);
             let mut release = Release::site(&files)?;
             if let Some(frame) = self.frame.as_ref() {
                 release.add_assets(&frame.tasks)?;

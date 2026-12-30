@@ -1,5 +1,6 @@
 // SDK builds are explicit, local CLI operations on a completed checkout.
 // The web service never accepts a command line, script name or SDK path.
+mod taro;
 use super::*;
 
 pub(super) fn build(project: &Path, target: &str, out: &str) -> Result<Value> {
@@ -83,6 +84,7 @@ pub(super) fn build(project: &Path, target: &str, out: &str) -> Result<Value> {
             .with_context(|| format!("install the {target} SDK or define {script}"))?;
         ensure!(status.success(), "{target} build failed ({status})");
     }
+    let restore_icons = !hit && matches!(target, "taro" | "taro-h5");
     let mut artifacts = Vec::new();
     let mut pending = vec![dest.clone()];
     let mut count = 0;
@@ -98,7 +100,7 @@ pub(super) fn build(project: &Path, target: &str, out: &str) -> Result<Value> {
             if kind.is_dir() {
                 pending.push(item.path());
             } else if kind.is_file() {
-                if !hit && cache.is_some() {
+                if restore_icons || (!hit && cache.is_some()) {
                     artifacts.push(item.path());
                 }
                 count += 1;
@@ -106,6 +108,13 @@ pub(super) fn build(project: &Path, target: &str, out: &str) -> Result<Value> {
             } else {
                 bail!("unsupported artifact type")
             }
+        }
+    }
+    if restore_icons {
+        for path in taro::restore_icons(&dest, &artifacts)? {
+            bytes += fs::metadata(&path)?.len();
+            count += 1;
+            artifacts.push(path);
         }
     }
     ensure!(count > 0, "no artifacts for {target} in {out}");

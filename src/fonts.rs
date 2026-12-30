@@ -1,11 +1,17 @@
-// Only the first compiled preview may use fallback text while swap fonts load.
-// Keep the source, release, CSS URLs and the order of the cascade intact.
+// Allow fallback text while known swap styles load. Preserve cascade order,
+// skip protected pages and leave Vite's immutable hashed assets untouched.
 use crate::project::Site;
 use std::sync::Arc;
 
 const CATALOG: &str = r#"<link rel="stylesheet" id="fonts-code" crossorigin="anonymous" href="https://miaoda-font.cdn.bcebos.com/static/font_v1/fonts-code.css">"#;
-const STYLE: &str = r#"<link rel="stylesheet" crossorigin href="/site/"#;
-const SWAP: &str = r#"<link data-lp-font media="print" onload="this.onload=null;this.media='all'" onerror="this.onerror=null;this.media='all'" "#;
+const STYLE: &str = r#"<link rel="stylesheet" crossorigin href=""#;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Target {
+    Preview,
+    Release,
+}
+
+const SWAP: &str = r#"media="print" onload="this.onload=null;this.media='all'" onerror="this.onerror=null;this.media='all'" "#;
 
 fn google(url: &str) -> bool {
     url.starts_with("https://fonts.googleapis.com/css2?family=")
@@ -30,8 +36,43 @@ fn font_link(tag: &str) -> bool {
         && parts.next().is_none()
 }
 
-pub(super) fn preview(site: &Site) -> Site {
+pub(crate) fn preview(site: &Site) -> Site {
+    transform(site, Target::Preview)
+}
+
+pub(crate) fn release(site: &mut Site) {
+    site.extend(transform(site, Target::Release));
+}
+
+fn link(out: &mut String, original: &str, target: Target) {
+    if target == Target::Release {
+        out.push_str("<noscript>");
+        out.push_str(original);
+        out.push_str("</noscript>");
+        out.push_str("<link ");
+    } else {
+        out.push_str("<link data-lp-font ");
+    }
+    out.push_str(SWAP);
+    out.push_str(&original["<link ".len()..]);
+}
+
+fn import(css: &str) -> Option<(&str, &str)> {
+    css.strip_prefix("@import url('")
+        .and_then(|s| s.split_once("');"))
+        .or_else(|| {
+            css.strip_prefix("@import \"")
+                .and_then(|s| s.split_once("\";"))
+        })
+}
+
+fn transform(site: &Site, target: Target) -> Site {
     let mut changed = Site::new();
+    let base = if target == Target::Release {
+        "./"
+    } else {
+        "/site/"
+    };
     let Some(html) = site.get("index.html").filter(|h| h.len() <= 65536) else {
         return changed;
     };
@@ -76,15 +117,16 @@ pub(super) fn preview(site: &Site) -> Site {
         let tag = &head[pos..head.len() - rest.len()];
         if font_link(tag) {
             output.push_str(&head[start..pos]);
-            output.push_str(SWAP);
-            start = pos + "<link ".len();
-        } else if let Some(name) = tag.strip_prefix(STYLE).and_then(|s| s.strip_suffix("\">"))
+            link(&mut output, tag, target);
+            start = pos + tag.len();
+        } else if let Some(name) = tag
+            .strip_prefix(STYLE)
+            .and_then(|s| s.strip_prefix(base))
+            .and_then(|s| s.strip_suffix("\">"))
             && name.starts_with("assets/")
             && name.ends_with(".css")
             && let Some(css) = site.get(name)
-            && let Some((url, rules)) = css
-                .strip_prefix("@import url('")
-                .and_then(|s| s.split_once("');"))
+            && let Some((url, rules)) = import(css)
             && google(url)
             && !rules.split('@').skip(1).any(|s| {
                 s.get(..6)
@@ -93,12 +135,29 @@ pub(super) fn preview(site: &Site) -> Site {
         {
             // A sole leading import has the same priority as a preceding link.
             output.push_str(&head[start..pos]);
-            output.push_str(SWAP);
-            output.push_str("rel=\"stylesheet\" href=\"");
-            output.push_str(&url.replace('&', "&amp;"));
-            output.push_str("\">");
-            start = pos;
-            changed.insert(name.to_owned(), Arc::new(rules.to_owned()));
+            let font = format!(
+                r#"<link rel="stylesheet" href="{}">"#,
+                url.replace('&', "&amp;")
+            );
+            link(&mut output, &font, target);
+            if target == Target::Release {
+                // Keep any other reference to the old URL working. The sibling
+                // has its own content hash and the same relative asset base.
+                let Some((dir, _)) = name.rsplit_once('/') else {
+                    return Site::new();
+                };
+                let digest = blake3::hash(rules.as_bytes()).to_hex();
+                let sibling = format!("{dir}/lp-{}.css", &digest[..20]);
+                if !livepage_rs::valid_path(&sibling) || site.contains_key(&sibling) {
+                    return Site::new();
+                }
+                output.push_str(&tag.replace(name, &sibling));
+                start = pos + tag.len();
+                changed.insert(sibling, Arc::new(rules.to_owned()));
+            } else {
+                start = pos;
+                changed.insert(name.to_owned(), Arc::new(rules.to_owned()));
+            }
         }
     }
     if !output.is_empty() {
@@ -140,6 +199,23 @@ mod tests {
         );
         assert_eq!(&**site["assets/main.css"], &css);
         assert!(!site["index.html"].contains("data-lp-font"));
+    }
+
+    #[test]
+    fn release_keeps_immutable_css_and_works_without_scripts() {
+        let sheet = SHEET.replace("/site/", "./");
+        let css = format!(r#"@import "{GOOGLE}";body{{color:blue}}"#);
+        let mut site = page(&format!("{CATALOG}{sheet}"), &css);
+        release(&mut site);
+        let html = &site["index.html"];
+        assert_eq!(html.matches("<noscript>").count(), 2);
+        assert!(!html.contains("data-lp-font"));
+        assert!(html.contains("./assets/lp-"));
+        assert_eq!(&*site["assets/main.css"], &css);
+        assert!(site.values().any(|s| s.as_str() == "body{color:blue}"));
+        let once = site.clone();
+        release(&mut site);
+        assert_eq!(site, once);
     }
 
     #[test]

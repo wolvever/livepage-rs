@@ -6,7 +6,7 @@ pub mod dev;
 mod downloads;
 mod edit;
 mod files;
-mod fonts;
+use crate::fonts;
 mod pages;
 mod pool;
 use downloads::{asset, download, review, site_file};

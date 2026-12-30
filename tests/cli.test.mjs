@@ -118,6 +118,31 @@ test('preview can serve a Vite dist without starting a project or exposing sourc
   assert.equal((await fetch(url+'app.js',{headers})).status,304);
   await writeFile(join(out,'app.js'),'console.log(22)');
   assert.equal(await (await fetch(url+'app.js',{headers})).text(),'console.log(22)');
+  const video=Buffer.alloc(300000,0x78);
+  video.write('end!',video.length-4);
+  await writeFile(join(out,'video.mp4'),video);
+  const getVideo=(range,extra={})=>fetch(url+'video.mp4',{headers:{range,...extra}});
+  const part=await getVideo('bytes=100-109');
+  assert.equal(part.status,206);
+  assert.equal(part.headers.get('content-type'),'video/mp4');
+  assert.equal(part.headers.get('content-range'),'bytes 100-109/300000');
+  assert.equal(part.headers.get('content-length'),'10');
+  assert.equal(part.headers.get('accept-ranges'),'bytes');
+  assert.equal(await part.text(),'xxxxxxxxxx');
+  assert.equal(await (await getVideo('bytes=-4')).text(),'end!');
+  assert.equal(await (await getVideo('bytes=299996-')).text(),'end!');
+  assert.equal(await (await getVideo('bytes=299996-400000')).text(),'end!');
+  const invalid=await getVideo('bytes=300000-');
+  assert.equal(invalid.status,416);
+  assert.equal(invalid.headers.get('content-range'),'bytes */300000');
+  const etag=part.headers.get('etag');
+  assert.equal((await getVideo('bytes=100-109',{'if-none-match':etag})).status,304);
+  const full=await getVideo('bytes=100-109',{'if-range':etag});
+  assert.equal(full.status,200);
+  assert.deepEqual(Buffer.from(await full.arrayBuffer()),video);
+  const head=await fetch(url+'video.mp4',{method:'HEAD'});
+  assert.equal(head.headers.get('content-length'),String(video.length));
+  assert.equal(await head.text(),'');
   assert.equal((await fetch(url+'leak.txt')).status,404);
   assert.equal((await fetch(url+'missing.js')).status,404);
   assert.equal((await fetch(url+'dashboard',{headers:{accept:'text/html'}})).status,200);
@@ -252,6 +277,31 @@ test('platform builds use installed tools or explicit project scripts and requir
   }
   assert.match(fail(app,'build','--target','ios','--outDir','ios'),/no artifacts/);
   assert.match(fail(app,'build','--target','other'),/unknown build target/);
+});
+
+test('Taro H5 preserves tab icon URLs using emitted images only',async t=>{
+  const {app}=await setup(t);
+  await mkdir(join(app,'node_modules/.bin'),{recursive:true});
+  await writeFile(join(app,'package.json'),'{}');
+  await writeFile(join(app,'node_modules/.bin/taro'),`#!/bin/sh
+    set -e
+    mkdir -p dist/js dist/static/images dist/assets/tabs
+    echo '<main>Tabs</main>' >dist/index.html
+    echo 'const tab = [{iconPath:"./assets/tabs/home.png",selectedIconPath:"/assets/tabs/active.png"},
+      {"iconPath":"assets/tabs/kept.png"}, {iconPath:"assets/../../escape.png"},
+      {iconPath:"assets/tabs/missing.png"}]' >dist/js/app.abc.js
+    for n in home active kept escape extra; do echo "$n" >"dist/static/images/$n.png"; done
+    echo custom >dist/assets/tabs/kept.png
+  `,{mode:0o755});
+  const result=raw(app,'build','--target','taro-h5');
+  assert.equal((await readFile(join(app,'dist/assets/tabs/home.png'),'utf8')).trim(),'home');
+  assert.equal((await readFile(join(app,'dist/assets/tabs/active.png'),'utf8')).trim(),'active');
+  assert.equal((await readFile(join(app,'dist/assets/tabs/kept.png'),'utf8')).trim(),'custom');
+  for(const path of ['escape.png','dist/escape.png','dist/assets/tabs/missing.png','dist/assets/tabs/extra.png'])
+    await assert.rejects(stat(join(app,path)),{code:'ENOENT'});
+  assert.equal(result.files,10);
+  raw(app,'build','--dist','dist','--zip','tabs.zip');
+  assert.equal(execFileSync('unzip',['-p',join(app,'tabs.zip'),'assets/tabs/home.png'],{encoding:'utf8'}).trim(),'home');
 });
 
 test('starting a direct Vue write does not compile the empty create event',async t=>{
@@ -684,4 +734,39 @@ test('native build keeps import.meta.env.BASE_URL local to each export',async t=
     const js=execFileSync('unzip',['-p',join(app,'release.zip'),'assets/app-*.js'],{encoding:'utf8'});
     assert.equal(js.includes('"BASE_URL":'+JSON.stringify(base)),true,base);
   }
+});
+
+test('the export check catches broken local images even when the page has visible text',async t=>{
+  const {app}=await setup(t);
+  await writeFile(join(app,'index.html'),'<main>My photo</main><img src="/missing.png">');
+  const chrome=process.env.CHROME||(process.platform==='darwin'?'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome':'google-chrome');
+  const probe=spawnSync(process.execPath,['bench/sandbox/export.mjs',bin,app,'My photo'],
+    {encoding:'utf8',timeout:30000,env:{...process.env,CHROME:chrome}});
+  assert.equal(probe.status,1,probe.stderr);
+  const report=JSON.parse(probe.stdout);
+  assert.equal(report.ok,false);
+  assert(report.desktop&&report.mobile&&report.desktopPng&&report.mobilePng);
+  assert.equal(report.localFailures,1);
+  assert.equal(report.brokenImages,2);
+  assert(!probe.stdout.includes('My photo'));
+});
+
+test('export checks require the app to respond to the supplied action',async t=>{
+  const {app}=await setup(t);
+  await writeFile(join(app,'index.html'),`<button onclick="this.textContent='Opened'">Open</button>`);
+  const chrome=process.env.CHROME||(process.platform==='darwin'?'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome':'google-chrome');
+  const proof=`
+    import {inspectExport} from './bench/sandbox/export.mjs';
+    const {result}=await inspectExport(process.argv[1],process.argv[2],'Open',async({cdp,evaluate})=>{
+      for(const type of ['mousePressed','mouseReleased'])
+        await cdp('Input.dispatchMouseEvent',{type,x:16,y:16,button:'left',clickCount:1});
+      return await evaluate('document.querySelector("button").textContent')==='Opened';
+    });
+    console.log(JSON.stringify(result));
+  `;
+  const report=JSON.parse(execFileSync(process.execPath,['--input-type=module','-e',proof,bin,app],
+    {encoding:'utf8',timeout:30000,env:{...process.env,CHROME:chrome}}));
+  assert(report.ok&&report.action.passed);
+  assert(report.firstMs>=report.chromeMs&&report.firstMs>=report.serverMs);
+  assert(report.navigationMs<=report.firstMs);
 });
