@@ -34,6 +34,34 @@ struct Reservations {
     previous_close: Option<std::time::Instant>,
 }
 
+#[cfg(unix)]
+impl Reservations {
+    fn spare_count(&mut self, closed_at: Option<std::time::Instant>) -> usize {
+        let Some(at) = closed_at else { return 0 };
+        match self
+            .previous_close
+            .replace(at)
+            .map(|last| at.saturating_duration_since(last))
+        {
+            Some(gap) if gap < Duration::from_millis(600) => 2,
+            Some(gap) if gap >= Duration::from_secs(1) => 0,
+            _ => 1,
+        }
+    }
+}
+
+#[cfg(all(unix, test))]
+#[test]
+fn speculate_only_after_a_workspace_is_replaced() {
+    let mut next = Reservations::default();
+    let now = std::time::Instant::now();
+    assert_eq!(next.spare_count(None), 0);
+    assert_eq!(next.spare_count(Some(now)), 1);
+    assert_eq!(next.spare_count(Some(now + Duration::from_millis(100))), 2);
+    assert_eq!(next.spare_count(Some(now + Duration::from_secs(1))), 1);
+    assert_eq!(next.spare_count(Some(now + Duration::from_secs(2))), 0);
+}
+
 struct Pool {
     next: Mutex<Reservations>,
     db: Database,
@@ -358,8 +386,8 @@ impl Pool {
     }
 
     // A cached Vite pool can overlap the next render with real inspections.
-    // Retain one successor at launch. Prepare two only for a rapid sequence
-    // of replacements, and none when requests are already a second apart.
+    // A batch of URLs alone does not predict a second browser visit.
+    // Start lookahead on the first replacement and adapt to the close rate.
     #[cfg(unix)]
     fn reserve(&self, closed_at: Option<std::time::Instant>) -> Result<()> {
         if !crate::inspector::enabled() || crate::limits::pressure() {
@@ -377,12 +405,7 @@ impl Pool {
             && self.payload.initial.dev_port.is_none()
             && crate::limits::workspaces() > 1
         {
-            let last = closed_at.and_then(|at| next.previous_close.replace(at));
-            count = match last.map(|t| t.elapsed()) {
-                Some(gap) if gap < Duration::from_millis(600) => 2,
-                Some(gap) if gap >= Duration::from_secs(1) => 0,
-                _ => 1,
-            };
+            count = next.spare_count(closed_at);
         }
         while next.standby.len() < count && crate::inspector::can_stage(next.standby.len() + 2) {
             let Ok(member) = self.anonymous() else { break };

@@ -239,3 +239,61 @@ Treat timing columns from fewer than 20 samples as individual observations.
 For the [separate warm Chrome check](scale-chrome.jsonl), use `SAMPLES=100`
 with size `1000`, keep the `inspect` and `visibleSave` rows from each binary, then
 run `node bench/sandbox/scale-report.mjs bench/sandbox/scale-chrome.jsonl`.
+
+### Chrome warmup and private projects
+
+Use the [Linux admission procedure](#linux-admission-and-first-browser-check)
+and the same 6,681,682-byte Field Notes cache for both builds. In
+[warmup.jsonl](warmup.jsonl), `before` is `ef032e8` and `live` is the
+revised build. Use `BATCH=1 LIVEPAGE_BROWSER=auto`. Set the open file
+limit to 8192. Start a new process and store for each launch.
+
+| Scenario | Runs per build | Settings |
+| --- | ---: | --- |
+| `cold` | 2 × 20 launches | `SAMPLES=0` |
+| `prep` | 2 × 10 launches | `SAMPLES=0 PREWARM_MS=1000` |
+| `burst` | 2 × 100 cycles | `SAMPLES=100 GAP_MS=0` |
+| `pause` | 2 × 20 cycles | `SAMPLES=20 GAP_MS=1000` |
+| `follow` | 4 × 10 cycles | `SAMPLES=10 GAP_MS=1000` |
+
+Pair `startup` and `initial` by version, scenario, round and sample number.
+Add their times before computing percentiles. For the prewarmed request
+only, subtract `requestAtMs` from that sum. For cycles, exclude `n=0`,
+sum each cycle's CPU across all five phases and combine `pause` with
+`follow`. Each cycle replaces one workspace while 999 remain open.
+Use `inspect.times` for single reads. The crop uses a separate request.
+
+The `profile` rows cover ten additional launches per version with
+`LIVEPAGE_PROFILE=1`. Add `chrome-standby` and the first `chrome-inspect`
+per observation. `navigation` rows are separate direct CDP checks using
+`sandbox-browser.mjs` at 1280 × 720 and the private sandbox page. Measure
+from the iframe time origin through the return of `livepageCheck(null)`.
+`resources` rows use the same method on six projects. The external entries
+contain only initiator type, duration and response end in milliseconds.
+
+[Project samples](real-apps.jsonl) use the project family and position
+in the private input list. Keep the inputs, environment and browser data
+outside the repository. Install with pnpm and skip install scripts.
+Use the frozen lockfile first. On this dataset 21 installations required
+lockfile updates in disposable checkouts. Supply the matching esbuild
+binary for Expo. Export with `expo export --platform web` or
+`taro build --type h5`. Start `livepage preview --dist dist --json`, open
+the URL in fresh Chrome and check for nonempty visible body text and
+positive dimensions. Capture a viewport PNG through CDP.
+
+For Vite, pass the project's public Supabase URL and anonymous client
+key to both cache creation and serving when present. Run
+`livepage cache . --vite --refresh`, then `livepage serve . --pool --cache FILE.lp` with
+a private store. Use the same cache for both versions where supported.
+Verify 1,000 unique URLs, check the first workspace's visible body text
+and bounds through the sandbox inspection API, then request a PNG without
+a selector. Stop retrying after 4.2 seconds. An outstanding browser call
+can finish later. The timers exclude installation and cache creation.
+
+After the screenshot, wait 650 ms and read the page again. Pick a unique
+literal in JSX or TSX that appears on the page, preferring headings.
+Save the updated file with an appended marker. Require the saved revision
+and the visible marker on that revision, with a 2,400 ms expectation wait.
+Skip edits without a candidate or after a failed capture. A text match
+in source can refer to another instance, so report unverified saves
+separately. Never include app text, source paths or screenshots in samples.

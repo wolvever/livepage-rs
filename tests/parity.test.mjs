@@ -284,3 +284,23 @@ test('preview and release select native or project Vite for each feature',async 
     });
   }
 });
+
+test('public inside src is an editable module folder, distinct from root public assets',async t=>{
+  const path='src/pages/public/Title.ts';
+  const {w,open}=await fixture(t,{
+    [entry]:app('import label from "./pages/public/Title";'),
+    [path]:'export default "Visible";'
+  });
+  const sibling=await open();
+  const page=await viewer(t);
+  async function title(session,mode){
+    const b=await rpc(session,'build',{mode});
+    await page.goto(b.reviewUrl);
+    return page.locator('h1').innerText({timeout:4000});
+  }
+  assert.equal(await title(w,'vite'),'Visible');
+  const edit=await rpc(w,'editor/draft',{base:0,changes:{[path]:'export default "Updated";'}});
+  assert.equal(edit.savedRevision,1,edit.error);
+  assert.equal(await title(w,'client'),'Updated');
+  assert.equal(await title(sibling,'vite'),'Visible');
+});

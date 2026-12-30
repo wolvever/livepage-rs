@@ -213,9 +213,7 @@ fn load_import(root: &Path, graph: &mut Graph, name: &str) -> Result<bool> {
     if (!valid_name(name) && !(media.is_some() && livepage_rs::valid_path(name)))
         || name.ends_with(".d.ts")
         || graph.entry.starts_with("src/") && !name.starts_with("src/")
-        || name
-            .split('/')
-            .any(|p| matches!(p, "node_modules" | "target" | "dist" | "public"))
+        || !crate::inputs::source_tree(name)
     {
         return Ok(false);
     }
@@ -271,10 +269,8 @@ fn load(
         }
         if kind.is_dir()
             && !index.is_output(root, &path)
-            && !matches!(
-                file_name.to_str(),
-                Some("node_modules" | "target" | "dist" | "public")
-            )
+            && name != "public"
+            && file_name.to_str().is_some_and(crate::inputs::source_dir)
         {
             load(root, &path, files, size, index)?;
         } else if kind.is_file()

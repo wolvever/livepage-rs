@@ -70,7 +70,8 @@ pub fn load(root: &Path, entry: &str, index: &mut crate::volume::Checkout) -> Re
                 continue;
             };
             if name.starts_with('.')
-                || matches!(name, "target" | "dist" | "node_modules" | "public")
+                || dir == root && name == "public"
+                || !crate::inputs::source_dir(name)
             {
                 continue;
             }

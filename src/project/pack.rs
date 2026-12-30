@@ -201,14 +201,55 @@ impl<'a> Index<'a> {
         })
     }
 
-    fn into_pack(self, page: Site) -> Result<Pack> {
-        let mut pack = assemble(self.context.to_owned(), page, decode_block(self.files)?)?;
+    fn preview(self) -> Result<Pack> {
+        // Media-heavy checkouts can be larger than the entire page. Decode
+        // them alongside the preview, sharing the existing worker budget.
+        let workers = decode_workers();
+        let (page, files) = if workers > 1 && self.files.len() >= 512 * 1024 {
+            std::thread::scope(|scope| -> Result<_> {
+                let job = std::thread::Builder::new()
+                    .spawn_scoped(scope, || decode_block::<Checkout>(self.files))?;
+                let page = decode_chunks(&self.page, workers - 1)?;
+                Ok((
+                    page,
+                    job.join()
+                        .map_err(|_| anyhow::anyhow!("cache decode failed"))??,
+                ))
+            })?
+        } else {
+            (
+                decode_chunks(&self.page, workers)?,
+                decode_block(self.files)?,
+            )
+        };
+        self.into_pack(page, files)
+    }
+
+    fn checkout(self) -> Result<Pack> {
+        let files = decode_block(self.files)?;
+        self.into_pack(Site::new(), files)
+    }
+
+    fn into_pack(self, page: Site, files: Checkout) -> Result<Pack> {
+        let mut pack = assemble(self.context.to_owned(), page, files)?;
         pack.production = self.production();
         Ok(pack)
     }
 }
 
+fn decode_workers() -> usize {
+    if crate::limits::pressure() {
+        1
+    } else {
+        crate::limits::workers()
+    }
+}
+
 fn decode_site(blocks: &[&[u8]]) -> Result<Site> {
+    decode_chunks(blocks, decode_workers())
+}
+
+fn decode_chunks(blocks: &[&[u8]], threads: usize) -> Result<Site> {
     if blocks.len() == 1 {
         return decode_block(blocks[0]);
     }
@@ -217,11 +258,6 @@ fn decode_site(blocks: &[&[u8]]) -> Result<Site> {
         .map(|block| lz4_flex::block::uncompressed_size(block))
         .collect::<Result<Vec<_>, _>>()?;
     let mut data = vec![0; chunks.iter().map(|(len, _)| len).sum()];
-    let threads = if crate::limits::pressure() {
-        1
-    } else {
-        crate::limits::workers()
-    };
     // Decode into disjoint slices. One group runs on the caller.
     std::thread::scope(|scope| -> Result<()> {
         let mut dest = data.as_mut_slice();
@@ -283,9 +319,7 @@ fn decode_block<T: serde::de::DeserializeOwned>(block: &[u8]) -> Result<T> {
 
 fn parse(bytes: &[u8]) -> Result<Pack> {
     if bytes.starts_with(INDEXED) || bytes.starts_with(BUILT) {
-        let index = Index::read(bytes)?;
-        let page = decode_site(&index.page)?;
-        return index.into_pack(page);
+        return Index::read(bytes)?.preview();
     }
     if let Some(block) = bytes.strip_prefix(b"LP2\0") {
         return decode_block(block);
@@ -751,7 +785,7 @@ impl Project {
     pub fn unpack_build(root: PathBuf, path: &str) -> Result<Self> {
         let (expected, bytes) = load(path)?;
         let pack = if bytes.starts_with(INDEXED) || bytes.starts_with(BUILT) {
-            Index::read(&bytes)?.into_pack(Site::new())?
+            Index::read(&bytes)?.checkout()?
         } else {
             parse(&bytes)?
         };
@@ -850,6 +884,31 @@ mod tests {
     }
 
     #[test]
+    fn large_checkout_decodes_with_the_preview() -> Result<()> {
+        use std::fmt::Write;
+        let mut data = String::new();
+        for i in 0..200_000 {
+            writeln!(&mut data, "{i}")?;
+        }
+        let pack = Pack {
+            context: "test".into(),
+            entry: "app.ts".into(),
+            sources: Site::from([("app.ts".into(), Arc::new(data))]),
+            page: Site::from([("index.html".into(), Arc::new("Hello".into()))]),
+            inputs: Arc::default(),
+            assets: Arc::default(),
+            objects: Default::default(),
+            production: None,
+        };
+        let encoded = encode_pack(&pack)?;
+        assert!(Index::read(&encoded)?.files.len() >= 512 * 1024);
+        let decoded = parse(&encoded)?;
+        assert_eq!(decoded.sources, pack.sources);
+        assert_eq!(decoded.page, pack.page);
+        Ok(())
+    }
+
+    #[test]
     fn cache_codec() -> Result<()> {
         let legacy = br#"{"context":"env","entry":"app.ts","sources":{"app.ts":"const x = 42"},"inputs":{},"assets":{},"page":{"index.html":"Hello"}}"#;
         let old = parse(legacy)?;
@@ -894,6 +953,9 @@ mod tests {
         let index = Index::read(&large)?;
         assert_eq!(index.page.len(), 3);
         assert_eq!(decode_site(&index.page)?, aliases.page);
+        assert_eq!(decode_chunks(&index.page, 1)?, aliases.page);
+        assert_eq!(decode_chunks(&index.page, 2)?, aliases.page);
+        assert!(Index::read(&large)?.checkout()?.page.is_empty());
         let too_big =
             postcard::to_stdvec(&("x", vec![u32::MAX.to_le_bytes().to_vec()], index.files))?;
         assert!(Index::read(&[INDEXED, &too_big].concat()).is_err());

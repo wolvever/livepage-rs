@@ -396,8 +396,37 @@ impl std::fmt::Display for InvalidCrop {
 impl std::error::Error for InvalidCrop {}
 
 enum WaitFor {
-    Response,
+    Replies(u64),
     Document,
+}
+
+impl WaitFor {
+    // The three target setup replies may arrive out of order. Consume
+    // each id once, without losing network events between replies.
+    fn replied(&mut self, last: u64, id: u64) -> bool {
+        let Self::Replies(mask) = self else {
+            return false;
+        };
+        let Some(offset) = last.checked_sub(id).filter(|&i| i < 64) else {
+            return false;
+        };
+        let bit = 1 << offset;
+        let pending = *mask & bit != 0;
+        *mask &= !bit;
+        pending
+    }
+}
+
+#[test]
+fn setup_waits_for_each_reply() {
+    let mut wait = WaitFor::Replies(0b111);
+    assert!(wait.replied(105, 105));
+    assert!(!wait.replied(105, 105));
+    assert!(!wait.replied(105, 102));
+    assert!(wait.replied(105, 103));
+    assert!(!matches!(wait, WaitFor::Replies(0)));
+    assert!(wait.replied(105, 104));
+    assert!(matches!(wait, WaitFor::Replies(0)));
 }
 
 struct Tab {
@@ -558,12 +587,13 @@ impl Tab {
         Ok(())
     }
 
+    fn metrics(size: [u32; 2]) -> Value {
+        json!({"width":size[0],"height":size[1],"deviceScaleFactor":1,"mobile":false})
+    }
+
     fn resize(&mut self, size: [u32; 2]) -> Result<()> {
         if self.active.viewport != size {
-            self.call(
-                "Emulation.setDeviceMetricsOverride",
-                json!({"width":size[0],"height":size[1],"deviceScaleFactor":1,"mobile":false}),
-            )?;
+            self.call("Emulation.setDeviceMetricsOverride", Self::metrics(size))?;
             self.active.viewport = size;
         }
         Ok(())
@@ -584,30 +614,41 @@ impl Tab {
             json!({"targetId":target["targetId"],"flatten":true}),
         )?["sessionId"]
             .take();
-        self.active.viewport = [0; 2];
-        self.resize(size)?;
-        self.call(
-            "Network.enable",
-            json!({"maxTotalBufferSize":0,"maxResourceBufferSize":0}),
-        )?;
-        self.call("Page.enable", json!({}))?;
+        // These independent commands must all succeed before navigation.
+        self.commands([
+            ("Emulation.setDeviceMetricsOverride", Self::metrics(size)),
+            (
+                "Network.enable",
+                json!({"maxTotalBufferSize":0,"maxResourceBufferSize":0}),
+            ),
+            ("Page.enable", json!({})),
+        ])?;
+        self.active.viewport = size;
         self.active.errors.clear();
         Ok(())
     }
 
     fn call(&mut self, method: &str, params: Value) -> Result<Value> {
-        self.seq += 1;
-        let mut cmd = json!({"id":self.seq,"method":method,"params":params});
-        if !self.active.session.is_null() {
-            cmd["sessionId"] = self.active.session.clone()
-        }
-        let mut line = serde_json::to_vec(&cmd)?;
-        line.push(0);
-        self.pipe.get_mut().write_all(&line)?;
-        self.read(WaitFor::Response)
+        self.commands([(method, params)])
     }
 
-    fn read(&mut self, until: WaitFor) -> Result<Value> {
+    fn commands<const N: usize>(&mut self, commands: [(&str, Value); N]) -> Result<Value> {
+        const { assert!(N > 0 && N < 64) }
+        let mut buf = Vec::with_capacity(160 * N);
+        for (method, params) in commands {
+            self.seq += 1;
+            let mut cmd = json!({"id":self.seq,"method":method,"params":params});
+            if !self.active.session.is_null() {
+                cmd["sessionId"] = self.active.session.clone()
+            }
+            serde_json::to_writer(&mut buf, &cmd)?;
+            buf.push(0);
+        }
+        self.pipe.get_mut().write_all(&buf)?;
+        self.read(WaitFor::Replies((1 << N) - 1))
+    }
+
+    fn read(&mut self, mut until: WaitFor) -> Result<Value> {
         let start = Instant::now();
         let mut data = Vec::new();
         loop {
@@ -622,13 +663,19 @@ impl Tab {
                 "browser closed or response too large"
             );
             let mut msg: Value = serde_json::from_slice(&data)?;
-            if matches!(until, WaitFor::Response) && msg["id"] == self.seq {
+            if msg["id"]
+                .as_u64()
+                .is_some_and(|id| until.replied(self.seq, id))
+            {
                 ensure!(
                     msg.get("error").is_none(),
                     "browser: {}",
                     msg["error"]["message"]
                 );
-                return Ok(msg["result"].take());
+                if matches!(until, WaitFor::Replies(0)) {
+                    return Ok(msg["result"].take());
+                }
+                continue;
             }
             let target = if msg["sessionId"] == self.active.session {
                 if matches!(until, WaitFor::Document)
