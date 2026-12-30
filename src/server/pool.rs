@@ -525,9 +525,15 @@ pub fn pool(template: Project, start: Start) -> Result<()> {
     // Never issue immutable links for rewritten CSS under the original key.
     let index = template
         .cache_digest
-        .filter(|_| overrides.is_empty())
+        .filter(|_| overrides.keys().all(|k| k == "index.html"))
         .as_ref()
-        .and_then(|digest| downloads::version_modules(frame.site.as_deref()?, digest));
+        .and_then(|digest| {
+            let site = frame.site.as_deref()?;
+            let html = overrides
+                .get("index.html")
+                .or_else(|| site.get("index.html"))?;
+            downloads::version_modules(site, digest, html)
+        });
     let digest = index.as_ref().and(template.cache_digest.as_ref());
     if let Some(html) = index {
         overrides.insert("index.html".into(), html);

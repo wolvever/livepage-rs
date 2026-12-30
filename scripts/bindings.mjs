@@ -197,7 +197,7 @@ function factories(tree,src,name){
 
 // Keep static imports in the original Vite graph. Only an unexported
 // bootstrap can be replaced without invalidating its importers.
-function entryBoundary(body,src,name,changes,used){
+function entryBoundary(body,src,name,changes,used,namespace){
   const first=body.find(n=>n.type!=='ImportDeclaration');
   if(!first||!body.some(n=>n.type==='ImportDeclaration'&&n.source.value==='react-dom/client')||
       body.some(n=>n.type.startsWith('Export')||n.type==='ImportDeclaration'&&n.start>first.start)||
@@ -213,7 +213,18 @@ function entryBoundary(body,src,name,changes,used){
     let ns;
     for(const spec of n.specifiers){
       if(spec.importKind==='type'||!used.has(spec.local.name))continue;
-      if(spec.type==='ImportNamespaceSpecifier'){ns=spec.local.name;continue}
+      if(spec.type==='ImportNamespaceSpecifier'){
+        const members=namespace?.name===name&&Object.hasOwn(namespace.members,id)&&namespace.members[id];
+        if(!members)ns=spec.local.name;
+        else for(const [member,access] of Object.entries(members)){
+          const key=JSON.stringify(member),ref=spec.local.name+'['+key+']';
+          // Let Vite handle the original receiver. A getter returning the
+          // function alone would call it on the smaller object instead.
+          fields.push(access==='Call'?'['+key+'](){return '+ref+'(...arguments)}':
+            'get ['+key+'](){return '+ref+'}');
+        }
+        continue;
+      }
       const prop=spec.imported?.name??spec.imported?.value??'default';
       // SWC reads properties on each use. Preserve mutable ESM exports.
       fields.push('get ['+JSON.stringify(prop)+'](){return '+spec.local.name+'}');
@@ -260,7 +271,7 @@ function boundary(body,src,name,changes,used){
     'export default __LpComponent("'+key+'",'+local+',()=>({'+refs.join(',')+'}));'});
 }
 
-export function bindings(root,files,project,automatic=true){
+export function bindings(root,files,project,automatic=true,namespace){
   const imports=automatic?catalog(root,files):null;
   function supported(name,min){
     try{return parseInt(project(name+'/package.json').version)>=min}catch{return false}
@@ -300,7 +311,7 @@ export function bindings(root,files,project,automatic=true){
         const used=new Set();
         reactLeaves(parsed,add,used);
         if(!src.includes('__LpComponent'))boundary(parsed.program.body,src,name,changes,used);
-        if(imports&&files['index.html']?.includes(name))entryBoundary(parsed.program.body,src,name,changes,used);
+        if(imports&&files['index.html']?.includes(name))entryBoundary(parsed.program.body,src,name,changes,used,namespace);
         if(changes.length)src+="\nimport {LiveText as __LpText} from 'livepage:react';";
       }
     }catch{return}

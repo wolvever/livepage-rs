@@ -3,6 +3,7 @@
 pub mod binding;
 pub mod component;
 mod factories;
+pub(crate) mod namespace;
 pub(crate) mod rewrite;
 use crate::project::{Project, Site};
 use crate::volume as fs;

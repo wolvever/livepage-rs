@@ -16,14 +16,20 @@ pub const FILES: [&str; 6] = [
     ".env.production.local",
 ];
 
+#[derive(Clone, Copy)]
+pub enum Client {
+    Vite,
+    Taro,
+}
+
 pub fn capture(files: &mut Site, path: &Path, name: &str) -> Result<()> {
-    if let Some(public) = read(path, name)? {
+    if let Some(public) = read(path, name, Client::Vite)? {
         files.insert(name.to_owned(), public.into());
     }
     Ok(())
 }
 
-pub fn read(path: &Path, name: &str) -> Result<Option<String>> {
+pub fn read(path: &Path, name: &str, client: Client) -> Result<Option<String>> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_file() => meta,
         Ok(_) => return Ok(None),
@@ -33,7 +39,7 @@ pub fn read(path: &Path, name: &str) -> Result<Option<String>> {
     ensure!(meta.len() <= 1 << 20, "{name} exceeds 1 MiB");
     let text = fs::read_to_string(path)?;
     let mut public = String::new();
-    assignments(&text, |key, raw| {
+    assignments(&text, client, |key, raw| {
         public.push_str(key);
         public.push('=');
         public.push_str(raw);
@@ -44,7 +50,7 @@ pub fn read(path: &Path, name: &str) -> Result<Option<String>> {
 
 // Consume entire quoted assignments, including multiline private values.
 // Preserve the quotes for Vite's own loader. Strip comments before caching.
-fn assignments(mut input: &str, mut emit: impl FnMut(&str, &str)) {
+fn assignments(mut input: &str, client: Client, mut emit: impl FnMut(&str, &str)) {
     input = input.trim_start_matches('\u{feff}');
     while !input.is_empty() {
         let current = input;
@@ -82,7 +88,9 @@ fn assignments(mut input: &str, mut emit: impl FnMut(&str, &str)) {
                 .map_or(raw, |(value, _)| value)
                 .trim_end()
         };
-        if key.starts_with("VITE_") {
+        if key.starts_with("VITE_")
+            || (matches!(client, Client::Taro) && key.starts_with("TARO_APP_"))
+        {
             emit(key, value);
         }
     }
@@ -97,7 +105,7 @@ pub fn values(files: &Site, mode: &ClientMode<'_>) -> BTreeMap<String, String> {
     };
     for &file in FILES[..2].iter().chain(mode) {
         if let Some(text) = files.get(file) {
-            assignments(text, |key, raw| {
+            assignments(text, Client::Vite, |key, raw| {
                 let value = match raw.as_bytes().first() {
                     Some(b'"') => raw[1..raw.len() - 1]
                         .replace("\\n", "\n")

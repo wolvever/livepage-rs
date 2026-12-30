@@ -377,16 +377,32 @@ pub(crate) fn detect(mut exists: impl FnMut(&str) -> bool) -> Option<String> {
 // An explicit HTML entry always retains document and project-config semantics.
 fn disk_entry(root: &Path, index: &mut Checkout) -> Option<String> {
     let entry = detect(|name| fs::is_file(root.join(name)))?;
-    if entry != "index.html" || !fs::is_file(root.join("src/App.vue")) {
-        return Some(entry);
-    }
-    let mut small_text = |name: &str| {
+    let mut text = |name: &str, limit: u64| {
         let path = root.join(name);
         let meta = fs::symlink_metadata(&path).ok()?;
-        (meta.is_file() && meta.len() <= 16384)
+        (meta.is_file() && meta.len() <= limit)
             .then(|| index.read(&path, name, &meta).ok())
             .flatten()
     };
+    // A checkout can still contain the starter's JSX after the author
+    // replaces the page with a self-contained HTML app. Keep its document
+    // writable. External scripts and explicit entry choices keep precedence.
+    if entry.starts_with("src/")
+        && let Some(html) = text("index.html", MAX_BYTES as u64)
+        && html.contains("<script")
+        && html.contains("</script>")
+        && !html.contains(&entry)
+        && html.split("<script").skip(1).all(|tail| {
+            tail.split_once('>')
+                .is_some_and(|(tag, _)| !tag.to_ascii_lowercase().contains("src"))
+        })
+    {
+        return Some("index.html".into());
+    }
+    if entry != "index.html" || !fs::is_file(root.join("src/App.vue")) {
+        return Some(entry);
+    }
+    let mut small_text = |name: &str| text(name, 16384);
     let html = small_text("index.html").unwrap_or_default();
     if html.matches("<script").count() != 1
         || html.contains("<style")
@@ -1039,10 +1055,19 @@ impl Project {
 
     fn vite_with_files(&self, base: &str, preset: ViteConfig, mut files: Site) -> Result<Site> {
         self.objects.include(&mut files, "public/")?;
-        let site = self.tools.site(
-            json!({"base":base,"preset":preset==ViteConfig::Web,"preview":preset==ViteConfig::Prepared,"owner":self.host}),
-            files,
-        )?;
+        let mut request = json!({"base":base,"preset":preset==ViteConfig::Web,"preview":preset==ViteConfig::Prepared,"owner":self.host});
+        if preset == ViteConfig::Prepared
+            && let Some(entry) = files.get("index.html").and_then(|doc| link::script(doc))
+            && let name = entry.trim_start_matches("./").trim_start_matches('/')
+            && let Some(source) = files.get(name)
+            && source.contains("react-dom/client")
+        {
+            let members = crate::prepared::namespace::members(source);
+            if !members.is_empty() {
+                request["namespace"] = json!({"name":name,"members":members});
+            }
+        }
+        let site = self.tools.site(request, files)?;
         validate_output(&site)?;
         Ok(site)
     }

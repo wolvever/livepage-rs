@@ -404,22 +404,29 @@ async function showSite(frame){
         site.onload=null;
         resolve();
       };
-      site.onload=done;
-      if(loading){
-        // Module scripts run before DOMContentLoaded. A slow image must
-        // not hold the first receipt and the edits queued behind it.
+      const prepared=frame.vite&&!frame.hmr;
+      const previous=loading?null:site.contentDocument;
+      const isNew=doc=>doc!==previous&&doc.URL!=='about:blank';
+      site.onload=()=>{
+        const doc=site.contentDocument;
+        if(!prepared||!doc||isNew(doc))done();
+      };
+      if(!loading){
+        if(frame.document)site.srcdoc=frame.document;
+        else site.src=url;
+      }
+      if(loading||prepared){
+        // A slow image must not block the next edit. After assigning src
+        // the old document can stay visible until navigation commits.
         const ready=()=>{
           const doc=site.contentDocument;
           if(!doc)return; // A cross-origin navigation still fires load.
-          if(doc.URL!=='about:blank'&&(doc.readyState==='complete'||
+          if(isNew(doc)&&(doc.readyState==='complete'||
             doc.defaultView.performance.getEntriesByType('navigation')[0]?.domContentLoadedEventEnd))done();
-          else if(frame.vite&&!frame.hmr)pending=requestAnimationFrame(ready);
+          else if(prepared)pending=requestAnimationFrame(ready);
         };
         ready();
-        return;
       }
-      if(frame.document)site.srcdoc=frame.document;
-      else site.src=url;
     });
     if(viewer||sandbox)observe(site.contentWindow);
     if(frame.vite&&!frame.hmr){

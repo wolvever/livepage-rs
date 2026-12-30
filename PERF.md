@@ -1,5 +1,157 @@
 # LivePage preview performance
 
+## Smaller preview scripts and independent export checks
+
+We repeated the original 16 React archives from 14 apps in one Miaoda
+development sandbox with 4 CPUs, 8 GiB, Node 24 and Chrome 158 Headless
+Shell. We added seven real apps and nine small regression apps. No
+production source, URLs, credentials or app identifiers are in the data.
+
+### Same 16 archives
+
+The first pass below pairs one fresh session per checkout with each
+engine. The values are median / nearest-rank p95. For 16 samples p95 is
+the maximum. The prior binary is `4da8eaa`. We also kept an intermediate
+run and two more passes of the final code in the
+[session data](bench/sandbox/preview-exports.csv). The repeats appear
+separately because only the final version ran three times.
+
+| First pass | Project Vite | Prior LivePage | LivePage |
+| --- | ---: | ---: | ---: |
+| URL ready, ms | 455.5 / 721 | 72.5 / 110 | 69 / 92 |
+| Visible in Chrome, ms | 2570.5 / 3779 | 278 / 438 | 253 / 1092 |
+| First view to ZIP, ms | 1765.5 / 3459 | 13 / 34 | 13 / 38 |
+| First edit visible, ms | 246 / 324 | 65 / 277 | 60.5 / 780 |
+| First edit visible and saved, ms | — | 68 / 279 | 64.5 / 782 |
+| First edit confirmation to ZIP, ms | 1584.5 / 3129 | 10.5 / 1970 | 8.5 / 25 |
+| First edit through ZIP, ms | 1827.5 / 3396 | 81.5 / 2046 | 76 / 791 |
+| Third edit confirmation to ZIP, ms | 1550.5 / 3362 | 10.5 / 1107 | 8 / 28 |
+| Repeat ZIP, ms | 1639 / 3442 | 7 / 18 | 6 / 23 |
+| Initial decoded scripts, KiB | 13185.5 / 19648 | 1208.5 / 2400 | 923.5 / 2114 |
+| Flow CPU, ms | 17406.5 / 31844 | 856.5 / 6117 | 826.5 / 2075 |
+| Peak anonymous memory, MiB | 1510.5 / 2014 | 605.5 / 1064 | 606.5 / 661 |
+| Peak total memory, MiB | 6673 / 7230 | 5636.5 / 6109 | 5971.5 / 6047 |
+
+### Repeating the final build
+
+The next two passes used reverse and forward slot order. Each started
+a new service and a fresh Chrome profile per archive. The combined row
+contains all 48 sessions. It includes the two slow observations in the
+first pass. These are sequential runs across apps, with no concurrent
+user load.
+
+| Final build | Visible, ms | Visible and saved, ms | Saved to ZIP, ms | Edit through ZIP, ms |
+| --- | ---: | ---: | ---: | ---: |
+| First pass | 253 / 1092 | 64.5 / 782 | 8.5 / 25 | 76 / 791 |
+| Reverse | 255.5 / 474 | 61 / 253 | 8 / 24 | 70 / 265 |
+| Forward | 242 / 397 | 60 / 252 | 7 / 20 | 68 / 263 |
+| All 48 | 250.5 / 430 | 61 / 252 | 8 / 20 | 70.5 / 263 |
+
+**Under 100 ms** — 48/48 URLs, 0/48 visible pages, 43/48 saved edits,
+48/48 first edited ZIP requests and 41/48 edits through ZIP. All 96
+changed exports passed the static browser interaction. Combined flow
+CPU was 771 / 1912 ms. Anonymous memory was 593.5 / 642 MiB and total
+memory was 5976.5 / 6042 MiB.
+
+**What changed**
+
+* Vite now keeps only the exports used by eligible React entry scripts.
+  Rust checks how the code reads each namespace. Live getters retain
+  changing values. For simple direct calls the generated code calls the
+  method on its original module. A change in calling convention, a dynamic
+  key or a namespace that escapes can require the full graph. This uses
+  syntax and import relationships only.
+* The intermediate run (`partial`) retained whole namespaces for methods.
+  The final pass reduced decoded scripts on 15/16 archives. Median paired
+  savings were 285 KiB of JS, 300,951 bytes per cache and 292,653 bytes
+  per first edited ZIP. The final ZIP was a median 2,211 bytes larger
+  than stock. The unchanged file trees matched prior LivePage on 16/16.
+  Stock file hashes differed. We check behavior separately.
+* Safe comments and inline setup scripts no longer disable immutable URLs.
+  A lazy import of the entry resolves to the same version as the initial
+  script. A newly loaded document can acknowledge edits after its module
+  scripts run, even when an image has stalled.
+* In this sandbox installing dependencies left several GiB of file cache.
+  Four of the prior 20 React caches lacked the production graph, including
+  slots 14 and 15. The same code can rebuild quickly with a complete cache,
+  as the earlier benchmark below shows. Admission now discounts a
+  conservative share of inactive file pages under pressure. It excludes
+  shared, dirty, mapped and writeback pages and uses the raw total if
+  counters are missing. See the [Linux cgroup memory counters](https://docs.kernel.org/admin-guide/cgroup-v2.html).
+  The final caches linked both changed releases on all 20 React projects.
+  Cache preparation happened at different times. The reduction in full
+  rebuilds accounts for much of the CPU difference. The total for the
+  first 16 flows fell from 24,458 to 14,589 CPU ms. Median total memory
+  **rose** by 335 MiB with file cache included.
+
+**Timing and limits**
+
+* Run the [preview and ZIP commands](bench/sandbox/README.md#build-during-a-preview-session)
+  with a fresh browser profile. Chrome starts before the clock. Measure
+  service start through visible text, three direct writes of a new helper
+  and its importer, and four ZIP downloads. The test flushes both files.
+  LivePage confirms the saved revision with FULL sync. Vite has no such
+  receipt. Each stock ZIP includes a new Vite production build. LivePage
+  starts with `cache --vite --build`. Preparing that cache with two
+  concurrent builders took 8033 / 15052 ms outside the preview clock.
+* The flow ends at the last ZIP write. We sample the entire cgroup,
+  including Chrome, at 80 ms intervals. Short peaks can be missed.
+  Fields prefixed with `all_` also cover archive validation. The two
+  edited ZIPs must work on separate static origins, display the result
+  of the new import and change it from 12 to 15 on click. We check CRCs
+  and the repeat download. The runner blocks external HTTPS and WSS.
+* The first pass includes a 716.34 ms journal sync in slot 7. The watcher
+  received helper and importer in separate batches. Slot 13 took 1092 ms
+  to show text, despite DOMContentLoaded at 159 ms in the frame. We
+  cannot attribute the entire gap to script evaluation. In slot 1 the
+  longest observed main-thread tasks were 215 ms on open and 174 ms on
+  edit. Reloading a changed bootstrap still runs the application's setup.
+  Smaller scripts did not eliminate this work.
+
+### Additional apps
+
+Each of the seven original ZIPs was extracted into a clean directory and
+served without the workspace. Chrome checked visible content and captured
+screenshots at 1280 × 720 and 390 × 844. All seven passed with zero local
+request failures, broken local images, console errors or uncaught exceptions.
+External requests failed on six apps with the network restrictions. The
+checks do not cover authenticated operations or remote data.
+
+| Slot | App | ZIP bytes | Open, ms | Saved edit, ms | Edited ZIP, ms |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 16 | React | 786084 | 483 | 64 | 8 |
+| 17 | React | 629564 | 238 | 59 | 7 |
+| 18 | Standalone HTML | 218568 | 192 | 1178 | 1037 |
+| 19 | React with rolldown-vite | 1342252 | 342 | 83 | 10 |
+| 20 | React | 984097 | 216 | 56 | 8 |
+| 21 | Taro H5 | 1485733 | — | — | — |
+| 22 | Taro H5 | 1107773 | — | — | — |
+
+* Slots 16–20 use the same preview workflow. Slot 18 still had an unused
+  starter TSX file. The old test waited for a React root. After fixing
+  that check, the old service rejected the HTML checkout with HTTP 400.
+  LivePage now keeps an inline HTML app editable. On the original export,
+  clicking through to the demo filled seven table rows. Introducing the
+  first TypeScript module still started Vite. Stock Vite showed the
+  change in 181 ms and took 807 ms to build and package it.
+* The project-local dev server in slot 19 failed with
+  `$RefreshSig$ is not defined`. Its separate Vite production build
+  passed both viewport checks. The CSV retains the failed preview.
+* For slots 21 and 22 we built H5 with the installed Taro SDK, then
+  packaged its output with `build --dist`. These are export-only checks.
+  Full SDK builds took 29.3 and 25.3 seconds. The first staging pass
+  omitted public `TARO_APP_*` settings and both apps showed a blank page.
+  Restoring those settings fixed the copies. Regression tests also caught
+  the template copier losing these keys and the pinned SDK cache ignoring
+  changes to process values. Neither private variables nor raw dotenv
+  files belong in a shared source cache.
+* [Nine regression apps](tests/export-matrix.test.mjs) cover standalone
+  HTML, four React apps and four Vue apps. The 36 browser checks use the
+  original ZIP, edited preview, edited ZIP and a separate Vite build.
+  They verify prices, CSS, lazy images, hash routes, scoped styles, async
+  components, JSON and glob imports. Each case rejects stale revisions.
+  Run `node --test tests/export-matrix.test.mjs` after a release build.
+
 ## First production ZIP after changing an import
 
 The earlier 1.6 s was a full production compile. The cache contained the

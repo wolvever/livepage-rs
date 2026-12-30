@@ -183,7 +183,7 @@ async function run(request) {
   if(request.vite){
     const {buildSite,hasBuilder,closeBuilder,canAdvance}=await import('./site.mjs');
     closeSite=closeBuilder;
-    const site=await buildSite(request.vite,request.base,request.preset,request.binary,request.preview,request.owner,restart,request.incremental);
+    const site=await buildSite(request.vite,request.base,request.preset,request.binary,request.preview,request.owner,restart,request.incremental,request.namespace);
     return site===restart?restart:{site,retained:hasBuilder(),graph:canAdvance()};
   }
   if(request.select||request.mark){

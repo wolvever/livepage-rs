@@ -51,25 +51,36 @@ pub(super) async fn asset(app: &App, name: &str) -> Response {
 pub(super) fn version_modules(
     site: &crate::project::Site,
     digest: &[u8; 32],
+    html: &str,
 ) -> Option<Arc<String>> {
     const MODULE: &str = r#"<script type="module" crossorigin src="/site/"#;
     const PRELOAD: &str = r#"<link rel="modulepreload" crossorigin href="/site/"#;
     const STYLE: &str = r#"<link rel="stylesheet" crossorigin href="/site/"#;
-    let html = site.get("index.html")?;
     if html.len() > 64 * 1024 || !html.contains(MODULE) {
         return None;
     }
     let lower = html.to_ascii_lowercase();
+    // Keep ordinary comments and inline setup scripts intact. Raw text
+    // that could be mistaken for a link or module must use normal URLs.
     if [
         "integrity=",
         "content-security-policy",
         "importmap",
         "<base",
-        "<!--",
+        "document.write",
     ]
     .iter()
     .any(|tag| lower.contains(tag))
-        || lower.matches("<script").count() != 1
+        || html.matches(MODULE).count() != 1
+        || lower.split("<!--").skip(1).any(|part| {
+            part.split_once("-->")
+                .is_none_or(|(body, _)| body.contains('<'))
+        })
+        || lower.matches("<script").count() != 1 + html.matches("<script>").count()
+        || html.split("<script>").skip(1).any(|part| {
+            part.split_once("</script>")
+                .is_none_or(|(body, _)| body.contains('<'))
+        })
     {
         return None;
     }
@@ -104,7 +115,7 @@ pub(super) fn version_modules(
             return None;
         }
         let query = version(digest, name);
-        if prefix == PRELOAD {
+        if prefix == PRELOAD || prefix == MODULE {
             let url = format!("/site/{name}");
             imports.insert(url.clone(), format!("{url}{query}"));
         }
@@ -115,13 +126,11 @@ pub(super) fn version_modules(
         result.push_str(r#"">"#);
     }
     let first = first?;
-    if !imports.is_empty() {
-        let map = json!({"imports":imports});
-        result.insert_str(
-            first,
-            &format!(r#"<script type="importmap">{map}</script>"#),
-        );
-    }
+    let map = json!({"imports":imports});
+    result.insert_str(
+        first,
+        &format!(r#"<script type="importmap">{map}</script>"#),
+    );
     Some(Arc::new(result))
 }
 
@@ -146,8 +155,8 @@ fn entry_document(
     {
         return None;
     }
-    // version_modules already rejected CSP, integrity and extra scripts.
-    let at = versioned.find(r#"<script type="module" crossorigin src="/site/"#)?;
+    // Match the unversioned entry's position before the first script.
+    let at = versioned.find("<script")?;
     let mut html = versioned.to_owned();
     if script.len() <= 32 * 1024 && inline_script(script) {
         html.insert_str(at, &format!("<script>{script}</script>"));
@@ -397,17 +406,30 @@ fn version_links_only_in_unambiguous_vite_html() -> Result<()> {
     for name in ["assets/index.js", "assets/lib.js"] {
         site.insert(name.into(), Arc::default());
     }
-    let mut render = |html: String| {
-        site.insert("index.html".into(), Arc::new(html));
-        version_modules(&site, &[1; 32])
-    };
+    let render = |html: String| version_modules(&site, &[1; 32], &html);
+    let entry = render(MODULE.into()).ok_or_else(|| anyhow!("missing entry"))?;
+    assert_eq!(
+        entry.matches(&version(&[1; 32], "assets/index.js")).count(),
+        2
+    );
     let html =
         render(format!("{MODULE}{PRELOAD}")).ok_or_else(|| anyhow!("missing versioned module"))?;
     assert!(html.starts_with(r#"<script type="importmap">"#));
     let key = version(&[1; 32], "assets/lib.js");
     assert_eq!(html.matches(&key).count(), 2);
     assert!(!html.contains(&version(&[2; 32], "assets/lib.js")));
+    assert!(
+        render(format!(
+            "<!-- setup --><script>window.ready=true</script>{MODULE}"
+        ))
+        .is_some()
+    );
     for extra in [
+        "<script>document.write('wrong')</script>",
+        "<!-- <script> -->",
+        "<script>const html='<link>'</script>",
+        "<script src='user.js'></script>",
+        MODULE,
         r#"<meta http-equiv="Content-Security-Policy">"#,
         r#"<link integrity="sha256-a">"#,
         r#"<script type="importmap">{}</script>"#,

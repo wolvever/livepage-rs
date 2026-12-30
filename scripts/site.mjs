@@ -73,7 +73,7 @@ function changes(previous,next){
   return edits;
 }
 
-export async function buildSite(files,base='./',preset=false,binary=[],preview=false,owner,restart,incremental) {
+export async function buildSite(files,base='./',preset=false,binary=[],preview=false,owner,restart,incremental,namespace) {
   let start=process.env.LIVEPAGE_PROFILE==='1'?performance.now():undefined;
   function mark(stage){
     if(start===undefined)return;
@@ -159,7 +159,7 @@ export async function buildSite(files,base='./',preset=false,binary=[],preview=f
         // A large optional image should not delay parsing the entry script.
         watch:false,write:false,copyPublicDir:false,reportCompressedSize:false
       },
-      plugins:preset?webPreset(project,files):previewTools?[previewTools.bindings(root,files,project),previewTools.vueComponents(root,files)]:graph?.hooks??[],
+      plugins:preset?webPreset(project,files):previewTools?[previewTools.bindings(root,files,project,true,namespace),previewTools.vueComponents(root,files)]:graph?.hooks??[],
     };
     if(!preset&&!options.build?.rolldownOptions){
       const defaults=barrelDefaults(vite,files);

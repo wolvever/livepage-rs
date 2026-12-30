@@ -1365,6 +1365,41 @@ test('a prepared preview can open and receive edits while an image is still load
   } finally {await chrome.close();await s.stop()}
 });
 
+test('prepared React entry reloads acknowledge each new document while images load',async t=>{
+  const {app}=await fixture(t);
+  const {rpc}=await import('./http.mjs');
+  const entry='src/main.tsx';
+  const source=n=>`import {createRoot} from 'react-dom/client';
+    document.querySelector('h1').textContent='Revision '+${n};
+    createRoot(document.getElementById('root')).render(<p>{${n}*2}</p>)`;
+  await rm(join(app,'vite.config.mjs'));
+  await writeFile(join(app,'index.html'),'<h1></h1><div id="root"></div><img src="/slow.jpg"><script type="module" src="/src/main.tsx"></script>');
+  await writeFile(join(app,entry),source(0));
+  const {path}=run(['cache',app,'--vite']);
+  const child=spawn(bin,['serve',app,'--cache',path],{
+    env:{...env,PATH:'',LIVEPAGE_STORE:join(app,'.livepage-store')},stdio:['ignore','pipe','inherit']});
+  t.after(()=>child.kill());
+  const {workspace:w}=JSON.parse((await once(child.stdout,'data',{signal:AbortSignal.timeout(10000)}))[0]);
+  const browser=await chromium.launch();
+  t.after(()=>browser.close());
+  const page=await browser.newPage();
+  let pending=0;
+  await page.route('**/slow.jpg',()=>{pending++});
+  await page.goto(w.previewUrl,{waitUntil:'commit'});
+  const frame=page.frameLocator('iframe[data-livepage]');
+  for(let n=0;n<=2;n++){
+    if(n){
+      const edit=await rpc(w,'editor/draft',{base:n-1,changes:{[entry]:source(n)}});
+      assert.equal(edit.savedRevision,n,edit.error);
+    }
+    await frame.getByText('Revision '+n,{exact:true}).waitFor({timeout:4000});
+    const view=await rpc(w,'preview',{waitMs:1500});
+    assert.equal(view.displayed,n,'an image blocked the next edit');
+    assert.equal(view.heading,'Revision '+n,'receipt came from a previous document');
+    assert.equal(pending,n+1);
+  }
+});
+
 test('dev --template uses the starter page only while source matches',async t=>{
   const {app,layer,mount}=await fixture(t);
   await writeFile(join(app,'.env'),'PRIVATE=secret-marker\nVITE_LP_START=starter # comment\n');

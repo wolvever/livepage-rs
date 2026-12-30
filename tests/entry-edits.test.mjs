@@ -18,14 +18,14 @@ test('a cached React entry resolves new helpers without a dev server and mounts 
   const put=(name,text)=>writeFile(join(app,name),text);
   await put('package.json','{"type":"module"}');
   await put('package-lock.json','{}');
-  await put('index.html','<!doctype html><html><head data-app="app"></head><body><div id="root"></div><script type="module" src="/src/start.tsx"></script></body></html>');
-  await put('src/price.ts','export const tax=3');
+  await put('index.html','<!doctype html><html><head data-app="app"><!-- boot --><script>globalThis.bootCount=(globalThis.bootCount||0)+1</script></head><body><div id="root"></div><script type="module" src="/src/start.tsx"></script></body></html>');
+  await put('src/price.ts','export function init(o){globalThis.mode=o.mode}export const tax=3;export const unused="DROP_UNUSED_NAMESPACE_EXPORT"');
   // The entry must read the live binding after the call, even on a patched mount.
   await put('src/counter.ts','export let count=0;export function mount(){count++}');
   await put('src/start.css','h1 { color: rgb(10,20,30) }');
   const entry='src/start.tsx';
   const imports="import './start.css';import * as rates from './price';import {count as mounts,mount} from './counter';import {createRoot} from 'react-dom/client';";
-  const page=value=>imports+'mount();globalThis.mounts=mounts;createRoot(document.getElementById("root")).render(<h1>{'+value+'} {import.meta.env.MODE}</h1>);';
+  const page=value=>imports+'rates.init({mode:import.meta.env.MODE});mount();globalThis.mounts=mounts;createRoot(document.getElementById("root")).render(<h1>{'+value+'} {import.meta.env.MODE}</h1>);';
   await put(entry,page('rates.tax'));
   execFileSync(bin,['cache',app,'--vite','--json']);
   const env={...process.env,LIVEPAGE_BROWSER_WARM:'0',LIVEPAGE_VITE_WARM:'0',LIVEPAGE_STORE:join(app,'.state'),PATH:''};
@@ -45,6 +45,8 @@ test('a cached React entry resolves new helpers without a dev server and mounts 
     const el=h.filter({hasText:value+' '+mode});
     await el.waitFor({timeout:3000});
     assert.equal(await el.evaluate(()=>globalThis.mounts),1);
+    assert.equal(await el.evaluate(()=>globalThis.bootCount),1);
+    assert.equal(await el.evaluate(()=>globalThis.mode),mode);
     assert.equal(await el.evaluate(()=>document.compatMode),'CSS1Compat');
   }
   const resources=()=>h.evaluate(()=>Array.from(document.querySelectorAll('script[src],link[rel=stylesheet],link[rel=modulepreload]'),el=>el.src||el.href).filter(url=>url.includes('/site/assets/')));
@@ -52,6 +54,11 @@ test('a cached React entry resolves new helpers without a dev server and mounts 
   const assets=await resources();
   assert(assets.some(url=>url.includes('.js?lp=')));
   assert(assets.some(url=>url.includes('.css?lp=')));
+  for(const url of assets.filter(url=>url.includes('.js?lp='))){
+    const response=await fetch(url);
+    assert.match(response.headers.get('cache-control'),/immutable/);
+    assert.ok(!(await response.text()).includes('DROP_UNUSED_NAMESPACE_EXPORT'));
+  }
   const total=page('lookup(rates.tax)').replace(imports,imports+"import {calc} from './cart/total';const lookup=calc;");
   const calc='src/cart/total.ts';
   const write=async(base,changes)=>{
@@ -94,12 +101,12 @@ test('a production graph links the changed entry and new local modules without N
   await put('src/styles.css','h1{color:rgb(1,2,3)}');
   await put('.env.production','VITE_SITE=published\nVITE_UNUSED=skip-value\n');
   // A lazy chunk imports a live binding from the original entry chunk.
-  await put('src/count.ts',`export let value=0; export function next(){value++}
+  await put('src/count.tsx',`export function Wrap({children}){return children}export const unused='NEVER_LINK_UNUSED_SYMBOL';export let value=0; export function next(){value++}
     export function later(){return import('./lazy')}`);
   await put('src/lazy.ts',`import {value} from './count';export function read(){return value+2}`);
   const entry='src/main.tsx',helper='src/lib/new.ts';
-  const code=(v,imports='')=>`import {createRoot} from 'react-dom/client';import {next,later,value as n} from './count';import './styles.css';${imports}
-    next();createRoot(document.getElementById('app')).render(<h1 onClick={()=>later().then(m=>document.title=String(m.read()))}>{${v}} {import.meta.env.MODE} {import.meta.env['VITE_SITE']}</h1>)`;
+  const code=(v,imports='')=>`import {createRoot} from 'react-dom/client';import * as count from './count';import './styles.css';${imports}
+    const later=count.later;count.next();const n=count.value;createRoot(document.getElementById('app')).render(<count.Wrap><h1 onClick={()=>later().then(m=>document.title=String(m.read()))}>{${v}} {import.meta.env.MODE} {import.meta.env['VITE_SITE']}</h1></count.Wrap>)`;
   await put(entry,code('n'));
   const pack=JSON.parse(execFileSync(bin,['cache',app,'--vite','--build','--json']));
   const env={...process.env,LIVEPAGE_BROWSER_WARM:'0',LIVEPAGE_VITE_WARM:'0',LIVEPAGE_STORE:join(root,'state'),PATH:''};
@@ -121,6 +128,7 @@ test('a production graph links the changed entry and new local modules without N
     await h.evaluate(el=>el.click());
     await page.waitForFunction(()=>document.title==='3',null,{timeout:4000,polling:25});
     const modules=await page.evaluate(()=>performance.getEntriesByType('resource').map(e=>e.name).filter(n=>n.endsWith('.js')));
+    for(const url of modules)assert.ok(!(await (await fetch(url)).text()).includes('NEVER_LINK_UNUSED_SYMBOL'));
     graph.push(modules.map(n=>n.split('/').pop()).sort());
     assert.ok(graph.at(-1).length>=3);
   }
@@ -131,6 +139,16 @@ test('a production graph links the changed entry and new local modules without N
   const unchanged=graph[0].filter(k=>graph.every(list=>list.includes(k)));
   assert.ok(unchanged.length);
   assert.notDeepEqual(graph[1],graph[2]);
+  // Each revision starts from the original graph. A forwarded call is
+  // not the exported function itself. Never hand it to application code.
+  for(const source of [code('n').replace('count.next();','const call=count.next;call();'),
+    code('n').replace('count.value','count.unused.length')]){
+    const separate=await rpc(admin,'workspaces',{});
+    const edit=await rpc(separate,'editor/draft',{base:0,changes:{[entry]:source}});
+    assert.ok(edit.error,'the full Vite path needs Node, absent from PATH');
+    assert.equal(edit.savedRevision,0);
+    await assert.rejects(rpc(separate,'build',{base:1}),/409/);
+  }
   // This binding was never captured. A real production build must take over.
   const change=code('n').replace('VITE_SITE','VITE_UNUSED');
   const next=await rpc(w,'editor/draft',{base:3,changes:{[entry]:change}});

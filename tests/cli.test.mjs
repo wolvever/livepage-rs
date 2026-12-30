@@ -412,6 +412,24 @@ test('pinned SDK output reuses binary files until an input changes',async t=>{
   assert.equal(build().source,'sdk');
 });
 
+test('Taro H5 SDK cache tracks process and file settings',async t=>{
+  const {app}=await setup(t);
+  await writeFile(join(app,'package.json'),JSON.stringify({scripts:{'build:taro-h5':'node export.cjs'}}));
+  await writeFile(join(app,'export.cjs'),"const fs=require('node:fs');fs.mkdirSync('dist');fs.writeFileSync('dist/index.html',process.env.TARO_APP_TITLE)");
+  const build=async title=>{
+    await rm(join(app,'dist'),{force:true,recursive:true});
+    return JSON.parse(execFileSync(bin,['build','--target','taro-h5','--json'],{
+      cwd:app,env:{...process.env,LIVEPAGE_SDK_REVISION:'sdk-1',TARO_APP_TITLE:title}
+    })).source;
+  };
+  assert.equal(await build('first'),'sdk');
+  assert.equal(await build('first'),'sdk-cache');
+  assert.equal(await build('second'),'sdk');
+  assert.equal(await readFile(join(app,'dist/index.html'),'utf8'),'second');
+  await writeFile(join(app,'.env.production'),'TARO_APP_COLOR=green');
+  assert.equal(await build('second'),'sdk');
+});
+
 test('project build packages the emitted site after a successful script',async t=>{
   const {app}=await setup(t);
   await writeFile(join(app,'package.json'),JSON.stringify({scripts:{build:'node build.cjs'}}));
@@ -508,7 +526,7 @@ test('template creates private source with shared packages and rejects a used de
   const {app,blank,dir}=await setup(t);
   await mkdir(join(app,'node_modules','a'),{recursive:true});
   await writeFile(join(app,'index.html'),'<h1>Source</h1>');
-  await writeFile(join(app,'.env'),'PRIVATE=1');
+  await writeFile(join(app,'.env'),'PRIVATE=1\nTARO_APP_TITLE=mobile');
   await rm(blank,{recursive:true});
   raw(dir,'dev','--template',app,blank,'-d');
   await assert.rejects(stat(join(blank,'.env')));
@@ -516,6 +534,19 @@ test('template creates private source with shared packages and rejects a used de
   await writeFile(join(blank,'index.html'),'changed');
   assert.equal(await readFile(join(app,'index.html'),'utf8'),'<h1>Source</h1>');
   assert.match(fail(dir,'dev','--template',app,blank,'-d'),/exist|unused/);
+});
+
+test('Taro templates keep only public settings from the project root',async t=>{
+  const {app,blank,dir}=await setup(t);
+  await writeFile(join(app,'package.json'),JSON.stringify({dependencies:{'@tarojs/taro':'4'}}));
+  await writeFile(join(app,'index.html'),'<h1>Source</h1>');
+  await mkdir(join(app,'src'));
+  await writeFile(join(app,'src/.env'),'TARO_APP_TITLE=nested');
+  await writeFile(join(app,'.env.production'),'PRIVATE="a\nTARO_APP_FAKE=value\n"\nexport TARO_APP_TITLE="test #1" # private\nVITE_MODE=web\n');
+  await rm(blank,{recursive:true});
+  raw(dir,'dev','--template',app,blank,'-d');
+  assert.equal(await readFile(join(blank,'.env.production'),'utf8'),'TARO_APP_TITLE="test #1"\nVITE_MODE=web\n');
+  await assert.rejects(stat(join(blank,'src/.env')),{code:'ENOENT'});
 });
 
 test('a failed template checkout removes only the partial project',async t=>{

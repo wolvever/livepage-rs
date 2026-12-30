@@ -4,6 +4,25 @@ use anyhow::{Context, Result, ensure};
 use std::{env, fs, path::Path};
 
 fn sources(root: &Path, dest: &Path, top: &Path) -> Result<()> {
+    let client = std::cell::LazyCell::new(|| {
+        let path = root.join("package.json");
+        if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+            return dotenv::Client::Vite;
+        }
+        if fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .is_some_and(|pkg| {
+                ["dependencies", "devDependencies"]
+                    .iter()
+                    .any(|&key| pkg[key]["@tarojs/taro"].is_string())
+            })
+        {
+            dotenv::Client::Taro
+        } else {
+            dotenv::Client::Vite
+        }
+    });
     for entry in fs::read_dir(root)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -11,7 +30,7 @@ fn sources(root: &Path, dest: &Path, top: &Path) -> Result<()> {
         if key.starts_with(".env") {
             if root == top
                 && dotenv::FILES.contains(&key.as_ref())
-                && let Some(public) = dotenv::read(&entry.path(), &key)?
+                && let Some(public) = dotenv::read(&entry.path(), &key, *client)?
             {
                 fs::write(dest.join(&name), public)?;
             }
