@@ -1,6 +1,112 @@
 # LivePage preview performance
 
+## Application warmup and durable edits with 1,000 workspaces
+
+**A fresh launch still misses 100 ms.** With the app cache available,
+the first verified page took **409.73 ms p95**. Even the fastest admission
+of 1,000 workspaces took 148.85 ms. With one running service and shared
+Chrome, all 200 immediate replacements showed the right text in under
+89 ms. The first durable edit per service took **8.60 ms p95**.
+
+| Operation | Samples per version | Main `331f048` p95, ms | Revised p95, ms |
+| --- | ---: | ---: | ---: |
+| Spawn to listening | 40 | 39.60 | 32.12 |
+| Spawn to all 1,000 workspace URLs | 40 | 251.03 | 220.94 |
+| Spawn to first visible text, including all admissions and fresh Chrome | 40 | 538.27 | **409.73** |
+| First live check after readiness | 40 | 5.15 | 36.76 |
+| Immediate replacement to visible text | 200 | 68.21 | **60.01** |
+| Same replacement including DELETE | 200 | 75.87 | 61.28 |
+| Live read during rapid replacements | 20,000 | 1.87 | 1.63 |
+| Separate PNG crop | 200 | 37.04 | 35.83 |
+| Durable save response during rapid replacements | 200 | 3.32 | 3.27 |
+| From that response to verified text | 200 | 4.54 | 3.58 |
+| Full durable edit to verified text and saved revision | 200 | 7.60 | **7.35** |
+| Replacement after one second of preparation | 20 | 12.14 | 15.79 |
+| Full durable edit after that replacement | 20 | 8.81 | 10.25 |
+
+**Where the 254 ms went.** The earlier figure was a median from the
+outer document loading to the warmup response. The timer includes some
+work to start a clean successor in parallel. A compiled Vite cache saves
+a rebuild. Chrome still has to execute the app in a new context.
+
+In a separate trace of the original page, the 1.22 MB entry and 104 KB
+stylesheet arrived in 14 and 16 ms, respectively. The longest background
+compile took 67 ms. Module evaluation took 45 ms, the first React task
+67 ms and style and layout 71 ms. Splitting the static KaTeX, Streamdown
+and Sentry graphs let Chrome compile several scripts in parallel. The
+longest compile fell to 23 ms and evaluation to 38 ms. React still took
+65 ms and layout 75 ms. These are individual trace events from two
+diagnostic launches without a spare context. They can overlap. The
+change applies to large prepared React previews on Vite 8.3 and 8.4.
+It keeps lazy imports, custom output settings and deployment builds intact.
+
+In 10 separate profiled starts per version, median app warmup went
+from 300.7 to 249.8 ms. The latter includes 47.4 ms median for the
+overlapping spare setup. Chrome launch, context and outer document
+medians were 47.6, 24.2 and 24.0 ms. The pool now reserves capacity
+once and prepares large batches on a blocking worker while the HTTP
+thread serves the page. Listener setup took 98.7 ms and publication
+2.4 ms at the median. These timings overlap Chrome startup.
+
+**Limits of the comparison.** Run order mattered. Cold p95 for the
+baseline was 538.88 ms in the first pair and 408.44 ms in the second.
+The revised values were 407.99 and 409.73 ms. The previous run on
+`331f048` measured 411.96 ms. The pooled result overstates the evidence
+for a repeatable cold speedup. After readiness, the first HTTP check
+regressed to 36.76 ms p95 even though the separate Chrome check took
+1.5 ms at the median. The cause of the extra wait is unresolved.
+
+A control with one worker disabled speculative spare pages. Across 20
+cold starts it used 732 CPU ms on average and 538 MiB peak anonymous
+memory. Cold p95 was 414.20 ms. The first check after readiness took
+3.86 ms p95, but four immediate replacements took 181–193 ms.
+
+**Durable edits.** The first lookup for a compiled text marker now uses
+one search pattern across the JavaScript chunks. After a FULL commit, an
+idle inspector can apply the next text change while the save response
+travels back to the client. It must already own the inspected page.
+Skipped revisions and busy browsers use the regular check. The check
+still reads the live DOM and verifies the saved revision. In 20 additional
+fresh services per version, the first edit's server render fell from
+4.15 to 1.65 ms p95. The full save response fell from 6.74 to 4.89 ms
+and the edit through live verification fell from 10.23 to 8.60 ms.
+
+Rapid replacement edits improved modestly from 7.60 to 7.35 ms p95,
+below the prior run's 9.04 ms. The median fell from 4.98 to 4.06 ms.
+With a one-second gap, both replacement and full edit p95 rose. The
+slowest such edit took 43.28 ms. These tests cover prepared text
+edits only. They do not measure new imports or component rewrites.
+
+| Workload | Mean CPU ms, main → revised | Peak anonymous MiB | Peak total MiB |
+| --- | ---: | ---: | ---: |
+| Cold launch and first live check | 1,148.08 → 1,027.97 | 577.34 → 571.84 | 2,635.83 → 2,630.13 |
+| Immediate replacement cycle | 494.83 → 438.62 | 766.51 → 758.25 | 2,832.87 → 2,828.63 |
+| Cycle with a one-second gap | 560.38 → 494.40 | 590.96 → 582.82 | 2,644.14 → 2,635.87 |
+
+**Method.** Real Miaoda development sandbox with four CPUs and 8 GiB.
+Both releases used the same Field Notes checkout, React 18.3.1, Vite
+8.3.8, Tailwind 3.4.19, Node 24.23.0 and Chrome Headless Shell 158.0.8127.18.
+Each used its own 6.68 MB Vite cache. Cold starts used a new service,
+journal, browser and profile. The OS file cache stayed warm. Each launch
+created 1,000 distinct workspace origins in one batch and checked the
+first page for the expected text and positive bounds. The driver polls
+readiness at 10 ms intervals. Each cycle kept 999 workspaces open,
+replaced the active one, checked the new page, made 100 live reads,
+captured a PNG and saved a full TSX file with a text change. The cycle
+CPU includes preparation. Total memory includes Chrome, the runner,
+other sandbox activity and filesystem cache. Samples at phase boundaries
+and every 25 ms can miss peaks.
+
+The main comparison used two pairs in opposite order. We pooled
+individual observations for nearest-rank p95. Cold latency sums startup
+and the live check within each launch. Edit latency runs from request to
+verified text. Percentiles for the two parts do not add.
+[Samples](bench/sandbox/startup.jsonl)
+and [reproduction steps](bench/sandbox/README.md#cold-startup-and-durable-edit-comparison).
+
 ## Cold launch and immediate replacement with 1,000 workspaces
+
+Earlier comparison ending at `331f048`.
 
 **Immediate replacement met the 100 ms target. Cold launch missed it.**
 All 40 replacements returned the correct visible app text in under 87 ms

@@ -284,20 +284,33 @@ impl Pool {
 
     // Prepare all listeners and admission permits before publishing any
     // workspace. A failed batch must not consume the mounted reservation.
-    async fn batch(&self, count: usize) -> Result<Json<Value>, StatusCode> {
+    async fn batch(self: &Arc<Self>, count: usize) -> Result<Json<Value>, StatusCode> {
+        let mut timing = crate::profile::Startup::start();
         let unavailable = StatusCode::SERVICE_UNAVAILABLE;
-        let permits = (0..count)
-            .map(|_| self.acquire())
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut pending = Vec::with_capacity(count);
-        // Never block the sandbox document or another workspace behind
-        // a thousand socket binds on our single-threaded HTTP runtime.
-        for i in 1..count {
-            pending.push(self.unserved().map_err(|_| unavailable)?);
-            if i % 32 == 0 {
-                tokio::task::yield_now().await
-            }
+        if crate::limits::pressure() {
+            return Err(unavailable);
         }
+        let slots = Arc::clone(&self.slots)
+            .try_acquire_many_owned(u32::try_from(count).map_err(|_| unavailable)?)
+            .map_err(|_| unavailable)?;
+        // Leave the HTTP thread available for the document and its assets.
+        // The blocking work keeps its permits if the caller disconnects.
+        let pool = Arc::clone(self);
+        let prepare = move || {
+            let mut pending = Vec::with_capacity(count);
+            for _ in 1..count {
+                pending.push(pool.unserved().map_err(|_| unavailable)?);
+            }
+            Ok::<_, StatusCode>((slots, pending))
+        };
+        let (mut slots, mut pending) = if count > 32 {
+            tokio::task::spawn_blocking(prepare)
+                .await
+                .map_err(|_| unavailable)??
+        } else {
+            prepare()?
+        };
+        timing.mark("pool-bind");
         let mut next = self.next.lock().map_err(|_| unavailable)?;
         if next.first.is_none() {
             pending.push(self.unserved().map_err(|_| unavailable)?);
@@ -315,7 +328,8 @@ impl Pool {
                     self.serve(Arc::clone(&member.app), listener);
                     member
                 }));
-        for (member, permit) in members.zip(permits) {
+        for member in members {
+            let permit = slots.split(1).ok_or(unavailable)?;
             if results.is_empty() {
                 member.app.prime();
             }
@@ -324,6 +338,7 @@ impl Pool {
         if self.payload.initial.vite {
             store::warm(&self.db)
         }
+        timing.mark("pool-publish");
         Ok(Json(Value::Array(results)))
     }
 

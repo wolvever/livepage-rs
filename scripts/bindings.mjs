@@ -282,7 +282,16 @@ export function bindings(root,files,project,automatic=true){
         initial=new Set();
       return {build:{
         ...(initial?{rolldownOptions:{output:{codeSplitting:{
-          groups:[{name:'lp-start',test:id=>initial.has(id)}]
+          // Parse the heavy math, markdown and telemetry subgraphs in
+          // parallel. Rolldown keeps their dependencies together. A raw
+          // size split can break initialization order across chunks.
+          groups:[
+            ...['katex','streamdown','@sentry'].map((pkg,i)=>({
+              name:'lp-vendor-'+i,priority:3-i,
+              test:id=>initial.has(id)&&id.includes('/node_modules/'+pkg+'/')
+            })),
+            {name:'lp-start',test:id=>initial.has(id)}
+          ]
         }}}}:{}),
         ...(globalStyles&&build.cssMinify==null?{cssMinify:false}:{}),
         ...(build.target==null?{target:'es2022'}:{}),

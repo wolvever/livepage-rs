@@ -1573,3 +1573,38 @@ test('a prepared Vite pool never hands a used cookie jar to its next owner',asyn
   }
   assert.equal((await check(resident)).text,'clean');
 });
+
+test('a saved text binding reaches the inspected page before its next check',async t=>{
+  const {app}=await fixture(t);
+  const {createServer}=await import('node:http');
+  const signal=createServer((req,res)=>{res.end()});
+  signal.listen(0,'127.0.0.1');
+  await once(signal,'listening');
+  t.after(()=>signal.close());
+  const source=`import {createRoot} from 'react-dom/client';
+    const root=document.querySelector('#root');
+    new MutationObserver(()=>{
+      if(root.querySelector('h2')?.textContent==='After')fetch('http://127.0.0.1:${signal.address().port}/seen',{mode:'no-cors'});
+    }).observe(root,{subtree:true,childList:true,characterData:true});
+    createRoot(root).render(<h2>Before</h2>);`;
+  await writeFile(join(app,'index.html'),'<div id="root"></div><script type="module" src="/src/main.jsx"></script>');
+  await writeFile(join(app,'src/main.jsx'),source);
+  await writeFile(join(app,'vite.config.mjs'),"export default {esbuild:{jsx:'automatic'}}");
+  run(['cache',app,'--vite']);
+  const {rpc}=await import('./http.mjs');
+  const child=spawn(bin,['serve',app,'--pool','--vite'],{
+    env:{...env,PATH:'',LIVEPAGE_BROWSER_WARM:'1',LIVEPAGE_STORE:join(app,'.livepage-store')},
+    stdio:['ignore','pipe','inherit']});
+  t.after(()=>child.kill());
+  const admin=JSON.parse((await once(child.stdout,'data',{signal:AbortSignal.timeout(15000)}))[0]);
+  const w=await rpc(admin,'workspaces',{});
+  assert.equal((await rpc(w,'preview',{sandbox:true,selector:'h2',expect:'Before'})).text,'Before');
+  const observed=once(signal,'request',{signal:AbortSignal.timeout(4000)});
+  const result=await rpc(w,'editor/draft',{base:0,changes:{'src/main.jsx':source.replace('Before','After')}});
+  assert.equal(result.savedRevision,1);
+  // The page must observe the update without an intervening sandbox call.
+  const [req]=await observed;
+  assert.equal(req.url,'/seen');
+  const check=await rpc(w,'preview',{sandbox:true,selector:'h2',base:1});
+  assert.equal(check.text,'After');
+});

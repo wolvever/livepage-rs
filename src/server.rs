@@ -279,6 +279,20 @@ impl App {
             }
             self.idle.awake();
             self.latest.send_replace(Some(Arc::clone(frame)));
+            #[cfg(unix)]
+            if w.pool
+                && save.is_some()
+                && !frame.incomplete
+                && frame.vite
+                && frame.dev_port.is_none()
+                && frame
+                    .site
+                    .as_deref()
+                    .is_some_and(crate::prepared::binding::text_update)
+                && let Some(page) = self.page()
+            {
+                crate::inspector::refresh(page);
+            }
             if w.pool && frame.dev_port.is_some() {
                 vite::Idle::monitor(self);
             }
