@@ -24,7 +24,7 @@ function visibleText(origin,previous,expected){
   return false;
 }
 
-export async function inspectExport(bin,dist,expected=''){
+export async function inspectExport(bin,dist,expected='',interact){
   const root=mkdtempSync(join(tmpdir(),'lp-export-'));
   const start=performance.now();
   const elapsed=()=>Math.round(performance.now()-start);
@@ -32,19 +32,20 @@ export async function inspectExport(bin,dist,expected=''){
   const exit=once(child,'exit');
   let browser;
   try{
-    const [line]=await Promise.race([once(child.stdout,'data',{signal:AbortSignal.timeout(10000)}),
-      exit.then(()=>{throw Error('Static server exited before reporting its address')})]);
-    const {url}=JSON.parse(line);
-    const origin=new URL(url).origin;
+    let url;
+    const address=Promise.race([once(child.stdout,'data',{signal:AbortSignal.timeout(10000)}),
+      exit.then(()=>{throw Error('Static server exited before reporting its address')})])
+      .then(([line])=>{url=JSON.parse(line).url;return elapsed()});
     const requests=new Map(),failed=new Set(),external=new Set(),externalTypes=new Set();
     let exceptions=0,errors=0;
-    browser=await openChrome(root,'body',(event,p)=>{
+    const chrome=openChrome(root,'body',(event,p)=>{
       if(event==='Runtime.exceptionThrown')exceptions++;
       if(event==='Runtime.consoleAPICalled'&&p.type==='error')errors++;
       if(event==='Network.requestWillBeSent')requests.set(p.requestId,p.request.url);
       if(event==='Network.responseReceived'&&p.response.status>=400||
          event==='Network.loadingFailed'&&!p.canceled){
         const target=requests.get(p.requestId);
+        if(!url)return;
         if(target?.startsWith(url)&&!target.endsWith('/favicon.ico'))failed.add(target);
         if(target?.startsWith('http')&&!target.startsWith(url)){
           external.add(target);
@@ -52,26 +53,40 @@ export async function inspectExport(bin,dist,expected=''){
         }
       }
     });
+    // Bind the static server and launch the browser in parallel. Finish both
+    // attempts before cleanup, including when one of them fails.
+    const setup=chrome.then(async b=>{
+      browser=b;
+      await Promise.all([...['Network','Runtime','Page'].map(domain=>b.cdp(domain+'.enable')),
+        b.cdp('Emulation.setDeviceMetricsOverride',{width:1280,height:720,deviceScaleFactor:1,mobile:false})]);
+      return elapsed();
+    });
+    await Promise.allSettled([address,setup]);
+    const [serverMs,chromeMs]=await Promise.all([address,setup]);
+    const origin=new URL(url).origin;
     const {cdp,evaluate}=browser;
-    await Promise.all(['Network','Runtime','Page'].map(domain=>cdp(domain+'.enable')));
     async function view(width,height,mobile){
       const previous=mobile?await evaluate('performance.timeOrigin'):0;
-      await cdp('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile});
-      const begin=mobile?elapsed():0;
+      if(mobile)await cdp('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile});
+      const begin=elapsed();
       if(mobile)await cdp('Page.reload');
       else await browser.navigate(url);
       const probe='('+visibleText+')(...'+JSON.stringify([origin,previous,expected])+')';
       const deadline=performance.now()+16000;
-      while(!await evaluate(probe).catch(()=>false)&&performance.now()<deadline)await wait(24);
-      const ms=elapsed()-begin;
+      // Wait inside the renderer rather than polling the document from Node.
+      // A reload can discard the execution context while this is pending.
+      const ready='new Promise(resolve=>{const end=performance.now()+1000;function check(){if('+probe+')resolve(true);else if(performance.now()>=end)resolve(false);else requestAnimationFrame(check)}check()})';
+      while(performance.now()<deadline&&!await evaluate(ready).catch(()=>false))await wait(5);
+      const ms=elapsed()-(mobile?begin:0);
       await wait(1200);
       const visible=await evaluate(probe);
+      const paint=await evaluate('Math.round(performance.getEntriesByName("first-contentful-paint")[0]?.startTime)||null');
       const text=await evaluate('document.body.innerText');
       const broken=await evaluate('Array.from(document.images).filter(i=>i.src&&i.complete&&!i.naturalWidth&&i.src.startsWith(location.origin+"/")).length');
       const {data}=await cdp('Page.captureScreenshot',{format:'png',optimizeForSpeed:true});
       const b=Buffer.from(data,'base64');
       const png=b.subarray(0,8).toString('hex')==='89504e470d0a1a0a'&&b.readUInt32BE(16)===width&&b.readUInt32BE(20)===height;
-      return {visible,ms,png,text,broken};
+      return {visible,ms,png,text,broken,begin,paint};
     }
     const desktop=await view(1280,720,false);
     // Never submit a form or follow an arbitrary link in a supplied app.
@@ -83,9 +98,16 @@ export async function inspectExport(bin,dist,expected=''){
     await wait(120);
     const scrolled=(await evaluate('scrollY'))>before;
     const mobile=await view(390,844,true);
+    let action;
+    if(interact){
+      const start=elapsed();
+      const passed=await interact({cdp,evaluate});
+      action={passed:passed===true,ms:elapsed()-start};
+    }
     const brokenImages=desktop.broken+mobile.broken;
-    const ok=desktop.visible&&desktop.png&&mobile.visible&&mobile.png&&!exceptions&&!failed.size&&!brokenImages;
-    return {text:[desktop.text,mobile.text],result:{ok,desktop:desktop.visible,firstMs:desktop.ms,desktopPng:desktop.png,
+    const ok=desktop.visible&&desktop.png&&mobile.visible&&mobile.png&&!exceptions&&!failed.size&&!brokenImages&&(!action||action.passed);
+    return {text:[desktop.text,mobile.text],result:{ok,serverMs,chromeMs,firstMs:desktop.ms,
+      navigationMs:desktop.ms-desktop.begin,paintMs:desktop.paint,desktop:desktop.visible,desktopPng:desktop.png,action,
       focused,scrolled,mobile:mobile.visible,reloadMs:mobile.ms,mobilePng:mobile.png,brokenImages,
       exceptions,errors,localFailures:failed.size,externalFailures:external.size,externalTypes:[...externalTypes]}};
   }finally{

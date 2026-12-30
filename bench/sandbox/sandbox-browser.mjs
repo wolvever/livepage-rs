@@ -9,7 +9,7 @@ export async function openChrome(dir,selector,onEvent){
   const profile=mkdtempSync(join(dir,'chrome-'));
   const log=openSync(join(dir,'chrome.log'),'a');
   const chrome=spawn(process.env.CHROME||'chromium',[
-    '--headless=new','--no-first-run','--disable-background-networking','--disable-extensions',
+    '--headless=new','--no-startup-window','--no-first-run','--disable-background-networking','--disable-extensions',
     '--no-default-browser-check','--window-size=1370,880','--remote-debugging-pipe','--user-data-dir='+profile
   ],{stdio:['ignore','ignore',log,'pipe','pipe']});
   closeSync(log);

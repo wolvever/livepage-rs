@@ -750,3 +750,23 @@ test('the export check catches broken local images even when the page has visibl
   assert.equal(report.brokenImages,2);
   assert(!probe.stdout.includes('My photo'));
 });
+
+test('export checks require the app to respond to the supplied action',async t=>{
+  const {app}=await setup(t);
+  await writeFile(join(app,'index.html'),`<button onclick="this.textContent='Opened'">Open</button>`);
+  const chrome=process.env.CHROME||(process.platform==='darwin'?'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome':'google-chrome');
+  const proof=`
+    import {inspectExport} from './bench/sandbox/export.mjs';
+    const {result}=await inspectExport(process.argv[1],process.argv[2],'Open',async({cdp,evaluate})=>{
+      for(const type of ['mousePressed','mouseReleased'])
+        await cdp('Input.dispatchMouseEvent',{type,x:16,y:16,button:'left',clickCount:1});
+      return await evaluate('document.querySelector("button").textContent')==='Opened';
+    });
+    console.log(JSON.stringify(result));
+  `;
+  const report=JSON.parse(execFileSync(process.execPath,['--input-type=module','-e',proof,bin,app],
+    {encoding:'utf8',timeout:30000,env:{...process.env,CHROME:chrome}}));
+  assert(report.ok&&report.action.passed);
+  assert(report.firstMs>=report.chromeMs&&report.firstMs>=report.serverMs);
+  assert(report.navigationMs<=report.firstMs);
+});

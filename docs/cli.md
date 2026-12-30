@@ -288,6 +288,10 @@ dist  891878 B  0 changed  memory
 
 Use `--vite` for the installed project's Vite configuration. The first compile reads the current source snapshot and asks Vite for in-memory output. Repeating the same build reuses the last result for that revision and base. A changed revision requires a new Vite build. Restart after changing configuration, dependencies, environment or binary assets. Vite uses the project’s `build.assetsInlineLimit` or its own default. Large imports can become separate hashed files. Deploy the whole directory or ZIP. LivePage omits source maps. It does not reproduce every custom build script.
 
+In a Vite release, the browser can show fallback text while the standard Miaoda font catalog or a Google Fonts stylesheet with `display=swap` loads. For relative output, a single matching leading CSS import can move to the document head. LivePage keeps the original CSS file for any other references. It writes a sibling stylesheet with its own content hash and preserves the relative asset base.
+
+LivePage skips this change for pages with an explicit content security policy in the head, integrity attributes, a base element, a template or a `noscript` block. The deployed host can also set response headers. A policy that blocks inline event handlers can prevent the font swap. If the host needs the original link markup, use the project's build script and package that directory with `build --dist`.
+
 Inspecting a page with `preview` requires a live session. Use `preview --dist DIR` to serve files, including output from `vite build`. The Rust server supports local static files, extensionless SPA routes and single byte ranges for media seeking. It streams responses larger than 128 KiB. Use the project's Vite server when it needs custom middleware or proxies. Livepage does not install a `vite` alias, change npm scripts or reserve Vite's ports.
 
 For a coding assistant, add this instruction to the project workflow if desired.

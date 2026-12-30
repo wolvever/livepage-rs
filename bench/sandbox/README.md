@@ -345,3 +345,43 @@ The command starts a static server and a new Chrome profile. It checks for text 
 A missing screen, bad PNG, uncaught exception, failed local request or broken local image fails the run. Inspect `errors` and `externalFailures` separately. A console message or an external request failure can be significant even when the page renders. `focused` and `scrolled` describe what happened. Pages need not have a focusable control or scrollable document. This checks the landing page. Add a test for each required user action and authenticated route.
 
 For a paired run, import `inspectExport(binary, directory, expectedText)`. The returned `result` is the same report. Keep the two strings in `text` private when comparing the desktop and mobile output across builds. Use the same Chrome version and alternate run order.
+
+### Check an interaction
+
+Pass a local callback as the fourth argument to `inspectExport`. It runs after mobile reload. Use a disposable profile, select a safe action, and return `true` only after checking the outcome. For example, a test can open a menu and verify its expanded state.
+
+```js
+import {inspectExport} from './bench/sandbox/export.mjs';
+const {result}=await inspectExport(bin,dir,'Inbox',async({cdp,evaluate})=>{
+  const selector='button[aria-label="Menu"]';
+  const point=await evaluate(`(()=>{
+    const el=document.querySelector('${selector}');
+    if(!el||el.getAttribute('aria-expanded')!=='false')return null;
+    const r=el.getBoundingClientRect();
+    return {x:r.x+r.width/2,y:r.y+r.height/2};
+  })()`);
+  if(!point)return false;
+  for(const type of ['mousePressed','mouseReleased'])
+    await cdp('Input.dispatchMouseEvent',{type,...point,button:'left',clickCount:1});
+  return evaluate(`document.querySelector('${selector}')?.getAttribute('aria-expanded')==='true'`);
+});
+if(!result.ok)process.exitCode=1;
+```
+
+`serverMs` and `chromeMs` measure concurrent work from the start of the check. `firstMs` includes both and ends when the renderer reports visible text. `navigationMs` starts just before navigation. `paintMs` comes from Chrome's first contentful paint entry relative to navigation. It can precede app text or occur after the DOM check. `action.ms` includes all callback work.
+
+### Optional Linux font selection
+
+On Debian sandbox images with `fonts-noto-extra`, first check whether
+the app uses condensed Noto faces. If it does, use the system defaults.
+Otherwise you can run the same check with a smaller font selection.
+
+```sh
+FONTCONFIG_FILE="$PWD/bench/sandbox/fonts.conf" CHROME=/usr/bin/chromium \
+  node bench/sandbox/export.mjs "$bin" unpacked Inbox
+```
+
+The file includes the system configuration and excludes condensed Noto
+variants under the Debian font path. The setting applies only to this
+process and its children. Compare screenshots before adopting it. Use
+the system defaults when testing a deployment's exact typography.

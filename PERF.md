@@ -1,5 +1,122 @@
 # LivePage preview performance
 
+## First visible text and user actions in 40 exported apps
+
+**Cold startup still misses 100 ms.** All 40 revised ZIPs passed a
+desktop check, a mobile reload and an app-specific action. Across these
+projects, fresh Chrome to visible text improved from **2,772 to 827 ms
+p95**. None opened within 100 ms. The Vite p95 fell from 3,800 to 426 ms.
+The longest wait was still an Expo app loading external resources.
+
+The earlier 301 ms was the rounded **median** for 20 Vite exports in a
+different run. The timed path included the Rust static server, a fresh
+browser process and profile, navigation, JavaScript execution and a
+visible text check. In this run the revised server reported its URL at
+7 ms median and Chrome was ready at 81 ms median. These run in parallel.
+Navigation to visible text took another 191.5 ms median. Adding these
+medians does not give the median of the whole run.
+
+### Paired results
+
+Arrows compare `e3d17f2` with this revision. Each row uses one fresh
+Chrome process per app and binary, alternating order within each group.
+Times are milliseconds. Percentiles use nearest rank across projects.
+In a group of ten the p95 is the slowest project.
+
+| Group | Apps | Fresh p50 | Fresh p95 | Reload p95 | Mean CPU ms | Peak anonymous MiB | Peak total MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Vite | 20 | 283.5 → 269.5 | 3,800 → 426 | 101 → 92 | 2,166 → 2,265 | 600 → 596 | 6,940 → 6,951 |
+| Expo Web | 10 | 658 → 636.5 | 2,607 → 11,562 | 791 → 763 | 2,286 → 2,317 | 658 → 625 | 4,576 → 4,558 |
+| Taro H5 | 10 | 223.5 → 218 | 345 → 352 | 136 → 81 | 1,503 → 1,434 | 584 → 580 | 4,537 → 4,518 |
+| All | 40 | 288 → 283.5 | 2,772 → 827 | 238 → 221 | 2,030 → 2,070 | 658 → 625 | 6,940 → 6,951 |
+
+**Resource cost.** Mean CPU rose 2.0%. One continuously animated game
+used 18.35 → 19.58 CPU seconds. This includes rendering during the
+observation windows. Peak anonymous memory fell 33 MiB. Total memory
+including filesystem cache rose 12 MiB before rounding. The sample
+includes Chrome, the server, the test driver and other pod processes.
+CPU is cumulative across cores. Sampling at start, end and every 25 ms
+can miss short memory peaks.
+
+### Where time went
+
+- **Blocking stylesheets.** Fifteen Vite releases now let the browser
+  display fallback text while eligible font stylesheets load. The
+  `web01` pair took 7,355 → 426 ms and `web03` took 3,800 → 426 ms.
+  A regression test held the remote response open, verified that the
+  deployed page showed its text and then verified that the delayed style
+  applied. Network variation affects the comparison. The same 20 Vite
+  projects previously had a 636 ms p95 in a separate measurement.
+- **Application work.** A separate trace began after a new Chrome process
+  had rendered two blank frames. No app had loaded. The HTML response
+  ended at 5 ms median. Visible text took 152.5 ms median and 639 ms p95
+  even with the process ready. Vite layout took 65 ms median. Expo Web
+  spent 185 ms median executing scripts. Its largest page loaded 25,505
+  KiB of local JavaScript. Chrome's first contentful paint can occur well
+  before the app has text. The blank-frame trace used a body text check
+  and Chrome performance counters, separate from the main viewport test.
+- **External resources.** The unchanged `expo-web07` export took 11,562 ms
+  on the revised run. On the follow-up trace Chrome reported first paint
+  at 276 ms, the last observed HTTPS resource at 9,889 ms and body text
+  at 12,341 ms. `expo-web03` still had a failed external fetch on both
+  versions. Neither case was dropped from the results.
+
+### What passed
+
+We extracted each ZIP into an empty directory and served that directory
+with `preview --dist`. We checked CRCs and compared extracted files to
+archive entries. The SDK exports also matched their deployment trees.
+A Vite build ran for each revision. Both versions packaged the same
+Expo Web and Taro H5 SDK output. Two Miaoda development pods each had
+four CPUs, 8 GiB, Node 24 and Chrome Headless Shell 158. Builds and
+installation finished before the timed pairs. Each browser started with a fresh profile and could only
+request files in the deployment tree from the static server.
+
+The same Chrome driver checked both versions. It started the server
+and browser together, checked viewport text in the renderer, waited
+1.2 seconds for each view and verified PNGs at 1280×720 and 390×844.
+Fresh time ends when visible DOM text is detected. Chrome's paint
+timing is recorded separately. The check includes no artificial delay
+before the first text observation. Both versions passed all 40 actions
+with zero broken local images, failed local requests or uncaught exceptions.
+
+Each action used Chrome input and a required outcome. Examples include
+moving a legal puzzle tile and checking its new position, changing a
+password field's visibility, entering text in a draft, opening an editor,
+switching a game mode and following a tab to another route. Input to
+observed outcome took 38 ms median and 543 ms p95 on the revised run.
+32/40 responded within 100 ms. The driver sampled responses every 25 ms.
+It did not submit forms, sign in to external accounts, make purchases
+or test native binaries. One scenario per app cannot establish coverage
+of every screen.
+
+### Optional Linux font selection
+
+We repeated the 40 checks with the same binary and the
+[optional Fontconfig file](bench/sandbox/fonts.conf). On this image,
+omitting condensed Noto variants reduced the installed faces seen by
+Chrome from 2,039 to 921. All 245 primary font families remained available.
+All 40 actions passed. Opt in only if the project does not use those
+variants. Layout and screenshots can change.
+
+| Same revised ZIPs | Default | Optional |
+| --- | ---: | ---: |
+| Fresh text, p50 / p95 ms | 283.5 / 827 | 224.5 / 749 |
+| Vite fresh text, p50 / p95 ms | 269.5 / 426 | 218 / 390 |
+| Mobile reload, p50 / p95 ms | 62 / 221 | 72.5 / 202 |
+| Mean CPU ms | 2,070 | 1,913 |
+| Peak anonymous / total MiB | 625 / 6,951 | 642 / 6,953 |
+
+This was a separate pass. Network conditions varied, especially for
+Expo Web. The optional file has no effect on visitors' browsers.
+
+[Per-app measurements and actions](bench/sandbox/export-actions.jsonl) ·
+[How to check an exported app](bench/sandbox/README.md#check-an-unpacked-release).
+`previous`, `revised` and `compactFonts` cover complete interaction runs.
+`profile` covers only the separate navigation trace. The new ZIPs contained
+1,396 files. Keeping two original CSS assets alongside their optimized
+versions accounted for most of the 178,191 additional bytes across all ZIPs.
+
 ## Production ZIPs from 40 Miaoda apps
 
 All **40 extracted ZIPs** showed text and produced a desktop screenshot,

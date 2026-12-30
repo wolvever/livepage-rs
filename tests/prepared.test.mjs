@@ -1621,7 +1621,7 @@ test('a saved text binding reaches the inspected page before its next check',asy
   assert.equal(last.text,'Third');
 });
 
-test('a slow swap stylesheet leaves the pool usable and the exported site unchanged',async t=>{
+test('a slow swap stylesheet leaves both preview and the deployed Vite site usable',async t=>{
   const {app}=await fixture(t);
   const url='https://fonts.googleapis.com/css2?family=Noto+Sans&display=swap';
   await writeFile(join(app,'index.html'),`<html><head>
@@ -1652,7 +1652,26 @@ test('a slow swap stylesheet leaves the pool usable and the exported site unchan
   run(['build',app,'--cache',path,'--zip',zip]);
   const output=await readFile(zip);
   assert(output.includes('fonts.googleapis.com'));
-  assert(!output.includes('data-lp-font'));
+  const html=execFileSync('unzip',['-p',zip,'index.html'],{encoding:'utf8'});
+  assert(html.includes('<noscript>'));
+  assert(!html.includes('data-lp-font'));
+  const deployed=await browser.newPage();
+  const slow=Promise.withResolvers();
+  await deployed.route('https://fonts.googleapis.com/**',async route=>{
+    await slow.promise;
+    await route.fulfill({contentType:'text/css',body:'h1{color:rgb(1,2,3)}'});
+  });
+  await deployed.route('https://release.test/**',async route=>{
+    const path=new URL(route.request().url()).pathname.slice(1)||'index.html';
+    if(path==='favicon.ico')return route.fulfill({status:204});
+    const body=execFileSync('unzip',['-p',zip,path]);
+    await route.fulfill({body,contentType:path.endsWith('.html')?'text/html':'text/javascript'});
+  });
+  await deployed.goto('https://release.test/',{waitUntil:'commit'});
+  try{
+    await deployed.getByText('Before').waitFor({timeout:3000});
+  }finally{slow.resolve()}
+  await deployed.waitForFunction(()=>getComputedStyle(document.querySelector('h1')).color==='rgb(1, 2, 3)');
 });
 
 test('Vite exports keep large assets cacheable and respect explicit inlining',async t=>{
