@@ -111,7 +111,8 @@ test('mixed prepared React and stylesheet edits retain the live component and su
       await save({[css]:sheet(60)});
       await check('5 x 1',60);
       await save({[helper]:"export const number=6"});
-      await check('6 x 0',60);
+      // A helper-only change must retain the component state until reload.
+      await check('6 x 1',60);
       await page.reload();
       await check('6 x 0',60);
     }

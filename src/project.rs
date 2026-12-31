@@ -1,9 +1,11 @@
+pub(crate) mod globs;
 mod link;
 pub mod objects;
 mod pack;
 use crate::assets::document;
 use crate::cache::{Cache, Stats, Usage, uses_tailwind};
 use crate::inputs::Scope;
+use crate::prepared::document::Patch as DocumentPatch;
 use crate::release::{BuildIntent, Release};
 use crate::styles::{Index, Prepared};
 use crate::tools::{ROOT, Tools};
@@ -93,6 +95,14 @@ impl Frame {
         })
     }
 
+    pub(crate) fn built(&self, base: &str, preset: ViteConfig) -> Option<Arc<Release>> {
+        let items = self.vite_output.try_lock().ok()?;
+        let item = items
+            .iter()
+            .find(|item| item.preset == preset && item.base == base)?;
+        Some(Arc::clone(&item.release))
+    }
+
     pub(crate) fn build_ready(&self) -> bool {
         self.vite_output.try_lock().is_ok_and(|items| {
             items
@@ -153,6 +163,7 @@ pub struct Project {
     layers: Option<Arc<crate::vite_pool::Layers>>,
     spare: Arc<Mutex<Option<Arc<crate::tools::DevServer>>>>,
     pub(crate) pending: Option<crate::prepared::component::Pending>,
+    document_patch: Option<Arc<DocumentPatch>>,
     imports_only: bool,
     pub root: PathBuf,
     pub assets: Arc<Site>,
@@ -279,9 +290,11 @@ fn load(
             if !meta.is_file() {
                 continue;
             }
-            *size += usize::try_from(meta.len())?;
+            let len = usize::try_from(meta.len())?;
+            ensure!(len <= MAX_BYTES, "file limit exceeded");
+            *size += len;
             ensure!(
-                *size <= MAX_BYTES && files.len() < MAX_FILES,
+                *size <= livepage_rs::MAX_SOURCE_BYTES && files.len() < MAX_FILES,
                 "source limit exceeded"
             );
             files.insert(name.into(), index.read(&path, name, &meta)?);
@@ -692,6 +705,7 @@ impl Project {
             layers: None,
             spare: Default::default(),
             pending: None,
+            document_patch: None,
             imports_only: false,
             inputs,
             transforms,
@@ -1039,9 +1053,17 @@ impl Project {
             && preset == ViteConfig::Project
             && self.graph.draft.revision > 0
             && let Some(build) = &self.production
-            && let Some(site) = build.link(self)
         {
-            return Ok(site);
+            if let Some(patch) = &self.document_patch
+                && patch.revision == self.graph.draft.revision
+                && !env::var("LIVEPAGE_BUILD_REUSE").is_ok_and(|v| v == "0")
+                && let Some(site) = patch.apply(build.site()?, "./")
+            {
+                return Ok(site);
+            }
+            if let Some(site) = build.link(self) {
+                return Ok(site);
+            }
         }
         if self.graph.draft.revision == 0 && base == "./" && preset == ViteConfig::Project {
             if let Some(build) = &self.production {
@@ -1163,6 +1185,35 @@ impl Project {
             })
     }
 
+    fn document_edit(&mut self) -> Option<(DocumentPatch, Site)> {
+        let previous = self.document_patch.take();
+        let draft = &self.graph.draft;
+        let frame = self.frame.as_ref()?;
+        if !self.cached_vite
+            || self.dev.is_some()
+            || frame.dev_port.is_some()
+            || draft.revision == 0
+            || draft.is_open()
+        {
+            return None;
+        }
+        let original = match previous {
+            Some(patch) => Arc::clone(&patch.original),
+            None if frame.revision == 0 => Arc::clone(frame.site.as_ref()?),
+            None => return None,
+        };
+        let patch = DocumentPatch::new(original, draft)?;
+        if self.inputs.iter().any(|(name, src)| {
+            name.starts_with("vite.config.")
+                && !name.contains(".dev.")
+                && !livepage_rs::Rules::supports_linked_react(src)
+        }) {
+            return None;
+        }
+        let site = patch.apply((*patch.original).clone(), "/site/")?;
+        Some((patch, site))
+    }
+
     pub fn render(&mut self) -> Result<Arc<Frame>> {
         let disk = std::mem::take(&mut self.initial_disk) && !self.waiting;
         if self.waiting {
@@ -1178,6 +1229,25 @@ impl Project {
                     anyhow::anyhow!("waiting for index.html, App.tsx, App.vue or a main entry")
                 })?;
             self.waiting = false;
+        }
+        // A glob can observe edits to a matched module even if no import
+        // changed. Both prepared patches and unreferenced saves need this.
+        if self.graph.draft.revision > 0
+            && let Some(layers) = self
+                .layers
+                .as_ref()
+                .or_else(|| self.dev.as_ref().map(|dev| &dev.layers))
+            && !layers.disjoint(&self.graph.draft)
+        {
+            self.pending = None;
+            self.document_patch = None;
+            self.claim_worker();
+            return self.site(Backend::Vite);
+        }
+        if let Some((patch, site)) = self.document_edit() {
+            self.pending = None;
+            self.document_patch = Some(Arc::new(patch));
+            return self.site(Backend::Prepared(Arc::new(site)));
         }
         if let Some(mut pending) = self.pending.take()
             && let Some(frame) = &self.frame

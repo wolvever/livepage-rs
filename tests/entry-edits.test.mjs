@@ -74,6 +74,9 @@ test('a cached React entry resolves new helpers without a dev server and mounts 
   await check(12);
   await tab.reload();
   await check(12);
+  // The shell must not download unversioned copies of the frame's cached assets.
+  const hints=await tab.evaluate(()=>Array.from(document.querySelectorAll('link[rel=preload]'),el=>el.href));
+  assert(hints.every(url=>assets.includes(url)));
   await write(2,{[entry]:page('rates.tax * 2'),[calc]:null});
   await check(6);
   assert.deepEqual(await resources(),assets);

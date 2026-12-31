@@ -477,6 +477,24 @@ test('optional precompilation keeps named imports tree-shakable',async t=>{
   }
 });
 
+test('glob projects get an edit index without adding source files or optional imports',async t=>{
+  const {catalog}=await import('../scripts/precompile.mjs');
+  const dir=await mkdtemp(join(tmpdir(),'lp-globs-'));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  await mkdir(join(dir,'src'));
+  const index=catalog(dir,{
+    'src/menu.ts':"export const pages=import.meta.glob('./pages/**/*.ts')",
+    'src/components/ui/Panel.tsx':'export default ()=>null',
+    'src/index.css':'@tailwind utilities'
+  });
+  index.configure({resolve:{alias:[{find:'@',replacement:join(dir,'src')}]}});
+  assert.deepEqual(await readdir(join(dir,'src')),[]);
+  assert.doesNotMatch(await index.code(),/import\(/);
+  let received;
+  index.emit({emitFile:file=>received=JSON.parse(file.source)});
+  assert.deepEqual(received,{alias:true,tailwind:true,modules:[]});
+});
+
 test('automatic Lucide imports use its single-file distribution only when unused',async t=>{
   const {catalog}=await import('../scripts/precompile.mjs');
   const dir=await mkdtemp(join(tmpdir(),'lp-icons-'));

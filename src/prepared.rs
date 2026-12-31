@@ -2,8 +2,10 @@
 // Do not put /site/ URLs into a release archive.
 pub mod binding;
 pub mod component;
+pub(crate) mod document;
 mod factories;
 pub(crate) mod namespace;
+mod refresh;
 pub(crate) mod rewrite;
 use crate::project::{Project, Site};
 use crate::volume as fs;
@@ -23,7 +25,7 @@ pub(crate) fn key_with_vite(
     hash.update(&entry.len().to_le_bytes())
         .update(entry.as_bytes());
     hash.update(vite);
-    hash.update(b"production-graph-v1");
+    hash.update(b"production-graph-v2");
     hash.update(include_bytes!("../scripts/site.mjs"));
     hash.update(include_bytes!("../scripts/incremental.mjs"));
     hash.update(include_bytes!("../scripts/bindings.mjs"));

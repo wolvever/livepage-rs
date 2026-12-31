@@ -15,9 +15,11 @@ function candidates(){
 
 export function catalog(root,files){
   const paths=Object.keys(files);
-  const glob=paths.some(p=>/\.(?:[mc]?[jt]sx?|vue)$/.test(p)&&
-    /\bimport\s*\.\s*meta\s*\.\s*glob|require\.context|\b(?:import|new\s+URL)\s*\((?!\s*['"])/.test(files[p]));
-  if(glob)return null;
+  const sources=paths.filter(p=>/\.(?:[mc]?[jt]sx?|vue)$/.test(p));
+  if(sources.some(p=>/require\.context|\b(?:import|new\s+URL)\s*\((?!\s*['"])/.test(files[p])))return null;
+  // A private utility file could itself match a glob. Emit only the edit
+  // index. Rust verifies each changed path against the original matchers.
+  const glob=sources.some(p=>/\bimport\s*\.\s*meta\s*\.\s*glob/.test(files[p]));
   const tailwind=paths.some(p=>p.endsWith('.css')&&files[p].includes('@tailwind utilities'));
   const manifest=JSON.parse(files['package.json']??'{}');
   const modules=new Map();
@@ -26,7 +28,7 @@ export function catalog(root,files){
   // A bounded list avoids eagerly bundling an entire node_modules tree.
   const deps={...manifest.dependencies};
   const packages=new Set(['lucide-react','date-fns','streamdown','clsx','tailwind-merge','react-hook-form','zod']);
-  for(const path of paths){
+  for(const path of glob?[]:paths){
     if(!/^src\/components\/(ui|common)\/[\w-]+\.[jt]sx$/.test(path))continue;
     const code=files[path];
     if(path.includes("/common/")&&/from\s*['"](?:\.|@\/(?!components\/ui\/))/.test(code))continue;
@@ -38,7 +40,7 @@ export function catalog(root,files){
   // A dynamic namespace import of an already used barrel forces Vite to
   // retain all of its exports in the initial graph. Keep the named bindings
   // for those libraries and leave explicit livepage.imports to the caller.
-  for(const path of paths){
+  for(const path of glob?[]:paths){
     if(!/\.[jt]sx?$/.test(path))continue;
     for(const [,id] of files[path].matchAll(/\bimport\s*\{[^{}]*\}\s*from\s*['"](lucide-react|date-fns|react-router(?:-dom)?)['"]/g))
       packages.delete(id);
@@ -52,13 +54,14 @@ export function catalog(root,files){
       // Use the project's own Tailwind scan and cascade. The temporary
       // candidate list never enters a source checkout or release build.
       const path='src/__lp_utilities.tsx';
-      if(tailwind&&!Object.hasOwn(files,path)&&paths.some(p=>/^src\/.*\.tsx$/.test(p))){
+      if(!glob&&tailwind&&!Object.hasOwn(files,path)&&paths.some(p=>/^src\/.*\.tsx$/.test(p))){
         writeFileSync(join(root,path),'// '+candidates(),{flag:'wx'});
         added=join(root,path);
       }
     },
     async code(ctx){
       used=true;
+      if(glob)return 'const optional={};\n';
       // Only React pages with live bindings need these filesystem probes.
       for(const id of packages){
         if(Object.hasOwn(deps,id)&&!manifest.livepage?.imports?.[id]&&existsSync(join(root,'node_modules',id)))

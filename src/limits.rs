@@ -71,9 +71,13 @@ pub fn available_mib() -> u64 {
 // Retain the current state between the two thresholds to avoid repeated
 // shutdown and relaunch when memory use fluctuates around one limit.
 fn threshold(current: u64, limit: u64) -> Option<bool> {
-    if current >= limit.saturating_sub(limit / 8) {
+    let high = limit.saturating_sub(limit / 8);
+    // Leave the same reserve on small pods. On larger ones, releasing
+    // one default framework budget is enough to leave the high state.
+    let gap = (limit / 8).min(512 << 20);
+    if current >= high {
         Some(true)
-    } else if current < limit.saturating_sub(limit / 4) {
+    } else if current < high.saturating_sub(gap) {
         Some(false)
     } else {
         None
@@ -258,5 +262,10 @@ mod tests {
         assert_eq!(threshold(875, 1000), Some(true));
         assert_eq!(threshold(800, 1000), None);
         assert_eq!(threshold(749, 1000), Some(false));
+        let mib = 1 << 20;
+        assert_eq!(threshold(7168 * mib, 8192 * mib), Some(true));
+        assert_eq!(threshold(6656 * mib, 8192 * mib), None);
+        assert_eq!(threshold(6400 * mib, 8192 * mib), Some(false));
+        assert_eq!(threshold(1550 * mib, 2048 * mib), None);
     }
 }

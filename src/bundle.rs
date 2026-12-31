@@ -14,7 +14,7 @@ use std::{
 };
 use zip::ZipArchive;
 
-pub fn archive(project: &mut Project, options: &Value) -> Result<Bytes> {
+fn target(project: &Project, options: &Value) -> Result<(String, Option<ViteConfig>)> {
     let base = options["baseUrl"].as_str().unwrap_or("./");
     ensure!(
         (base.starts_with('/')
@@ -30,7 +30,6 @@ pub fn archive(project: &mut Project, options: &Value) -> Result<Bytes> {
     } else {
         format!("{base}/")
     };
-    let rev = project.graph.draft.revision;
     if options["vite"] == true
         || options["web"] == true
         || project.frame.as_ref().is_some_and(|f| f.vite)
@@ -39,17 +38,32 @@ pub fn archive(project: &mut Project, options: &Value) -> Result<Bytes> {
             options["vite"] != true || options["web"] != true,
             "choose web or vite"
         );
-        return project
-            .vite_release(
-                &base,
-                if options["web"] == true {
-                    ViteConfig::Web
-                } else {
-                    ViteConfig::Project
-                },
-            )?
-            .archive();
+        let preset = if options["web"] == true {
+            ViteConfig::Web
+        } else {
+            ViteConfig::Project
+        };
+        return Ok((base, Some(preset)));
     }
+    Ok((base, None))
+}
+
+// A read-only lookup must never wait for or initiate a compiler.
+pub(crate) fn existing(project: &Project, options: &Value) -> Result<Option<Arc<Release>>> {
+    let (base, preset) = target(project, options)?;
+    Ok(project
+        .frame
+        .as_ref()
+        .filter(|frame| frame.revision == project.graph.draft.revision && !frame.incomplete)
+        .and_then(|frame| frame.built(&base, preset?)))
+}
+
+pub fn archive(project: &mut Project, options: &Value) -> Result<Bytes> {
+    let (base, preset) = target(project, options)?;
+    if let Some(preset) = preset {
+        return project.vite_release(&base, preset)?.archive();
+    }
+    let rev = project.graph.draft.revision;
     let output = project.output_at(rev, "client", &base)?;
     let native = project.frame.as_ref().is_some_and(|f| f.site.is_none());
     if !native && base == "./" {
@@ -312,6 +326,29 @@ pub fn pack(dir: &Path, out: &Path) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_only_export_requires_the_current_release_and_exact_target() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        fs::write(root.join("index.html"), "<p>ready</p>")?;
+        let mut project = Project::open(root, "index.html".into())?;
+        project.render()?;
+        // Use the current HTML as a completed Vite site without invoking Node.
+        Arc::get_mut(project.frame.as_mut().unwrap()).unwrap().vite = true;
+        let options = json!({"vite": true});
+        assert!(existing(&project, &options)?.is_none());
+        let release = project.vite_release("./", ViteConfig::Project)?;
+        assert!(Arc::ptr_eq(
+            &release,
+            &existing(&project, &options)?.unwrap()
+        ));
+        assert!(existing(&project, &json!({"baseUrl":"/other"}))?.is_none());
+        assert!(existing(&project, &json!({"web":true}))?.is_none());
+        project.graph.draft.revision += 1;
+        assert!(existing(&project, &options)?.is_none());
+        Ok(())
+    }
 
     #[test]
     fn native_archive_reuses_complete_output_until_base_or_revision_changes() -> Result<()> {

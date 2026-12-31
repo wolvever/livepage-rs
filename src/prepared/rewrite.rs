@@ -310,7 +310,8 @@ fn covered_changes(site: &Site, css: &str, unit: &Unit, existing: &str) -> bool 
 pub(super) struct Replacement<'a> {
     pub name: &'a str,
     pub key: &'a str,
-    pub entry_tokens: Option<&'a str>,
+    pub tokens: &'a str,
+    pub family: Option<&'a str>,
     pub added: &'a BTreeSet<String>,
     pub rules: &'a Rules,
     pub before: &'a Imports,
@@ -318,17 +319,18 @@ pub(super) struct Replacement<'a> {
 }
 
 impl Replacement<'_> {
+    #[cfg(test)]
     pub fn patch(&self, site: &Site, draft: &Draft) -> Option<Site> {
-        self.patch_entry(site, draft, &mut None)
+        self.apply(site, draft, &mut None)
     }
 
-    pub(super) fn patch_entry(
+    pub(super) fn apply(
         &self,
         site: &Site,
         draft: &Draft,
         module: &mut Option<std::sync::Arc<String>>,
     ) -> Option<Site> {
-        let (style, script) = parts(site)?;
+        let (style, _) = parts(site)?;
         let index: Catalog = serde_json::from_str(site.get(INDEX)?).ok()?;
         let mut css = String::new();
         let mut imports = BTreeMap::new();
@@ -422,38 +424,37 @@ impl Replacement<'_> {
                 mapped.insert(id, spec.to_owned());
             }
         }
-        if let Some(tokens) = self.entry_tokens {
+        // A later edit can stop importing a private helper. Keep unused
+        // files on disk, but never silently suppress a dependency change.
+        if self.added.len() > 32
+            || !self
+                .added
+                .iter()
+                .filter(|path| !used.contains(path))
+                .all(|path| {
+                    let Some((stem, "js" | "ts" | "jsx" | "tsx")) = path.rsplit_once('.') else {
+                        return false;
+                    };
+                    let Some(leaf) = stem.rsplit('/').next() else {
+                        return false;
+                    };
+                    let suffix = format!("/{leaf}");
+                    leaf != "index"
+                        && !leaf.contains('.')
+                        && !draft.names().any(|name| {
+                            draft
+                                .template_text(name)
+                                .is_some_and(|text| text.contains(&suffix))
+                        })
+                })
+        {
+            return None;
+        }
+        if index.tailwind && !covered_changes(site, &css, self.after, self.tokens) {
+            return None;
+        }
+        let Some(family) = self.family else {
             if !imports.is_empty() || !css.is_empty() {
-                return None;
-            }
-            if index.tailwind && !covered_changes(site, "", self.after, tokens) {
-                return None;
-            }
-            // A later edit can stop importing a private helper. Keep unused
-            // files on disk, but never silently suppress a dependency change.
-            if self.added.len() > 32
-                || !self
-                    .added
-                    .iter()
-                    .filter(|path| !used.contains(path))
-                    .all(|path| {
-                        let Some((stem, "js" | "ts" | "jsx" | "tsx")) = path.rsplit_once('.')
-                        else {
-                            return false;
-                        };
-                        let Some(leaf) = stem.rsplit('/').next() else {
-                            return false;
-                        };
-                        let suffix = format!("/{leaf}");
-                        leaf != "index"
-                            && !leaf.contains('.')
-                            && !draft.names().any(|name| {
-                                draft
-                                    .template_text(name)
-                                    .is_some_and(|text| text.contains(&suffix))
-                            })
-                    })
-            {
                 return None;
             }
             // The browser reloads only the preview frame. Each mount owns
@@ -483,16 +484,17 @@ impl Replacement<'_> {
             }
             next.insert("__lp_entry.js".into(), std::sync::Arc::new(body));
             return Some(next);
-        }
-        if self.added.len() != used.len()
-            // Keep using the same runtime when the last helper goes away.
-            // It also resets the previous CSS and version before a redo.
-            || !index.tailwind && imports.is_empty() && locals.is_empty()
-                && !script.starts_with("globalThis.__lpEdit=")
-            || index.tailwind && !covered(site, &css, self.after)
-        {
-            return None;
-        }
+        };
+        let portable = imports.is_empty()
+            && css.is_empty()
+            && style.is_empty()
+            && !self.after.code.contains("lp-ref-")
+            && !self.after.code.contains("__env")
+            && !self.after.code.contains("import(")
+            && self
+                .before
+                .keys()
+                .all(|id| self.after.imports.contains_key(id));
         let (imports, mapped) = (
             serde_json::to_string(&imports).ok()?,
             serde_json::to_string(&mapped).ok()?,
@@ -501,13 +503,16 @@ impl Replacement<'_> {
             "lookup=>{{const aliases={mapped};const require=id=>{{{locals}return lookup(aliases[id]??id)}};const exports={{}};{}\nreturn exports.default}}",
             self.after.code
         );
+        if portable {
+            *module = Some(std::sync::Arc::new(factory.clone()));
+        }
         let version = sha256(&factory);
         let css = serde_json::to_string(&css).ok()?;
         combined(
             site,
             style,
             format!(
-                r#"globalThis.__lpEdit={{key:"{}",version:"{version}",imports:{imports},css:{css},factory:{factory}}};globalThis.__lpApply?.();"#,
+                r#"globalThis.__lpEdit={{key:"{}",version:"{version}",family:{family},imports:{imports},css:{css},factory:{factory}}};globalThis.__lpApply?.();"#,
                 self.key
             ),
         )
@@ -573,7 +578,8 @@ mod tests {
         let change = Replacement {
             name,
             key: "app",
-            entry_tokens: None,
+            tokens: "",
+            family: Some("null"),
             added: &BTreeSet::new(),
             rules: &Rules::default(),
             before: &before.imports,
@@ -595,7 +601,8 @@ mod tests {
         let change = Replacement {
             name: "src/App.tsx",
             key: "app",
-            entry_tokens: None,
+            tokens: "",
+            family: Some("null"),
             added: &BTreeSet::from([name.to_owned()]),
             rules: &Rules::default(),
             before: &Imports::new(),

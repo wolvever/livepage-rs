@@ -10,10 +10,11 @@ function prepare(key,selector){
   const visible=el=>el?.checkVisibility({checkOpacity:true,checkVisibilityCSS:true});
   const tried=new Set();
   const controls=[
-    ['tab','[role=tab]:not([aria-selected=true])'],
+    ['tab','[role=tab]:not([aria-selected=true]),.weui-tabbar__item:not(.weui-bar__item_on),.taro-tabbar__item,.tab-bar .tab-item'],
+    ['expand','button[aria-haspopup=menu]:not([aria-expanded=true])'],
     ['expand','details:not([open])>summary,[aria-expanded=false]'],
     ['input','input:not([type]),input[type=text],input[type=search],textarea'],
-    ['choice','input[type=radio]:not(:checked),button,[role=button]']
+    ['choice','input[type=radio]:not(:checked),button,[role=button],taro-button-core,taro-view-core[class*=menu],taro-view-core[class*=tab]']
   ];
   const unsafe=/delete|remove|save|submit|upload|download|register|login|sign.?in|log.?out|password|reset|buy|pay|confirm|send|order|subscribe|publish|share|purchase|checkout|accept|删除|清空|移除|保存|提交|下载|上传|注册|登录|退出|密码|付款|支付|购买|下单|授权|确认|发送|发布|分享|重置|注销/i;
   const navigation=/menu|filter|next|more|expand|detail|view|explore|prev|toggle|菜单|切换|分类|更多|展开|下一|上一|详情|查看|筛选|主题|模式|返回|预览|介绍|目录/i;

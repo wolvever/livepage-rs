@@ -1,4 +1,5 @@
 // One watcher for every private directory under a pool. The registry owns no sessions.
+mod inbox;
 mod trees;
 use super::{App, Shared};
 use anyhow::{Result, anyhow};
@@ -19,7 +20,7 @@ pub(super) struct Observer {
     tx: mpsc::Sender<Notice>,
 }
 type Paths = BTreeSet<PathBuf>;
-type Registry = Arc<Mutex<BTreeMap<PathBuf, Weak<App>>>>;
+type Registry = Arc<Mutex<BTreeMap<PathBuf, Arc<inbox::Inbox>>>>;
 
 // Remove the weak entry as the workspace closes. An empty directory may
 // receive no events, and a worker may keep the directory alive for longer.
@@ -60,8 +61,6 @@ impl Hub {
             .tempdir_in(parent.canonicalize()?)?;
         let registry: Registry = Arc::default();
         let members = Arc::clone(&registry);
-        // Use the same bounded worker pool as API edits. A slow compile in one
-        // workspace must not delay file notifications in every other workspace.
         let runtime = tokio::runtime::Handle::try_current()?;
         let base = root.path().to_path_buf();
         let watcher = watch(root.path(), None, move |mut events, watch| {
@@ -95,21 +94,11 @@ impl Hub {
                 }
             }
             for (dir, batch) in batches {
-                let target = {
-                    let Ok(registry) = members.lock() else {
-                        return;
-                    };
-                    let Some(handle) = registry.get(&dir) else {
-                        continue;
-                    };
-                    Weak::clone(handle)
-                };
-                let watch = Arc::clone(watch);
-                runtime.spawn_blocking(move || {
-                    let mut batch = batch;
-                    batch.expand(&target, &dir, Scope::Project, &watch);
-                    dispatch(&target, batch)
-                });
+                if let Ok(registry) = members.lock()
+                    && let Some(inbox) = registry.get(&dir)
+                {
+                    inbox.push(batch, dir, watch, &runtime);
+                }
             }
         })?;
         Ok(Self {
@@ -137,7 +126,7 @@ impl Hub {
         self.registry
             .lock()
             .map_err(|_| anyhow!("watch registry unavailable"))?
-            .insert(dir.path().to_path_buf(), Arc::downgrade(app));
+            .insert(dir.path().to_path_buf(), inbox::Inbox::new(app));
         Ok(dir)
     }
 }
@@ -214,20 +203,30 @@ fn helpers(app: &Weak<App>, paths: &Paths) -> bool {
     let Ok(w) = app.project.lock() else {
         return false;
     };
+    let root = w
+        .checkout
+        .as_ref()
+        .map_or(w.project.root.as_path(), |dir| dir.path());
     w.latest()
-        && w.project.prepared_page()
-        && w.project
-            .frame
-            .as_ref()
-            .and_then(|f| f.site.as_ref())
-            .is_some_and(|site| site.contains_key(crate::prepared::rewrite::INDEX))
+        && (w.pool
+            || w.project.prepared_page()
+                && w.project
+                    .frame
+                    .as_ref()
+                    .and_then(|f| f.site.as_ref())
+                    .is_some_and(|site| site.contains_key(crate::prepared::rewrite::INDEX)))
         && paths.iter().all(|path| {
-            path.strip_prefix(&w.project.root)
+            path.strip_prefix(root)
                 .ok()
                 .and_then(|p| p.to_str())
                 .is_some_and(|name| {
                     name.starts_with("src/")
-                        && matches!(name.rsplit_once('.'), Some((_, "ts" | "js" | "css")))
+                        && (matches!(name.rsplit_once('.'), Some((_, "ts" | "js" | "css")))
+                            || w.pool
+                                && matches!(
+                                    name.rsplit_once('.'),
+                                    Some((_, "tsx" | "jsx" | "vue" | "mts" | "json"))
+                                ))
                         && !w.project.graph.draft.contains(name)
                 })
         })

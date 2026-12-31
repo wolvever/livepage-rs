@@ -46,6 +46,7 @@ pub struct Layers {
     objects: Arc<crate::project::objects::Objects>,
     documents: Site,
     pub routes: Vec<String>,
+    globs: OnceCell<Option<crate::project::globs::Globs>>,
     lower: OnceCell<TempDir>,
     free: Mutex<Vec<TempDir>>,
 }
@@ -71,9 +72,17 @@ impl Layers {
             documents,
             routes,
             files,
+            globs: OnceCell::new(),
             lower: OnceCell::new(),
             free: Mutex::default(),
         }
+    }
+
+    pub fn disjoint(&self, draft: &livepage_rs::Draft) -> bool {
+        self.globs
+            .get_or_init(|| crate::project::globs::Globs::read(&self.files))
+            .as_ref()
+            .is_some_and(|globs| draft.local_names().all(|path| globs.excludes(path)))
     }
 
     pub fn documents(&self, edits: &Overlay) -> Site {

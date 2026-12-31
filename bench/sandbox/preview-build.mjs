@@ -10,16 +10,17 @@ import {request,rpc} from '../../tests/http.mjs';
 import {pageProbe} from './page-check.mjs';
 import {openChrome} from './sandbox-browser.mjs';
 // Use an isolated Linux sandbox. Source and dependencies must already exist.
-const [executable,checkout,cache,mode]=process.argv.slice(2);
+const [executable,checkout,cache,mode,component]=process.argv.slice(2);
 const stock=mode==='stock',paired=stock||mode==='compare';
 if(!['auto','instant','live','manual','compare','stock'].includes(mode)||!cache||!checkout||!executable||stock&&cache!=='-')
-  throw Error('Usage: node preview-build.mjs LIVEPAGE APP PACK.lp|- auto|instant|live|manual|compare|stock');
+  throw Error('Usage: node preview-build.mjs LIVEPAGE APP PACK.lp|- auto|instant|live|manual|compare|stock [component.tsx]');
 const bin=resolve(executable),source=resolve(checkout);
 const html=readFileSync(join(source,'index.html'),'utf8');
 // A starter may retain an unused TSX file after switching to a standalone page.
 const standalone=!/<script\b[^>]*\bsrc\s*=/i.test(html);
-const entry=standalone?'index.html':'src/main.tsx';
+const entry=component??(standalone?'index.html':'src/main.tsx');
 const orig=readFileSync(join(source,entry),'utf8');
+const editComponent=component?(await import('./react-edit.mjs')).componentEdit(orig):null;
 const pack=cache==='-'?null:resolve(cache);
 const dir=mkdtempSync(join(tmpdir(),'preview-build-')),children=[];
 const app=pack?source:join(dir,'checkout');
@@ -196,13 +197,14 @@ try{
       kb:Math.round(scripts.reduce((a,e)=>a+e.decodedBodySize,0)/1024)};
   })()`).catch(()=>null);
   if(paired)r.navigation=await navigation();
+  if(component)await b.evaluate('(document.querySelector("iframe[data-livepage]")?.contentWindow??window).__lpProbeDocument=true');
   let initialEdit,lastEdit;
   for(let j=0;j<3;j++){
     r.phase='edit'+j;
     const tag=marker+'r'+j,nd='feature_'+tag,sub=join(w.directory,'src',nd,'nested');
     const prefix=standalone?'./src/':'./';
     const proof='import {label as currentLabel} from "'+prefix+nd+'/nested/value";\n{const badge=document.createElement("button");badge.id="lp-proof";badge.textContent=currentLabel(4);badge.onclick=()=>{badge.textContent=currentLabel(5)};badge.style.cssText="position:fixed;z-index:2147483647;top:0;left:0;display:block;background:white;color:black";document.getElementById("lp-proof")?.remove();document.body.appendChild(badge);}\n';
-    const code=standalone?orig.replace(/<\/body\s*>/i,()=>'<script type="module">'+proof+'</script></body>'):orig+'\n'+proof;
+    const code=editComponent?editComponent('./'+nd+'/nested/value'):standalone?orig.replace(/<\/body\s*>/i,()=>'<script type="module">'+proof+'</script></body>'):orig+'\n'+proof;
     const cut=cpu(),t=now();
     lastEdit=t;
     mkdirSync(sub,{recursive:true});
@@ -227,6 +229,7 @@ try{
       r.phase='initialEdit';initialEdit=await archive('initialEdit');
       r.initialEdit.endToEnd=ms(t);
       r.editNavigation=await navigation();
+      if(component)r.sameDocument=await b.evaluate('!!(document.querySelector("iframe[data-livepage]")?.contentWindow??window).__lpProbeDocument');
     }
   }
   r.phase='edited';const edited=await archive('edited');

@@ -52,7 +52,7 @@ const runtime={
           const exports=Object.create(modules[id]);
           Object.defineProperty(exports,'__esModule',{value:true});
           return exports;
-        })};
+        }),family:change.family};
         dispatchEvent(new Event('lp:value'));
       }
     };
@@ -68,6 +68,9 @@ const runtime={
     }
     export function component(key,original,imports){
       let current=original,version;
+      // Keep a stable owner for compatible state/ref hooks. A different
+      // signature mounts just the new component, leaving its parent intact.
+      function Family({render,props}){return render(props)}
       const snapshot=()=>{
         const load=globalThis.__lpComponents?.[key];
         if(load&&load!==version){
@@ -82,7 +85,11 @@ const runtime={
       // snapshot after it attaches the existing DOM nodes.
       const serverSnapshot=()=>original;
       return function LiveComponent(props){
-        return React.createElement(useSyncExternalStore(subscribe,snapshot,serverSnapshot),props);
+        const render=useSyncExternalStore(subscribe,snapshot,serverSnapshot);
+        const key=render===original?'base':globalThis.__lpComponents?.family;
+        return key&&!render.defaultProps&&!render.contextTypes
+          ?React.createElement(Family,{key,render,props})
+          :React.createElement(render,props);
       }
     }
     // One browser listener per runtime, independent of the number of leaves.
@@ -241,13 +248,15 @@ function entryBoundary(body,src,name,changes,used,namespace){
 // Retain project imports so the replacement shares the original React.
 function boundary(body,src,name,changes,used){
   const exported=body.find(n=>n.type==='ExportDefaultDeclaration');
-  if(!exported||body.some(n=>n.type==='ExportAllDeclaration'||n.type==='ExportNamedDeclaration'&&n.exportKind!=='type'))return;
+  if(!exported||body.some(n=>n.type==='ExportAllDeclaration'||n.type==='ExportNamedDeclaration'&&
+    n.exportKind!=='type'&& !['FunctionDeclaration','TSTypeAliasDeclaration','TSInterfaceDeclaration'].includes(n.declaration?.type)))return;
   const decl=exported.declaration;
   const fn=decl.type==='FunctionDeclaration';
   const local=fn?decl.id?.name:decl.type==='Identifier'?decl.name:null;
   if(!local||!(/^[A-Z]/.test(local))||decl.async||decl.generator)return;
-  if(!fn&&!body.some(n=>n.type==='VariableDeclaration'&&n.declarations.some(d=>
-      d.id.name===local&&['ArrowFunctionExpression','FunctionExpression'].includes(d.init?.type)&&!d.init.async)))return;
+  if(!fn&&!body.some(n=>n.type==='FunctionDeclaration'&&n.id?.name===local&&!n.async&&!n.generator||
+    n.type==='VariableDeclaration'&&n.declarations.some(d=>
+      d.id.name===local&&['ArrowFunctionExpression','FunctionExpression'].includes(d.init?.type)&&!d.init.async&&!d.init.generator)))return;
   const deps=new Map();
   for(const n of body){
     if(n.type!=='ImportDeclaration'||n.importKind==='type')continue;

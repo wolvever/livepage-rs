@@ -20,7 +20,7 @@ fn parse(source: &str) -> Option<Module> {
     parse_module(source, TsSyntax::default())
 }
 
-pub(super) fn parse_module(source: &str, syntax: TsSyntax) -> Option<Module> {
+pub(crate) fn parse_module(source: &str, syntax: TsSyntax) -> Option<Module> {
     let file = SourceMap::default().new_source_file(FileName::Anon.into(), source.to_owned());
     let mut errors = Vec::new();
     let module = parse_file_as_module(
@@ -213,13 +213,13 @@ struct Boundary {
     path: String,
     chunk: Weak<String>,
     imports: Imports,
+    tokens: Arc<String>,
     entry: Option<Entry>,
 }
 
 struct Entry {
     calls: Imports,
     order: Vec<String>,
-    tokens: Arc<String>,
 }
 
 impl Entry {
@@ -267,13 +267,13 @@ impl Boundary {
         let entry = is_entry.then(|| Entry {
             calls: super::namespace::narrow(&mut unit, old),
             order: unit.static_imports().to_vec(),
-            tokens: Arc::clone(&unit.tokens),
         });
         let boundary = Arc::new(Self {
             entry,
             key,
             path: path.clone(),
             chunk: Arc::downgrade(chunk),
+            tokens: unit.tokens,
             imports: unit.imports,
         });
         *slot = Some(Arc::clone(&boundary));
@@ -464,13 +464,14 @@ impl Pending {
             return super::rewrite::Replacement {
                 name,
                 key: &before.key,
-                entry_tokens: Some(&entry.tokens),
+                tokens: &before.tokens,
+                family: None,
                 added: &self.added,
                 rules,
                 before: &before.imports,
                 after: &after,
             }
-            .patch_entry(site, draft, &mut self.module);
+            .apply(site, draft, &mut self.module);
         }
         let key = &before.key;
         let (style, script) = super::rewrite::parts(site)?;
@@ -486,19 +487,25 @@ impl Pending {
         let after = rules
             .compile(name, &super::factories::bind(site, name, &new)?)
             .ok()?;
-        if after.vite || !after.code.contains("default") || new.contains("require(") {
+        if after.vite
+            || !after.code.contains("default")
+            || after.code.contains("__env")
+            || new.contains("require(")
+        {
             return None;
         }
+        let family = super::refresh::family(old, &new)?;
         if let Some(page) = (super::rewrite::Replacement {
             name,
             key,
-            entry_tokens: None,
+            tokens: &before.tokens,
+            family: Some(&family),
             added: &self.added,
             rules,
             before: &before.imports,
             after: &after,
         })
-        .patch(site, draft)
+        .apply(site, draft, &mut self.module)
         {
             return Some(page);
         }
@@ -550,7 +557,7 @@ return exports.default}}"#
         // Keep the same factory on a live page so React retains local state.
         let version = sha256(&factory);
         let component = format!(
-            r#"globalThis.__lpComponents={{"{key}":globalThis.__lpComponents?.version==="{version}"?globalThis.__lpComponents["{key}"]:{factory},version:"{version}"}};"#
+            r#"globalThis.__lpComponents={{"{key}":globalThis.__lpComponents?.version==="{version}"?globalThis.__lpComponents["{key}"]:{factory},family:{family},version:"{version}"}};"#
         );
         super::rewrite::combined(site, style, component)
     }
@@ -753,7 +760,6 @@ mod tests {
         let entry = super::Entry {
             calls: Default::default(),
             order: before.static_imports().to_vec(),
-            tokens: before.tokens,
         };
         assert!(entry.retains_order(
             &before.imports,

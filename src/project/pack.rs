@@ -28,7 +28,7 @@ fn vite_manifest(root: &Path) -> Result<Vec<u8>> {
 fn context_with_vite(vite: &[u8]) -> Result<String> {
     let mut hash = blake3::Hasher::new();
     hash.update(b"livepage-vite-pack-v1");
-    hash.update(b"production-graph-v1");
+    hash.update(b"production-graph-v2");
     hash.update(include_bytes!("../../scripts/site.mjs"));
     hash.update(include_bytes!("../../scripts/incremental.mjs"));
     hash.update(include_bytes!("../../scripts/bindings.mjs"));
@@ -129,14 +129,35 @@ fn compressed(page: &[u8]) -> Vec<Vec<u8>> {
 // Store compressed chunks once per pool. A preview never expands the release.
 pub(super) struct Production {
     original: Vec<Vec<u8>>,
-    graph: Option<Vec<u8>>,
+    graph: Option<std::sync::Mutex<Dependencies>>,
+}
+
+// Promote small graphs once per pool. Drop the encoded copy on promotion.
+// Large graphs and memory-constrained pods retain only the compressed bytes.
+enum Dependencies {
+    Packed(Vec<u8>),
+    Ready(Arc<link::Graph>),
+}
+
+impl Dependencies {
+    fn load(&mut self) -> Option<Arc<link::Graph>> {
+        let bytes = match self {
+            Self::Packed(bytes) => bytes,
+            Self::Ready(graph) => return Some(Arc::clone(graph)),
+        };
+        let size = lz4_flex::block::uncompressed_size(bytes).ok()?.0;
+        let graph = Arc::new(decode_block(bytes).ok()?);
+        if size <= 4 << 20 && !crate::limits::pressure() {
+            *self = Self::Ready(Arc::clone(&graph));
+        }
+        Some(graph)
+    }
 }
 
 impl Production {
     pub(super) fn link(&self, project: &Project) -> Option<Site> {
-        let bytes = self.graph.as_ref()?;
         let (entry, module) = project.pending.as_ref()?.entry_module()?;
-        let graph = decode_block::<link::Graph>(bytes).ok()?;
+        let graph = self.graph.as_ref()?.lock().ok()?.load()?;
         let site = graph.link(project, entry, module)?;
         super::validate_output(&site).ok()?;
         if env::var_os("LIVEPAGE_PROFILE").is_some_and(|v| v == "1") {
@@ -241,7 +262,9 @@ impl<'a> Index<'a> {
         (!self.production.is_empty()).then(|| {
             Arc::new(Production {
                 original: self.production.iter().map(|b| b.to_vec()).collect(),
-                graph: self.graph.map(|s| s.to_vec()),
+                graph: self
+                    .graph
+                    .map(|s| std::sync::Mutex::new(Dependencies::Packed(s.to_vec()))),
             })
         })
     }

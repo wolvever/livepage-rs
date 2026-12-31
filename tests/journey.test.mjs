@@ -37,6 +37,8 @@ async function browser(t){
 test('journey requires an observable effect and respects a specific expectation',async t=>{
   const b=await browser(t);
   const page=html=>b.evaluate('document.body.innerHTML='+JSON.stringify(html));
+  await page(`<div class="weui-tabbar"><div class="weui-tabbar__item" onclick="this.innerText='Second panel'">Explore</div></div>`);
+  assert.deepEqual(await checkJourney(b,'null'),{ok:true,kind:'tab'});
   await page('<button role="tab">Inert</button><details><summary>More</summary><p>Content</p></details>');
   assert.deepEqual(await checkJourney(b,'null'),{ok:true,kind:'expand'});
   await page('<button id="open" type="button" onclick="this.innerText=\'Ready\'">More</button>');

@@ -432,6 +432,34 @@ async fn examine(app: Shared, mut query: Value, summary: Option<Value>) -> Respo
     }
 }
 
+async fn recover(mut pressure: impl FnMut() -> bool, interval: Duration) -> bool {
+    for _ in 0..8 {
+        if !pressure() {
+            return true;
+        }
+        tokio::time::sleep(interval).await;
+    }
+    !pressure()
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn retry_only_after_memory_recovers() {
+    let mut samples = 0;
+    assert!(
+        recover(
+            || {
+                samples += 1;
+                samples < 3
+            },
+            Duration::ZERO
+        )
+        .await
+    );
+    assert_eq!(samples, 3);
+    assert!(!recover(|| true, Duration::ZERO).await);
+}
+
 async fn build(
     Extension(app): Extension<Shared>,
     headers: HeaderMap,
@@ -454,7 +482,8 @@ async fn build(
         {
             return bad("invalid archive options");
         }
-        let work = spawn_blocking(move || -> Result<Bytes> {
+        let revision = app.status().revision;
+        let export = move || -> Result<Option<Bytes>> {
             let mut project = {
                 let w = app
                     .project
@@ -466,16 +495,47 @@ async fn build(
                 anyhow::ensure!(
                     w.latest()
                         && !w.project.waiting
+                        && w.saved == revision
                         && input.get("base").is_none_or(|v| v == w.saved),
                     "save a complete entry before building"
                 );
+                if crate::limits::pressure() {
+                    let release = crate::bundle::existing(&w.project, &input)?;
+                    drop(w);
+                    let Some(release) = release else {
+                        return Ok(None);
+                    };
+                    return release.bounded_archive(crate::limits::available_mib());
+                }
                 w.project.clone()
             };
-            crate::bundle::archive(&mut project, &input)
-        })
-        .await;
+            crate::bundle::archive(&mut project, &input).map(Some)
+        };
+        let work = if crate::limits::pressure() {
+            let first = spawn_blocking(export.clone()).await;
+            if matches!(first, Ok(Ok(None))) {
+                // A previous compiler may still be retiring. Park at most
+                // one request, without a workspace lock or blocking thread.
+                // Recheck the budget and the same revision before building.
+                static WAIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+                let Ok(_permit) = WAIT.try_acquire() else {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                };
+                if !recover(crate::limits::pressure, Duration::from_millis(250)).await {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+                spawn_blocking(export).await
+            } else {
+                first
+            }
+        } else {
+            spawn_blocking(export).await
+        };
         return match work {
-            Ok(Ok(bytes)) => ([(header::CONTENT_TYPE, "application/zip")], bytes).into_response(),
+            Ok(Ok(Some(bytes))) => {
+                ([(header::CONTENT_TYPE, "application/zip")], bytes).into_response()
+            }
+            Ok(Ok(None)) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
             Ok(Err(e)) => conflict(&e.to_string()),
             Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         };

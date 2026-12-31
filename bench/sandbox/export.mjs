@@ -49,6 +49,7 @@ export async function inspectExport(bin,dist,expected='',interact){
     const [serverMs,chromeMs]=await Promise.all([address,setup]);
     const origin=new URL(url).origin;
     const {cdp,evaluate}=browser;
+    if(interact)await cdp('Network.setBlockedURLs',{urls:['https://*','wss://*']});
     async function view(width,height,mobile){
       const previous=mobile?await evaluate('performance.timeOrigin'):0;
       if(mobile)await cdp('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile});
@@ -105,7 +106,13 @@ export async function inspectExport(bin,dist,expected='',interact){
 if(import.meta.main){
   const [bin,dist,expected]=process.argv.slice(2);
   if(!dist)throw Error('Expected LIVEPAGE EXTRACTED_DIR [EXPECTED_TEXT]');
-  const {result}=await inspectExport(bin,dist,expected);
-  console.log(JSON.stringify(result));
+  let journey;
+  const verify=expected==='--journey';
+  const {result}=await inspectExport(bin,dist,verify?'':expected,verify?async browser=>{
+    const {checkJourney}=await import('./journey.mjs');
+    journey=await checkJourney(browser,await browser.evaluate('location.origin'));
+    return journey.ok;
+  }:undefined);
+  console.log(JSON.stringify({...result,journey}));
   if(!result.ok)process.exitCode=1;
 }
