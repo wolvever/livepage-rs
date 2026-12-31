@@ -2,7 +2,7 @@
 // The first caller writes immediately. Callers that arrive during its sync
 // share the next transaction, without a timer or a permanent writer thread.
 use super::{APPEND, Database, transaction};
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, ensure};
 use rusqlite::params;
 use std::cell::Cell;
 use std::sync::{Mutex, mpsc};
@@ -30,6 +30,21 @@ pub(super) fn save(db: &Database, id: &str, base: u64, revision: u64, patch: Str
             .lock()
             .map_err(|_| anyhow!("save queue unavailable"))
     };
+    // An isolated edit can use borrowed parameters and return directly from
+    // the FULL commit. Do not skip a group already waiting for this writer.
+    if let Ok(_writer) = queue.writer.try_lock() {
+        let idle = waiting()?.is_empty();
+        if idle {
+            return transaction(db, |tx| {
+                let mut write = tx.prepare_cached(APPEND)?;
+                ensure!(
+                    write.execute(params![id, revision, patch, "", base])? == 1,
+                    "workspace changed in another process"
+                );
+                Ok(())
+            });
+        }
+    }
     let (reply, ack) = mpsc::sync_channel(1);
     let mut pending = waiting()?;
     let first = pending.is_empty();
@@ -162,6 +177,11 @@ mod tests {
         let conn = rusqlite::Connection::open(&db.path)?;
         assert_eq!(head(&conn, "one")?, 1);
         assert_eq!(head(&conn, "two")?, 1);
+        // The uncontended path enforces the same revision checks.
+        assert!(save(&db, "one", 0, 2, "{}".into()).is_err());
+        assert_eq!(head(&conn, "one")?, 1);
+        save(&db, "one", 1, 2, "{}".into())?;
+        assert_eq!(head(&conn, "one")?, 2);
         Ok(())
     }
 }

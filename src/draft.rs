@@ -3,6 +3,9 @@ use serde::{Deserialize, Serialize};
 use std::{borrow::Cow, collections::BTreeMap, sync::Arc};
 
 pub const MAX_BYTES: usize = 4 << 20;
+// A shared checkout can span several files. Keep individual edits and
+// streaming tails within the same limit as direct filesystem reads.
+pub const MAX_SOURCE_BYTES: usize = 16 << 20;
 pub const MAX_FILES: usize = 4096;
 
 #[derive(Debug, Deserialize)]
@@ -72,7 +75,7 @@ pub fn valid_name(path: &str) -> bool {
 
 fn check_size(bytes: usize, count: usize) -> Result<()> {
     ensure!(
-        bytes <= MAX_BYTES && count <= MAX_FILES,
+        bytes <= MAX_SOURCE_BYTES && count <= MAX_FILES,
         "draft limit exceeded"
     );
     Ok(())
@@ -86,6 +89,7 @@ impl Draft {
         check_size(bytes, count)?;
         let mut files = BTreeMap::new();
         for (path, text) in sources {
+            ensure!(text.len() <= MAX_BYTES, "file limit exceeded");
             ensure!(valid_name(&path), "invalid source path: {path}");
             files.insert(
                 path,
@@ -137,7 +141,7 @@ impl Draft {
                 count -= 1;
             }
             count += usize::from(change.is_some());
-            bytes += match change {
+            let size = match change {
                 Some(Change::Set(text)) => text.len(),
                 Some(Change::Replace { find, replace }) => {
                     let Some(file) = old else {
@@ -160,6 +164,8 @@ impl Draft {
                 }
                 None => 0,
             };
+            ensure!(size <= MAX_BYTES, "file limit exceeded");
+            bytes += size;
         }
         check_size(bytes, count)?;
         for (path, change) in &edit.changes {

@@ -2,12 +2,14 @@
 // intact. A second entry imports its dependencies in the same order, but
 // exposes their bindings to a separately compiled application module.
 // The build host pays for this once. The sandbox needs no compiler process.
+mod root;
 use super::{Project, Site, ViteConfig, sha256};
 use std::{collections::BTreeSet, env, fmt::Write, sync::Arc};
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Graph {
     entry: String,
+    root: Option<root::Root>,
     path: String,
     keys: BTreeSet<String>,
     files: Site,
@@ -51,9 +53,8 @@ fn environment(code: &str) -> Option<BTreeSet<String>> {
 fn import_table(
     unit: &livepage_rs::Unit,
     calls: &livepage_rs::Imports,
-    capture: &str,
-    keys: &BTreeSet<String>,
-) -> Option<String> {
+    prefix: &str,
+) -> Option<(String, String)> {
     let mut source = String::new();
     let mut fields = String::new();
     let mut seen = std::collections::BTreeSet::new();
@@ -75,27 +76,48 @@ fn import_table(
             write!(fields, "[{key}]:{{}},").ok()?;
             continue;
         }
-        writeln!(source, "import * as m{i} from {key};").ok()?;
+        writeln!(source, "import * as {prefix}{i} from {key};").ok()?;
         if lib || names?.contains("*") {
-            write!(fields, "[{key}]:m{i},").ok()?;
+            write!(fields, "[{key}]:{prefix}{i},").ok()?;
         } else {
             write!(fields, "[{key}]:{{__esModule:true,").ok()?;
             for symbol in names? {
                 let name = serde_json::to_string(symbol).ok()?;
                 if calls.get(id).is_some_and(|set| set.contains(symbol)) {
-                    write!(fields, "[{name}](){{return m{i}[{name}](...arguments)}},").ok()?;
+                    write!(
+                        fields,
+                        "[{name}](){{return {prefix}{i}[{name}](...arguments)}},"
+                    )
+                    .ok()?;
                 } else {
-                    write!(fields, "get [{name}](){{return m{i}[{name}]}},").ok()?;
+                    write!(fields, "get [{name}](){{return {prefix}{i}[{name}]}},").ok()?;
                 }
             }
             fields.push_str("},");
         }
     }
+    Some((source, fields))
+}
+
+fn capture_source(
+    unit: &livepage_rs::Unit,
+    calls: &livepage_rs::Imports,
+    capture: &str,
+    keys: &BTreeSet<String>,
+    component: Option<&livepage_rs::Unit>,
+) -> Option<String> {
+    let (mut source, fields) = import_table(unit, calls, "m")?;
     let mut values = String::new();
     for key in keys {
         write!(values, "{key}:import.meta.env.{key},").ok()?;
     }
-    writeln!(source, "{capture}([{{{fields}}},{{{values}}}]);").ok()?;
+    let mut sibling = String::new();
+    if let Some(component) = component {
+        let (imports, deps) = import_table(component, &livepage_rs::Imports::new(), "c")?;
+        source.push_str(&imports);
+        write!(sibling, ",{{{deps}}}").ok()?;
+    }
+    writeln!(source, "{capture}([{{{fields}}},{{{values}}}{sibling}]);").ok()?;
     Some(source)
 }
 
@@ -129,7 +151,7 @@ pub(super) fn prepare(project: &Project, original: &Site) -> Option<Vec<u8>> {
         || project.inputs.iter().any(|(name, src)| {
             name.starts_with("vite.config.")
                 && !name.contains(".dev.")
-                && !livepage_rs::Rules::supports_prepared_react(src)
+                && !livepage_rs::Rules::supports_linked_react(src)
         })
     {
         return None;
@@ -162,16 +184,20 @@ pub(super) fn prepare(project: &Project, original: &Site) -> Option<Vec<u8>> {
         return None;
     }
     let mut files = project.checkout();
-    if files.iter().any(|(p, s)| {
-        (p.ends_with(".html") && p != "index.html")
-            || livepage_rs::valid_name(p)
-                && (s.contains("import.meta.glob") || s.contains("require.context"))
-    }) {
+    if files
+        .keys()
+        .any(|p| p.ends_with(".html") && p != "index.html" && !p.starts_with("public/"))
+    {
         return None;
     }
-    let capture = format!("__bind_v1_{}", &sha256(&text)[..24]);
+    let globs = super::globs::Globs::read(&files)?;
+    let (root, component) = root::prepare(&files, name, &unit).unzip();
+    if !globs.excludes(name) && root.as_ref().is_none_or(|r| !globs.excludes(&r.name)) {
+        return None;
+    }
+    let capture = format!("__bind_v2_{}", &sha256(&text)[..24]);
     let keys = environment(&unit.code)?;
-    let mut table = import_table(&unit, &calls, &capture, &keys)?;
+    let mut table = capture_source(&unit, &calls, &capture, &keys, component.as_ref())?;
     // File-based CSS scanners must still see the original candidates.
     // The comment never executes. Verify the resulting styles below.
     table.push_str("/*\n");
@@ -181,6 +207,14 @@ pub(super) fn prepare(project: &Project, original: &Site) -> Option<Vec<u8>> {
     let mut graph = project
         .vite_with_files("./", ViteConfig::Project, files)
         .ok()?;
+    // A public HTML asset is copied verbatim. An additional Vite HTML
+    // entry can mount the same graph differently and must be rebuilt.
+    if [original, &graph].iter().any(|site| {
+        site.keys()
+            .any(|p| p.ends_with(".html") && p != "index.html" && !project.assets.contains_key(p))
+    }) {
+        return None;
+    }
     // Replacing the root must not change the stylesheet scan.
     let css = |s: &Site| {
         s.iter()
@@ -234,6 +268,7 @@ pub(super) fn prepare(project: &Project, original: &Site) -> Option<Vec<u8>> {
     graph.insert(path.clone(), Arc::new(exports));
     let raw = postcard::to_stdvec(&Graph {
         entry: name.into(),
+        root,
         path,
         keys,
         files: graph,
@@ -243,17 +278,24 @@ pub(super) fn prepare(project: &Project, original: &Site) -> Option<Vec<u8>> {
 }
 
 impl Graph {
-    pub(super) fn link(mut self, project: &Project, entry: &str, module: &str) -> Option<Site> {
+    pub(super) fn link(&self, project: &Project, entry: &str, module: &str) -> Option<Site> {
         let draft = &project.graph.draft;
+        let component = self.root.as_ref().filter(|root| root.name == entry);
+        let marker = if component.is_some() {
+            crate::prepared::binding::SCRIPT
+        } else {
+            "__lp_entry.js"
+        };
         if !graph_enabled()
-            || self.entry != entry
+            || self.entry != entry && component.is_none()
             || draft.is_open()
+            || !project.layers.as_ref()?.disjoint(draft)
             || !project.frame.as_ref().is_some_and(|f| {
                 f.revision == draft.revision
                     && f.dev_port.is_none()
                     && f.site
                         .as_ref()
-                        .is_some_and(|site| site.contains_key("__lp_entry.js"))
+                        .is_some_and(|site| site.contains_key(marker))
             })
         {
             return None;
@@ -270,6 +312,7 @@ impl Graph {
                     .lines()
                     .filter(classes)
                     .eq(draft.template_text(name)?.lines().filter(classes))
+                    && (component.is_none() || !root::same_classes(draft.template_text(name)?, &s))
                 {
                     return None;
                 }
@@ -280,16 +323,20 @@ impl Graph {
                 return None;
             }
         }
-        if !environment(module.split_once("__env")?.1)?.is_subset(&self.keys) {
-            return None;
-        }
+        let bootstrap = if let Some(root) = component {
+            root.bootstrap(module, &draft.text(entry)?)?
+        } else {
+            if !environment(module.split_once("__env")?.1)?.is_subset(&self.keys) {
+                return None;
+            }
+            format!("({module})(id=>bindings[0][id],bindings[1]);")
+        };
         let (dir, file) = self.path.rsplit_once('/')?;
         if !self.files.contains_key(&self.path) {
             return None;
         }
-        let script = format!(
-            "import {{__livepage_bindings as bindings}} from './{file}';\n({module})(id=>bindings[0][id],bindings[1]);"
-        );
+        let script =
+            format!("import {{__livepage_bindings as bindings}} from './{file}';\n{bootstrap}");
         let path = format!("{dir}/entry-{}.js", &sha256(&script)[..20]);
         let html = self.files.get("index.html")?;
         let src = format!("src=\"./{}\"", self.path);
@@ -297,11 +344,12 @@ impl Graph {
             return None;
         }
         let html = html.replace(&src, &format!("src=\"./{path}\""));
-        if self.files.insert(path, Arc::new(script)).is_some() {
+        let mut files = self.files.clone();
+        if files.insert(path, Arc::new(script)).is_some() {
             return None;
         }
-        self.files.insert("index.html".into(), Arc::new(html));
-        Some(self.files)
+        files.insert("index.html".into(), Arc::new(html));
+        Some(files)
     }
 }
 

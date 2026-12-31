@@ -1027,6 +1027,10 @@ const TAGS: &str = r#"<script src="./vendor.js"></script><script src="./app.js">
 // Only an existing same-origin Vite asset is eligible. The module executes
 // in the inner document and keeps its URL, import base and script order.
 fn entry_preload(site: &crate::project::Site, digest: Option<&[u8; 32]>) -> Option<String> {
+    // An unversioned preload requires a second request in the iframe.
+    // An edited entry may even reuse immutable URLs there, leaving the
+    // shell's unversioned copy of the entire bundle unused.
+    let digest = digest?;
     let html = site.get("index.html")?;
     if html.len() > 64 * 1024
         || html.contains("integrity=")
@@ -1045,17 +1049,11 @@ fn entry_preload(site: &crate::project::Site, digest: Option<&[u8; 32]>) -> Opti
     {
         return None;
     }
-    let query = |name: &str| {
-        digest
-            .map(|key| downloads::version(key, name))
-            .unwrap_or_default()
-    };
-    let version = query(path);
+    let version = downloads::version(digest, path);
     let mut links = format!(
         r#"<link rel="preload" as="script" crossorigin href="/site/{path}{version}" fetchpriority="high">"#
     );
-    // Mirror only Vite's static dependencies. Unversioned scripts could
-    // require a second transfer when the iframe revalidates them.
+    // Mirror only Vite's static dependencies.
     for (prefix, suffix, kind) in [
         (
             r#"<link rel="stylesheet" crossorigin href="/site/"#,
@@ -1068,9 +1066,6 @@ fn entry_preload(site: &crate::project::Site, digest: Option<&[u8; 32]>) -> Opti
             "script",
         ),
     ] {
-        if kind == "script" && digest.is_none() {
-            continue;
-        }
         for tail in html.split(prefix).skip(1).take(3) {
             if let Some((asset, _)) = tail.split_once(r#"">"#)
                 && asset != path
@@ -1079,7 +1074,7 @@ fn entry_preload(site: &crate::project::Site, digest: Option<&[u8; 32]>) -> Opti
                 && livepage_rs::valid_path(asset)
                 && site.contains_key(asset)
             {
-                let version = query(asset);
+                let version = downloads::version(digest, asset);
                 links.push_str(&format!(
                     r#"<link rel="preload" as="{kind}" crossorigin href="/site/{asset}{version}">"#
                 ));
@@ -1109,7 +1104,7 @@ fn preload_only_versioned_static_chunks() -> Result<()> {
     let version = downloads::version(&key, "assets/a.js");
     assert!(hints.contains(&format!("assets/a.js{version}")));
     assert!(!hints.contains("lazy.js") && !hints.contains("d.js"));
-    assert!(entry_preload(&site, None).is_some_and(|s| !s.contains("assets/a.js")));
+    assert!(entry_preload(&site, None).is_none());
     Ok(())
 }
 

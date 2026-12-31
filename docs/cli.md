@@ -305,7 +305,7 @@ dist  891878 B  16 changed  memory
 dist  891878 B  0 changed  memory
 ```
 
-`--base` sets generated asset URLs. Root-relative URLs written inside app code still point at the root. Configure the host for client routes as needed. The preview's **Download ZIP** link remains tied to the displayed revision. The CLI adds deployment filenames and base options.
+`--base` sets generated asset URLs. Root-relative URLs written inside app code still point at the root. For apps that use browser history, set the deployment path with `--base /` or `--base /shop/`. Serve the entry HTML for client routes. Reload a nested route to check that the scripts and styles still load. The default relative paths can resolve under the nested route. The preview's **Download ZIP** link remains tied to the displayed revision. The CLI adds deployment filenames and base options.
 
 Use `--vite` for the installed project's Vite configuration. The first compile reads the current source snapshot and asks Vite for in-memory output. Repeating the same build reuses the last result for that revision and base. A changed revision requires a new Vite build. Restart after changing configuration, dependencies, environment or binary assets. Vite uses the project’s `build.assetsInlineLimit` or its own default. Large imports can become separate hashed files. Deploy the whole directory or ZIP. LivePage omits source maps. It does not reproduce every custom build script.
 

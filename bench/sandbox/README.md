@@ -495,7 +495,7 @@ Use a React app with a visible `#root` and a `src/main.tsx` entry, or a standalo
 
 ```sh
 export LIVEPAGE_BROWSER_WARM=0 LIVEPAGE_VITE_WARM=0
-./livepage cache ./app --vite --refresh --json
+./livepage cache ./app --vite --outDir ./preview-cache --json
 node bench/sandbox/preview-build.mjs ./livepage ./app PREVIEW.lp auto
 node bench/sandbox/preview-build.mjs ./livepage ./app PREVIEW.lp instant
 node bench/sandbox/preview-build.mjs ./livepage ./app PREVIEW.lp live
@@ -506,6 +506,18 @@ node bench/sandbox/preview-build.mjs ./livepage ./app PRODUCTION.lp compare
 node bench/sandbox/preview-build.mjs ./livepage ./app - stock
 node bench/sandbox/preview-build.mjs ./livepage ./app - instant
 ```
+
+For a separate React component run, pass the file that declares the default component. Use the same file in both runs.
+
+```sh
+node bench/sandbox/preview-build.mjs ./livepage ./app PRODUCTION.lp compare src/App.tsx
+node bench/sandbox/preview-build.mjs ./livepage ./app - stock src/App.tsx
+node bench/sandbox/export.mjs ./livepage ./extracted-zip --journey
+```
+
+The component run keeps the original entry and children. It adds a computed button to each JSX return in the selected function. A new nested TypeScript module supplies the value and click behavior. Check `sameDocument` after the first edit. The state and input assertions run separately in `tests/component-refresh.test.mjs`.
+
+Use `--journey` on an extracted, unmodified app. Chrome checks desktop and mobile layouts, then tries a local interaction in the mobile viewport with networking disabled. It records the control type and verdict. Count missing controls and unchanged screens separately. Follow up with a known safe action before reporting interaction coverage.
 
 A cache creates a private workspace. A dash uses a disposable local checkout with installed dependencies and no LivePage cache. Each run starts Chrome before timing the service. It adds three nested helpers one at a time. Each write changes the entry to use the newest helper. The harness waits for the computed result and a saved revision before the next write.
 

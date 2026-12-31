@@ -52,7 +52,9 @@ fn object(expr: &Expr) -> Option<BTreeMap<&str, &Expr>> {
         let Prop::KeyValue(kv) = &**p else {
             return None;
         };
-        props.insert(key(&kv.key)?, kv.value.as_ref());
+        if props.insert(key(&kv.key)?, kv.value.as_ref()).is_some() {
+            return None;
+        }
     }
     Some(props)
 }
@@ -81,6 +83,7 @@ fn method<'a>(expr: &'a Expr, receiver: &str, name: &str) -> Option<Vec<&'a Expr
 enum Purpose {
     Compile,
     PreparedReact,
+    LinkedReact,
 }
 
 #[derive(PartialEq)]
@@ -123,9 +126,9 @@ fn imports<'a>(
         let binding = match (decl.src.value.as_str()?, imported) {
             ("@vitejs/plugin-react", "default") => Binding::Framework,
             ("@vitejs/plugin-vue", "default") if purpose == Purpose::Compile => Binding::Framework,
-            ("vite-plugin-svgr", "default") if purpose == Purpose::PreparedReact => Binding::Svg,
+            ("vite-plugin-svgr", "default") if purpose != Purpose::Compile => Binding::Svg,
             ("miaoda-sc-plugin", "makeTagger" | "miaodaDevPlugin")
-                if purpose == Purpose::PreparedReact =>
+                if purpose != Purpose::Compile =>
             {
                 Binding::Tagger
             }
@@ -143,37 +146,149 @@ fn imports<'a>(
     Some(())
 }
 
-// A chunk assignment changes where Vite writes a module. The prepared
-// preview still captures the original imports from the emitted chunk.
-// Reject other output hooks, which can rewrite the program.
-fn chunk_layout(build: &Expr) -> Option<()> {
-    let opts = object(build)?;
+// Accept only decisions on the module id. The build can observe new keys
+// through user hooks, callbacks, stateful closures and module graph queries.
+fn chunk_test(expr: &Expr, id: &str) -> bool {
+    match expr {
+        Expr::Unary(e) if e.op == UnaryOp::Bang => chunk_test(&e.arg, id),
+        Expr::Bin(e) if matches!(e.op, BinaryOp::LogicalOr | BinaryOp::LogicalAnd) => {
+            chunk_test(&e.left, id) && chunk_test(&e.right, id)
+        }
+        Expr::Call(call) => {
+            let Callee::Expr(callee) = &call.callee else {
+                return false;
+            };
+            let Expr::Member(m) = &**callee else {
+                return false;
+            };
+            let MemberProp::Ident(name) = &m.prop else {
+                return false;
+            };
+            let [arg] = call.args.as_slice() else {
+                return false;
+            };
+            if arg.spread.is_some() {
+                return false;
+            }
+            match name.sym.as_ref() {
+                "includes" | "startsWith" | "endsWith" => {
+                    ident(&m.obj) == Some(id) && string(&arg.expr).is_some()
+                }
+                "test" => {
+                    matches!(&*m.obj, Expr::Lit(Lit::Regex(_))) && ident(&arg.expr) == Some(id)
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn chunk_value(expr: &Expr, id: &str) -> bool {
+    match expr {
+        Expr::Cond(c) => {
+            chunk_test(&c.test, id) && chunk_value(&c.cons, id) && chunk_value(&c.alt, id)
+        }
+        _ => string(expr).is_some() || ident(expr) == Some("undefined") && id != "undefined",
+    }
+}
+
+fn chunk_body(block: &FunctionBody, id: &str) -> bool {
+    fn instruction(stmt: &Stmt, id: &str) -> bool {
+        match stmt {
+            Stmt::If(c) => {
+                chunk_test(&c.test, id)
+                    && instruction(&c.cons, id)
+                    && c.alt.as_deref().is_none_or(|s| instruction(s, id))
+            }
+            Stmt::Block(b) => b.stmts.iter().all(|s| instruction(s, id)),
+            Stmt::Return(r) => r.arg.as_ref().is_none_or(|e| chunk_value(e, id)),
+            _ => false,
+        }
+    }
+    block.stmts.iter().all(|s| instruction(s, id))
+}
+
+fn chunk_function(f: &Function) -> Option<()> {
+    let [arg] = f.params.as_slice() else {
+        return None;
+    };
+    if f.is_async || f.is_generator || !f.decorators.is_empty() || !arg.decorators.is_empty() {
+        return None;
+    }
+    chunk_body(f.body.as_ref()?, parameter(arg)?).then_some(())
+}
+
+fn chunk_output(expr: &Expr) -> Option<()> {
+    let opts = object(expr)?;
     if opts.len() != 1 {
         return None;
     }
-    let output = object(
-        opts.get("rollupOptions")
-            .or_else(|| opts.get("rolldownOptions"))?,
-    )?;
-    if output.len() != 1 {
-        return None;
-    }
-    let Expr::Object(layout) = *output.get("output")? else {
+    let Expr::Object(layout) = *opts.get("output")? else {
         return None;
     };
     let [PropOrSpread::Prop(single)] = layout.props.as_slice() else {
         return None;
     };
-    let prop = match &**single {
-        Prop::Method(f) => &f.key,
-        Prop::KeyValue(kv)
-            if matches!(&*kv.value, Expr::Fn(_) | Expr::Arrow(_) | Expr::Object(_)) =>
-        {
-            &kv.key
+    match &**single {
+        Prop::Method(m) if key(&m.key)? == "manualChunks" => chunk_function(&m.function),
+        Prop::KeyValue(kv) if key(&kv.key)? == "manualChunks" => match &*kv.value {
+            Expr::Fn(f) => chunk_function(&f.function),
+            Expr::Arrow(a) if !a.is_async && !a.is_generator => {
+                let [Pat::Ident(p)] = a.params.as_slice() else {
+                    return None;
+                };
+                let id = p.id.sym.as_ref();
+                match &*a.body {
+                    ArrowFunctionBody::FunctionBody(b) => chunk_body(b, id),
+                    ArrowFunctionBody::Expr(e) => chunk_value(e, id),
+                }
+                .then_some(())
+            }
+            Expr::Object(_) => {
+                for value in object(&kv.value)?.values() {
+                    let Expr::Array(list) = value else {
+                        return None;
+                    };
+                    for item in &list.elems {
+                        let item = item.as_ref()?;
+                        if item.spread.is_some() || string(&item.expr).is_none() {
+                            return None;
+                        }
+                    }
+                }
+                Some(())
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn chunk_layout(build: &Expr, purpose: Purpose) -> Option<()> {
+    let mut has_output = false;
+    for (name, value) in object(build)? {
+        match name {
+            "cssCodeSplit" | "reportCompressedSize" if matches!(value, Expr::Lit(Lit::Bool(_))) => {
+            }
+            // Preview runs in a modern browser. For explicit deployment
+            // targets, let Vite lower every module, including new helpers.
+            "target"
+                if purpose == Purpose::PreparedReact
+                    && string(value).is_some_and(|s| {
+                        matches!(s, "esnext" | "modules" | "baseline-widely-available")
+                            || s.strip_prefix("es")
+                                .and_then(|v| v.parse::<u16>().ok())
+                                .is_some_and(|y| (2015..=2026).contains(&y))
+                    }) => {}
+            "rollupOptions" | "rolldownOptions" if !has_output => {
+                chunk_output(value)?;
+                has_output = true;
+            }
+            _ => return None,
         }
-        _ => return None,
-    };
-    (key(prop)? == "manualChunks").then_some(())
+    }
+    Some(())
 }
 
 // These integrations leave React component source alone. Keep their asset
@@ -230,7 +345,7 @@ fn alias_target<'a>(
                 (Binding::FileUrlToPath, [value]) => *value,
                 (Binding::Resolve, [root, file])
                     if ident(root) == Some("__dirname")
-                        || purpose == Purpose::PreparedReact
+                        || purpose != Purpose::Compile
                             && matches!(root, Expr::Member(m)
                         if matches!(&*m.obj, Expr::MetaProp(p) if p.kind == MetaPropKind::ImportMeta)
                         && matches!(&m.prop, MemberProp::Ident(i) if i.sym == "dirname")) =>
@@ -382,6 +497,10 @@ impl Rules {
         Self::parse_config(text, Purpose::PreparedReact).is_some()
     }
 
+    pub fn supports_linked_react(text: &str) -> bool {
+        Self::parse_config(text, Purpose::LinkedReact).is_some()
+    }
+
     fn parse_config(text: &str, purpose: Purpose) -> Option<Self> {
         let file = SourceMap::default().new_source_file(FileName::Anon.into(), text.to_owned());
         let mut errors = Vec::new();
@@ -426,8 +545,8 @@ impl Rules {
         for (k, v) in config {
             match k {
                 "cacheDir" if string(v).is_some() => {}
-                "build" if purpose == Purpose::PreparedReact => chunk_layout(v)?,
-                "optimizeDeps" if purpose == Purpose::PreparedReact => {
+                "build" if purpose != Purpose::Compile => chunk_layout(v, purpose)?,
+                "optimizeDeps" if purpose != Purpose::Compile => {
                     let opts = object(v)?;
                     let Expr::Array(list) = *opts.get("include")? else {
                         return None;
@@ -489,7 +608,7 @@ impl Rules {
                                 if c.args.is_empty()
                                     && matches!(&c.callee,Callee::Expr(f) if names.get(ident(f)?) == Some(&Binding::Framework)) =>
                                 {}
-                            Expr::Call(c) if purpose == Purpose::PreparedReact => {
+                            Expr::Call(c) if purpose != Purpose::Compile => {
                                 react_adapter(c, &names)?
                             }
                             Expr::Object(o) if purpose == Purpose::Compile => plan.hook(o)?,
@@ -600,6 +719,71 @@ mod tests {
             config.replace("manualChunks", "...shared,manualChunks"),
         ] {
             assert!(!Rules::supports_prepared_react(&other));
+        }
+    }
+
+    #[test]
+    fn nested_chunk_rules_only_use_module_ids() {
+        let code = r#"export default {build:{rollupOptions:{output:{manualChunks(id){
+            if(id.includes("vendor")){
+                if(id.endsWith(".js"))return "js";
+                if(id.includes("ui"))return "ui";
+            }
+            return undefined;
+        }}}}}"#;
+        assert!(Rules::supports_prepared_react(code));
+        assert!(Rules::supports_linked_react(code));
+        assert!(!Rules::supports_prepared_react(
+            &code.replace("return \"js\"", "return sideEffect()")
+        ));
+    }
+
+    #[test]
+    fn standard_chunk_settings_require_local_classifiers() {
+        let config = r#"export default {build:{
+            target:'es2020',cssCodeSplit:true,reportCompressedSize:false,
+            rollupOptions:{output:{manualChunks(id:string){
+                if(!id.includes('/node_modules/')) return;
+                if(id.includes('date') || /charts/.test(id)) return 'tools';
+                return 'vendor';
+            }}}
+        }}"#;
+        assert!(Rules::supports_prepared_react(config));
+        assert!(!Rules::supports_linked_react(config));
+        assert!(Rules::supports_linked_react(
+            &config.replace("target:'es2020',", "")
+        ));
+        assert!(Rules::parse(config).is_none());
+        for other in [
+            config.replace("'es2020'", "getTarget()"),
+            config.replace("cssCodeSplit:true", "cssCodeSplit:foo"),
+            config.replace("reportCompressedSize", "sourcemap"),
+            config.replace("return 'vendor'", "return group(id)"),
+            config.replace("id.includes('date')", "readFiles(id)"),
+            config.replace("/charts/.test(id)", "re.test(id)"),
+            config.replace("id:string", "id:string,ctx"),
+        ] {
+            assert!(!Rules::supports_prepared_react(&other), "{other}");
+        }
+        let manual = |value: &str| {
+            format!(
+                "export default {{build:{{rollupOptions:{{output:{{manualChunks:{value}}}}}}}}}"
+            )
+        };
+        for value in [
+            "id=>id.endsWith('.js')?'code':undefined",
+            "{core:['react','react-dom']}",
+        ] {
+            assert!(Rules::supports_prepared_react(&manual(value)), "{value}");
+        }
+        for value in [
+            "id=>fetch(id)",
+            "function(id){touch(id);return 'x'}",
+            "{core:[choose()]}",
+            "async id=>'x'",
+            "id=>id.includes(getId())?'x':'y'",
+        ] {
+            assert!(!Rules::supports_prepared_react(&manual(value)), "{value}");
         }
     }
 

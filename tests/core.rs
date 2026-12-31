@@ -311,3 +311,33 @@ fn cached_sources_keep_their_allocations_and_draft_limits() -> anyhow::Result<()
     assert_eq!(draft.text("main.ts").unwrap(), "export default 42!");
     Ok(())
 }
+
+#[test]
+fn shared_sources_can_exceed_the_single_file_limit() -> anyhow::Result<()> {
+    use std::sync::Arc;
+    let unit = Arc::new(" ".repeat(livepage_rs::MAX_BYTES));
+    let inputs = |n| {
+        (0..n)
+            .map(|i| (format!("src/{i}.tsx"), Arc::clone(&unit)))
+            .collect()
+    };
+    let mut draft = Draft::from_sources(inputs(2))?;
+    assert!(
+        draft
+            .apply(&livepage_rs::Edit {
+                base: 0,
+                changes: [(
+                    "src/0.tsx".to_owned(),
+                    Some(livepage_rs::Change::Append {
+                        append: "x".to_owned(),
+                        tail: String::new()
+                    })
+                )]
+                .into()
+            })
+            .is_err()
+    );
+    assert_eq!(draft.revision, 0);
+    assert!(Draft::from_sources(inputs(5)).is_err());
+    Ok(())
+}

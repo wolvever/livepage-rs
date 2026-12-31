@@ -1,5 +1,222 @@
 # LivePage preview performance
 
+## Component edits and full exports in Miaoda, 31 December 2026
+
+We replayed the same 23 source archives and added 14 real archives.
+The original group has 20 React archives, one standalone HTML page and two
+Taro H5 exports. The new group adds nine React apps, three Taro H5 exports
+and two Expo Web exports. The 30 Vite archives and seven SDK archives use
+different workflows. Each group ran in a Miaoda development sandbox with
+four CPUs, 8 GiB, Node 24 and Chrome 158 Headless Shell.
+
+**Result.** On the original React components, p95 from the first write
+through visible text and a FULL save was 30 ms. The p95 through ZIP download and file write was 58 ms. All 20 component edits kept the browser document.
+First visible page missed 100 ms. The added apps exposed two expensive
+production builds and one expensive preview fallback.
+
+### Web timings
+
+Median / nearest-rank p95, in ms. Each row has one fresh service and one
+fresh Chrome profile per archive. The extra group has nine samples, so its
+p95 is the maximum. A dash means the service has no save acknowledgement.
+All edit times start before directory creation and both flushed writes.
+Saved time includes the visible result. Through ZIP includes both, the
+build, transfer and file write. The first ZIP uses the original preview.
+
+| Group | Engine | n | URL | Visible | First ZIP | Edit visible | Edit saved | Edit through ZIP |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Original entry | Vite | 21 | 459 / 694 | 2713 / 4029 | 1952 / 2643 | 251 / 321 | — | 1838 / 2557 |
+| Original entry | LivePage | 21 | 73 / 84 | 264 / 418 | 13 / 33 | 64 / 101 | 66 / 103 | 74 / 114 |
+| Original component | Vite | 20 | 474.5 / 689 | 2669 / 3079 | 1929 / 2402 | 110 / 142 | — | 1696 / 2042 |
+| Original component | LivePage | 20 | 73.5 / 90 | 251 / 400 | 11.5 / 35 | 21 / 29 | 22.5 / 30 | 30.5 / 58 |
+| Extra entry | Vite | 9 | 509 / 730 | 2794 / 6073 | 1918 / 6533 | 252 / 940 | — | 1892 / 6574 |
+| Extra entry | LivePage | 9 | 72 / 96 | 330 / 1058 | 17 / 92 | 68 / 9373 | 74 / 9382 | 86 / 14992 |
+| Extra component | Vite | 9 | 483 / 721 | 2898 / 6579 | 2146 / 6890 | 123 / 333 | — | 1759 / 6000 |
+| Extra component | LivePage | 9 | 79 / 91 | 335 / 1103 | 12 / 106 | 15 / 9477 | 17 / 9486 | 26 / 15327 |
+
+**LivePage observations strictly below 100 ms**
+
+| Group | URL | Visible | Edit saved | Edit through ZIP |
+| --- | ---: | ---: | ---: | ---: |
+| Original entry | 20/21 | 0/21 | 19/21 | 19/21 |
+| Original component | 20/20 | 0/20 | 20/20 | 20/20 |
+| Extra entry | 9/9 | 0/9 | 6/9 | 6/9 |
+| Extra component | 9/9 | 0/9 | 8/9 | 6/9 |
+
+### Production reuse and resource cost
+
+The first column of ZIP timings starts after the first edit is visible
+and, for LivePage, saved. The third edit includes the full path from
+writing a new module through receiving the file. Repeat exports request
+the same revision. CPU is cumulative cgroup time in ms. Memory is the
+cgroup peak in MiB sampled every 80 ms, including Chrome. Total includes
+filesystem cache and kernel memory. The flow ends after the fourth ZIP,
+before extraction and independent browser checks.
+
+| Group | Engine | n | First edited ZIP only | Third edit through ZIP | Repeat ZIP | Flow CPU | Anonymous | Total |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Original entry | Vite | 21 | 1559 / 2154 | 1683 / 2187 | 1535 / 2054 | 17932 / 25080 | 1506 / 1856 | 7416 / 8192 |
+| Original entry | LivePage | 21 | 8 / 14 | 45 / 68 | 5 / 10 | 788 / 1233 | 603 / 636 | 5782 / 5829 |
+| Original component | Vite | 20 | 1593.5 / 1916 | 1642 / 2030 | 1497.5 / 2089 | 16690 / 21451 | 1501.5 / 1809 | 6591 / 7364 |
+| Original component | LivePage | 20 | 8 / 35 | 21 / 42 | 6 / 7 | 601 / 1331 | 601.5 / 628 | 5896.5 / 5928 |
+| Extra entry | Vite | 9 | 1636 / 5633 | 1803 / 6007 | 1760 / 5526 | 19407 / 57949 | 1483 / 2981 | 7014 / 8192 |
+| Extra entry | LivePage | 9 | 13 / 5609 | 47 / 6309 | 6 / 54 | 880 / 47962 | 606 / 2828 | 5880 / 8183 |
+| Extra component | Vite | 9 | 1641 / 5667 | 1745 / 5774 | 1689 / 5883 | 18599 / 56509 | 1534 / 2987 | 6622 / 8147 |
+| Extra component | LivePage | 9 | 10 / 5841 | 22 / 5647 | 8 / 43 | 639 / 43884 | 581 / 2708 | 5949 / 8143 |
+
+The timer starts after dependency installation, checkout staging and
+Chrome launch. LivePage uses a published cache with preview and production
+output. Preparation cost 7752 / 8801 ms for the original Web group and
+7124 / 13145 ms for the extra group, measured separately. Up to two caches
+were prepared concurrently. Vite starts the installed project dev server
+and runs its CLI build with a stored ZIP on each request. This compares a
+prepared workflow with native commands. It does not measure a cold build
+from downloaded source. Native Vite ran first. The sessions ran in
+sequence and shared the pod file cache. Cleanup between passes also
+changed the cache. Total memory differences cannot be attributed to the
+engine alone.
+
+### What still takes time
+
+* For the original entry group, pool launch took 35 / 41 ms.
+  The first client request and workspace took 39 / 48 ms.
+  URL to visible text took 181 / 345 ms. The frame HTML response
+  took 2 / 3 ms and the longest observed browser task took
+  67 / 159 ms. Browser work remains the largest part. These
+  percentiles are independent. The visible check requires laid-out text
+  and rejects common error screens. It does not measure physical display.
+* A cached component can reuse its React family when direct state and ref
+  declarations match. Changing hook layout, effects or uncertain aliases
+  resets the component. Shared exports that depend on the replacement
+  require a fallback. A separate browser test checks state, input identity,
+  remount and the standalone release. 28/29 component sessions kept the
+  same document. This does not by itself prove state preservation.
+* The pool collects new helper paths per checkout for up to 60 ms.
+  An importer wakes the worker. An idle journal writer commits directly.
+  FULL synchronization remains enabled. A kill and reopen test checks both
+  files. The largest logged journal sync per original session was
+  0.2 / 0.75 ms, with a maximum of 2.71 ms across 41 sessions.
+  This sample does not bound future storage latency.
+* Vite records a direct JSX component's production dependencies at
+  preparation. Rust links eligible edits to the same dependency output.
+  54 sessions logged reuse for both edited releases. Standalone HTML
+  has a separate path for an appended module importing simple local
+  TypeScript functions. It keeps preview and production shells separate.
+
+The workspace accepts 16 MiB of source across at most 4,096 files.
+The per-file limit stays at 4 MiB. This lets the larger samples enter
+the same workflow without lifting the limit on individual edits.
+
+The two original entries above 100 ms took 114 and 255 ms through ZIP.
+Their longest journal syncs took 0.21 and 0.16 ms. The slower entry
+restarted the frame and had a 171 ms task. Reducing sync durability
+would leave that cost in place. Across all 29 React samples, p95 was
+774 ms to first visible text, 89 ms to first visible and saved component
+edit and 2,086 ms through ZIP. Native Vite took 3,871 ms, 289 ms to a
+visible edit without a journal, and 3,377 ms through ZIP.
+
+### Coverage of larger projects
+
+For the 14 additions we matched each source revision to its app and conversation. The counts
+below use distinct nonempty coding agent request IDs in that conversation
+through the source timestamp. They approximate coding turns and exclude
+other messages. The additional sample covers Web, tools, H5, games,
+mini programs and mobile apps. It includes 2, 2, 4, 7, 28, 43, 68, 77,
+144, 402, 578, 792, 1,246 and 1,576 requests. This is a selected sample,
+not a population estimate. No special cases use app identities.
+
+| Source | Edit | Vite visible | LP visible | Vite edit | LP edit | LP saved | Vite through ZIP | LP through ZIP |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| First HTML module | entry | 1132 | 204 | 168 | 32 | 34 | 951 | 40 |
+| 1,246 requests | component | 2840 | 1103 | 123 | 23 | 28 | 2033 | 2086 |
+| 1,576 requests | component | 6579 | 774 | 333 | 9477 | 9486 | 6000 | 15327 |
+
+The 1,246-request project uses dynamic imports and a custom production
+target. Preview updated in place, but production required Vite. In the
+1,576-request project, live raw glob imports matched the new source.
+Skipping that expansion would ship stale data. This edit starts a Vite
+dev graph and builds production output again. Native Vite already has
+the dev graph, so it wins on this edit. Disjoint literal globs can skip
+that work. A safe next step is to cache the resolved glob membership
+and update just the affected importers and chunks.
+
+### Memory pressure during consecutive builds
+
+Before the fix, the third-edit ZIP request returned HTTP 503 in both
+sessions on the largest glob case. A two-second wait alone still failed
+in one of those sessions. The 8 GiB pod still stops admitting heavy work
+at 7 GiB. Admission resumes below 6.5 GiB after the prior compiler exits.
+The service can send an existing matching release under a bounded memory
+budget. One ZIP request can wait up to two seconds without holding a
+workspace lock. The service checks the saved revision again before
+compiling. Both final sessions and 2/2 extra component replays completed.
+The cgroup recorded no OOM kills. Sustained pressure can still return
+HTTP 503.
+
+### Independent export checks
+
+We read all ZIP entries and checked CRCs. We opened the first and third
+edited releases on independent static origins, verified the imported
+function, clicked its button and required the computed value to change.
+The same-revision download must be byte identical in LivePage.
+All 59 final LivePage sessions passed, including 118 edited export
+interactions. The 59 repeats were byte identical to their third-edit ZIP.
+
+We also tested unmodified exports without an injected control. Chrome
+checked desktop and phone layouts, screenshots, script errors, local
+requests and broken images. 36/37 passed both views with default settings.
+One history route reloaded with a missing script and stylesheet on both
+LivePage and native Vite using relative paths. Rebuilding with
+`--base /` for a root deployment passed both views. A client-route host
+must serve the entry HTML on reload. This is still a limitation of the
+default portable ZIP.
+
+Offline follow-up tests confirmed 36/37 local interactions, including
+input, navigation, disclosure and demo controls. The remaining screen
+showed login instructions with no actionable controls. Only scrolling
+was verified there. These tests do not establish successful login, data
+submission or third-party service behavior. External requests were
+blocked. Credentials and private source are absent from the results.
+
+### SDK exports
+
+These seven apps used their own installed Taro or Expo toolchain.
+The SDK comparison alternated build order. The browser ran after ZIP
+extraction. The memory columns are separate phase peaks in MiB. The
+timings and CPU are in ms. The cached row requires the same pinned SDK
+revision and inputs.
+
+| Path | Build | ZIP | Build CPU | Build total | Browser total |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Project SDK | 24901 / 29663 | 64 / 90 | 37430 / 63088 | 8045 / 8192 | 6462 / 6652 |
+| LivePage first | 25820 / 30131 | 8 / 16 | 40819 / 60170 | 8016 / 8192 | 6451 / 6630 |
+| LivePage cached | 16 / 32 | 3 / 8 | 15 / 32 | 6312 / 6516 | 6462 / 6666 |
+
+All seven cached file trees matched their first LivePage export. Fresh
+SDK builds still pay toolchain startup. The first Expo attempts lacked
+the pinned esbuild binary because dependency install scripts were off.
+The sandbox copies received the matching platform binary. The failed
+attempts remain in the data. These checks cover web exports only.
+
+[Web sessions](bench/sandbox/component-edits.csv) ·
+[Unmodified exports](bench/sandbox/component-exports.csv) ·
+[SDK runs](bench/sandbox/sdk-exports.csv) ·
+[Replay instructions](bench/sandbox/README.md#build-during-a-preview-session)
+
+Web slot numbers follow the original archive order. Slots 23 through
+36 are new. The CSV uses milliseconds for times and CPU, MiB for
+memory, KiB for decoded scripts and bytes for archives. Missing metrics
+stay empty on failed sessions. The `pass` column names the run. The
+`phase` column identifies the last completed or attempted step.
+The main rows pair `stock` with `final`. Earlier builds and isolated
+retries remain separate. One Vite run reported three browser exceptions
+and passed on replay. Its initial timing stays in the table. For one
+component the original benchmark changed an unreachable return. The
+corrected run instruments all JSX returns in the chosen function.
+Only this corrected pair contributes to that timing row. The test
+checks synthetic logic in real projects. It does not cover arbitrary
+business changes.
+
 ## Smaller preview scripts and independent export checks
 
 We repeated the original 16 React archives from 14 apps in one Miaoda

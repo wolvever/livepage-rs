@@ -314,11 +314,45 @@ impl Release {
         self.pack(BuildIntent::Export)
     }
 
+    // While under memory pressure, allow one bounded transfer from a
+    // completed release. A slow HTTP client owns the permit until it drains.
+    pub(crate) fn bounded_archive(&self, available_mib: u64) -> Result<Option<Bytes>> {
+        if let Some(bytes) = self.archive.cached() {
+            return Ok(Some(bytes));
+        }
+        static SLOT: Semaphore = Semaphore::const_new(1);
+        struct Body {
+            bytes: Bytes,
+            _slot: SemaphorePermit<'static>,
+        }
+        impl AsRef<[u8]> for Body {
+            fn as_ref(&self) -> &[u8] {
+                &self.bytes
+            }
+        }
+        let limit = usize::try_from((available_mib / 4).min(16))? << 20;
+        if self.archive_capacity() > limit {
+            return Ok(None);
+        }
+        let Ok(slot) = SLOT.try_acquire() else {
+            return Ok(None);
+        };
+        Ok(Some(Bytes::from_owner(Body {
+            bytes: self.archive()?,
+            _slot: slot,
+        })))
+    }
+
+    fn archive_capacity(&self) -> usize {
+        // Stored ZIPs include each name in both the local and central headers.
+        self.entries()
+            .map(|(name, a)| a.bytes + 256.max(128 + 2 * name.len()))
+            .sum()
+    }
+
     pub(crate) fn prepare_zip(&self) -> Result<()> {
         let available = ZIP_BUDGET.available_permits();
-        if !crate::limits::pressure()
-            && self.entries().map(|(_, a)| a.bytes + 256).sum::<usize>() <= available
-        {
+        if !crate::limits::pressure() && self.archive_capacity() <= available {
             self.pack(BuildIntent::Prepare)?;
         }
         Ok(())
@@ -326,7 +360,7 @@ impl Release {
 
     fn pack(&self, intent: BuildIntent) -> Result<Bytes> {
         self.archive.collect(intent, || {
-            let capacity = self.entries().map(|(_, a)| a.bytes + 256).sum();
+            let capacity = self.archive_capacity();
             if let Some((first, public)) = self.public_zip()? {
                 let mut writer = ZipWriter::new(Cursor::new(Vec::with_capacity(capacity)));
                 Self::write_entries(
@@ -752,6 +786,20 @@ mod tests {
             .ok_or_else(|| anyhow::anyhow!("missing ZIP"))?;
         assert_eq!(cached.as_ptr(), release.archive()?.as_ptr());
         assert_eq!(cached.as_ref(), Release::zip(&files)?);
+        Ok(())
+    }
+
+    #[test]
+    fn pressure_limits_repacking_until_the_reader_drops() -> Result<()> {
+        let files = BTreeMap::from([("large.js".into(), Arc::new("x".repeat(5 << 20)))]);
+        let release = Release::site(&files)?;
+        assert!(release.bounded_archive(16)?.is_none());
+        let bytes = release.bounded_archive(64)?.expect("bounded download");
+        assert_eq!(bytes.as_ref(), Release::zip(&files)?);
+        assert!(release.bounded_archive(64)?.is_none());
+        drop(bytes);
+        assert!(release.bounded_archive(64)?.is_some());
+        assert!(release.archive.cached().is_none());
         Ok(())
     }
 

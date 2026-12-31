@@ -240,7 +240,20 @@ pub(super) async fn guard(
         let Ok(slot) = slots.try_acquire() else {
             return BUSY.into_response();
         };
-        if crate::limits::pressure() {
+        // A small ZIP request can still read a completed release. The build
+        // handler admits only existing output while pressure persists.
+        if crate::limits::pressure()
+            && !(path == "/v2/build"
+                && req
+                    .headers()
+                    .get(header::ACCEPT)
+                    .is_some_and(|v| v == "application/zip")
+                && req
+                    .headers()
+                    .get(header::CONTENT_LENGTH)
+                    .and_then(|v| v.to_str().ok()?.parse::<usize>().ok())
+                    .is_some_and(|n| n <= 4096))
+        {
             return BUSY.into_response();
         }
         Some(slot)
